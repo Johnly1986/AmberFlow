@@ -53,6 +53,20 @@ export class PilotLedger {
   }
 
   /** 记账：同一 esig 的累计次数与最近结果。 */
+  /** 纠正回环计数（W-P1-2/P1-3）：retry 不产生动作，只记一次策略决定。 */
+  private retries = 0;
+  retryCount(): number { return this.retries; }
+  retry(el: Elem, desc: string): void {
+    // 只标记「这个目标不产出变化，规则档别复读」；计数在替代真正执行时 commit。
+    const key = PilotLedger.esigKey(el);
+    const cur = this.entries.get(key);
+    if (cur === undefined) this.entries.set(key, { desc, tries: 0, lastOutcome: "no_change" });
+    else if (!cur.lastOutcome.startsWith("failed:")) cur.lastOutcome = "no_change";
+  }
+
+  /** retry 的替代真正进入执行时才记账（决策点不虚增；身份落空/提前拒绝不计数）。 */
+  commitRetry(): void { this.retries += 1; }
+
   bump(el: Elem, desc: string, outcome: string): void {
     const key = PilotLedger.esigKey(el);
     const cur = this.entries.get(key);
@@ -135,6 +149,7 @@ export class PilotLedger {
   }
 
   /** 清段（redirect 改道 = 换语境；与步史/禁选同一纪律）。 */
+  /** retry 计数是 run 级：clear() 只清段内禁选/证据，不清计数。 */
   clear(): void {
     this.entries.clear();
     this.loopTrip = null;

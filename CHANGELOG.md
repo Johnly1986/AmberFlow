@@ -4,6 +4,400 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — W-INTENT-1a 声明式意图事实
+
+- `PilotIntentSpec`（constraints + typed probe）进 `drive`；`pilot_end.intent` 输出
+  `enforced/violated/undecidable`，只判声明值，不判断“4.5 是否接近 4.6”，不改动作。
+- 缺 selector/解析失败/单位或币种不一致 = `undecidable`；无声明不出现 `intent` 键。
+- 会话/桥：`intent` 有界投影进 `drive_close.summary`（8 行/字段 cap），桥 `driveSummary` 同源；
+  输入校验（非空 ≤8、key/op/parse/selector 闭集）在开浏览器前 `config_error`。
+- `observed` 裁剪 200；probe 5s 超时 → `probe_timeout`；范围 `1-100` 不再把 `-` 当负号；
+  不支持的 op/parse 组合 → `undecidable`（不报 violated）。
+- 投影总量 ≤700（3 条满长约束也不会把 `pilot_end` 打掉）；声明了 intent 但首轮越界时写 `undecidable` 事实；负号与范围解析分离；probe 计时器清理。
+- 证据：`verify:pilot` 50/50；session 十四场景；bridge 40/40；4.6 vs 4.5+ → violated，缺 currency → undecidable。
+- 不做：relax、动作前咨询、元素级 mid-walk；留给 P4 后的 W-INTENT-1b。
+
+## [Unreleased] — W-P3-3 终点见证（`attest` consult）
+
+> 把方向文档已有的 `consult`/`answer` 设计落成第 5 条兜底指令；默认关闭（只有
+> `policy.completion.attest=true` 才启用）。
+
+- `PILOT_AWAIT_ATTEST`：预声明信号成立后不立即终态，返回 `status:"consult"` +
+  `consult{id,kind:"attest",question_digest,answer_set,deadline_ms,evidence}`（无 stop_code）。
+- `answer{consult_id,answer:"approve"|"reject",reason?}`：approve 才把
+  `final_signal_held` 落成终态并保持 `proof:"predeclared"`；reject 停在 consult、不 verified；
+  超时返回 `consult_expired`、consult 保持。
+- 桥/会话闭集 4→5；`consult` 有界投影进 bridge；`pilot-handoff.ts` 拆出交接装配以守
+  `pilot-runtime` 800 行硬上限（行为不变）。
+- reject 成功回 `{ok:true,answer:"rejected"}`；同一 consult 再 approve 回 `consult_rejected`，redirect 复位后才可起新 consult。桥 `drive` 新增 `policy`（只收紧，`completion.attest` 可达）。
+- consult 闸门拒绝现在写一条 `rejected:"consult_open"` 命令记录；consult 期间重入 `drive` 只回同一 sentinel，不继续 step。
+- consult cap 数值界进 `SESSION_EVIDENCE_CAP_TABLE` 并生成 `BRIDGE_EVIDENCE_CONSULT_CAPS`；approve 前复检信封（越界/不可达回 `consult_off_envelope`；lane 反例已补）。
+- `amberflow_session` 工具描述压到 ≤800；`bridge_desc` 基线 95→100（P3-3 新增四个参数描述，总 16524 字符）。
+- 证据：`verify:pilot` 49/49、`verify:session-drive` 十三场景、`bridge:test` 40/40、`npm run check` exit 0。
+
+## [Unreleased] — 澄清：`consult`/`answer` 是既有设计
+
+> 方向文档 `MAIN_DRIVER_DIRECTION.md` 已有 `consult{id,kind,trigger,step_id,question_digest,
+> answer_set,deadline_ms,default,evidence}` 与 `answer{kind,reason?,value_key?,evidence_ref}`。
+> 本轮把 W-P3-3 的风险描述改为“把既有设计落成第 5 指令”，不再表述为“新产品决策”；
+> 当时的代码闭集为 4 条；本批 W-P3-3 已把它落成第 5 指令（见上一条）。
+
+## [Unreleased] — W-P3-2 风险 waiver（声明期授权，默认仍 deny）
+
+> 代码先行、默认关闭：只有 app/engine 层显式注入 `appPolicy` 且命中未过期 waiver 时放行；
+> 不改变任何未声明策略的 run。P2 真站门仍未执行。
+
+### 新增
+
+- `PilotRiskWaiver.max_uses`（缺省 1；merge 保留取更小）；`waiverFor` 要求 **危险键命中 +
+  模式命中 + scope 是当前页 host（精确或子域，不接受 `*`/仿冒后缀）+ 未过期 + 剩余次数** 五条同时成立。
+- `PilotOptions.appPolicy`（内部授权 seam；caller 的 `policy` 仍不能授予 waiver/handoff）。
+- 只有 `policyRefusedFor` 命中危险词才查 waiver；普通步不消耗、不写 `waiver_used`。
+- 放行动作在 drive 行/trace 带 `waiver_used:{pattern,scope,expires,destructive_key}`（不出口内部 NUL key），
+  不产生 `policy_refused`；
+  默认无 policy/无匹配/过期/超次数仍走原 default-deny 分支。
+
+### 验证
+
+- `verify:pilot` 48/48：app waiver 放行一次危险动作且 trace 有 `waiver_used`、交接无
+  `policy_refused`；无 waiver 的既有 default-deny 场景不变；纯函数断言过期/scope 不匹配/
+  `max_uses` 用尽、普通步不携带 `waiver_used` 均不放行。
+
+## [Unreleased] — W-P3-1 策略对象与单调 merge（代码先行，默认不变）
+
+> P2 真站门尚未执行；本项只加**显式声明才生效**的策略面，缺省行为与今天逐字节一致，
+> 不启用 attest/waiver。等 P2 go/no-go 后再决定是否推进 P3-2/P3-3。
+
+### 新增
+
+- `PilotPolicy` / `PilotEffectivePolicy`（`pilot-contract.ts`）与 `src/app/pilot-policy.ts`：
+  `mergePolicy(engine?, app?, caller?)` 每键取更紧值——deny > waiver、attest true > false、
+  `audit_every_n`/`max_steps` 取更小、`on_provider_down` stop > handoff；waiver 去重且 ≤8。
+- `pilotPolicyProblem` 形状校验：未知键、非法闭集、waiver 缺 pattern/scope/expires、
+  waiver 模式无豁免、非正整 audit/max_steps 全部 `config_error`；`driveStartProblem` 与
+  `PilotOptions.policy` 接入。
+- 显式 `policy` 时 `pilot_end.effective_policy` 出现；缺省 run 不出现该键（有 lane 断言）。
+  有效 `budget.max_steps` 真正收紧本次 run 预算。
+- 摘要里的策略是**紧凑视图**：`risk:{destructive,waiver_count}`、`completion.attest`、
+  `drift`/`budget`/`escalation`；waiver 明细留在证据目录，避免 8 条 waiver 把 `pilot_end`
+  顶过会话单事件上限。`PILOT_END_KEYS`、`SESSION_EVIDENCE_CAP_TABLE.summary`、桥
+  `driveSummary` 同形同步（≤500 字符）。
+- **角色边界**：engine/app 是授权层，可给 waiver/handoff；caller 只能 deny/stop/attest/缩小
+  budget/drift，不能自授 waiver 或放宽 escalation；caller 声明这两种授权会在
+  `driveStartProblem` 直接 `config_error`（不是静默降级）。当前 caller 只经 session `drive` 请求；
+  桥工具 `policy` schema 参数留到 P3-2 同批补，本项不声称桥端到端可达。
+
+### 验证
+
+- `verify:pilot` 47/47：`attest:false` + `true` → true；engine/app 显式 `waiver` 可达、`deny`
+  清空 waivers；caller 自授 waiver/handoff 被拒；audit/max_steps 取更紧（budget 真正收紧
+  `max_steps`）；caller 自授 waiver/handoff 在 `driveStartProblem` 被拒；无 policy 的 run 摘要无
+  `effective_policy`；8 条 waiver 的紧凑视图 `waiver_count=8` 且 <500 字符。
+- `verify:session-drive` 十二场景、`bridge:test` 39/39、`session-contract:check`、`npm run check` 全绿。
+
+## [Unreleased] — P2 成功口径：`goal_reached` 与 `verified` 分离
+
+> 用户反馈：副驾驶场景不应强制用户预写完成信号；完成信号是健壮性证明的副产物，
+> 用户关心的是提示词目标是否达到。修正测量口径，不改驾驶运行时。
+
+### 新增/变更
+
+- `tools/pilot-stats.ts` 读可选 `goal-result.json`（`{goal_reached, evaluator, evaluated_at,
+  rubric_sha256, evidence}`）；RunStats 增 `goal_reached`/`goal_evaluator`/`goal_mismatch`，
+  totals 增 `goal_reached_runs`/`goal_failed_runs`/`goal_unevaluated_runs`/`goal_mismatch_runs`
+  与 evaluator 直方图。**否定判定缺证据仍计 failed**，不把失败洗成未评估；`true` 缺字段才置 null。
+  人读摘要打 `goal_reached=x/y evaluated (z unevaluated, f failed), verified=v/n, mismatch=...`。
+- 计划 §4 明确三线：落地率保持 app 级原义（不变量只来自 `--final-signal`，draft 计分母不计分子）；
+  `goal_reached` 是 run 级目标达成率（独立评估者 + rubric + 最终页证据，证据必须是 run 目录内实际文件）；
+  `verified` 只是机器证明覆盖率。无信号不阻塞驾驶/F2b，`pilot_end.ok=false` 不等于目标失败；
+  go/no-go 是成本/目标达成率/落地率三项**联合**，不是互相替换；工具只校验形状，rubric 哈希/时序是
+  可追责承诺，不是独立性证明。
+
+### 验证
+
+- `pilot-stats --self-test`：`goal_reached=1/3 evaluated (5 unevaluated, 2 failed)`、`verified=3/8`、
+  `mismatch=1` 同时输出；否定判定即使元数据不合格也保留 failed，不会被洗成未评估。
+- `verify:pilot` 46/46、`verify:session-drive` 十二场景、`bridge:test` 39/39、`npm run check` exit 0。
+
+## [Unreleased] — P2 F2b：`pilot-stats` 统计工具
+
+> P2 真站复测的读数入口：只读证据、不启浏览器/不调模型；缺字段记 `null` + limitations，
+> 不把「读不到」冒充 0。
+
+### 新增
+
+- `tools/pilot-stats.ts`（非门禁；`npm run pilot:stats`）：按 run 目录（trace 或 end 任一存在）
+  扫 `pilot-trace.jsonl` + `pilot-end.json`；聚合 `ok/verified/proof/terminal_stop_code/degraded/
+  driver/steps/max_steps/asks/rule_picks/model_picks/failed_asks/handoffs/fallbacks/retries/
+  abstains/precondition_named`；四义分别计数（`abstain_reason` / `precondition_named` /
+  `policy_refused` / `observation`），commands 按 cmd 计数；totals 带 coverage，缺字段给 null。
+  输出 JSON 到 `$AMBERFLOW_HOME/pilot-stats/` 并打印人读摘要（含 verified/coverage/problems）。
+  `--self-test` 覆盖 end-only / trace-only / 坏行 / 缺 root。
+- `pilot-end.json`：`finish()` 把终态摘要落到 run 目录（trace 仍只三类行），供统计读
+  asks/fallbacks/verified 等 trace 没有的字段；写失败记一条日志，不静默。
+- `exportability` / `replay` 明确为 `null`：需要导出/重放产物，本工具不推断。
+
+### 验证
+
+- `node --experimental-strip-types tools/pilot-stats.ts --self-test` 通过；
+- `verify:pilot` 46/46（retry 场景断言 `pilot-end.json.retries===1`）；
+- `npm run check` exit 0。
+
+## [Unreleased] — 记账：`retries` / `abstains` / `precondition_named`（W-P1-3）
+
+> P1-3：把已经发生的纠正回环与引擎归因做成 `pilot_end` 的可核计数（仅非零出现），
+> 供 P2 的 `pilot-stats` 与 go/no-go 直接读；健康 run 的旧形状不变。
+
+### 新增
+
+- `pilot_end`：`retries`（run 级；只在 retry 替代**真正进入执行**时 commit，决策点/身份落空/
+  动作前拒绝不计数）、`abstains`（带 `abstain_reason` 的 handoff 事件数，非不同现场数）、
+  `precondition_named`（带命名前置条件的 handoff 事件数；summary 里是 number，不是交接块对象），
+  均**仅 >0 出现**。
+- `pilot-trace.jsonl` 的 drive 行加 additive `retried:true`（仍只有 drive/handoff/command 三类行），
+  `pilot-stats` 可按它数 retry，并与 `pilot_end.retries` 对账。
+- 动作前拒绝/策略拒绝/身份落空会消费并清 retry 状态，不 commit、不写 `retried`；`actOnce` 返回后
+  才 commit，异常路径不计数。
+- 口径：v1 的 leg 边界 = 一次 `drive()` 入口（P4 `legs[]` 落地前）；resume/redirect 重新进
+  `drive()` 会重置本 leg 的 retry 预算。`abstains`/`precondition_named` 是 **handoff 事件数**
+  （同一现场再次 resume 会再计），不是不同现场数，也不保证 ≤ `steps`。
+- `PILOT_END_KEYS`、`SESSION_EVIDENCE_CAP_TABLE.summary.fields`、桥 `driveSummary` 数字白名单同步。
+- retry 的目标词面改用 `rule-vocab` 单源（`ASCII2` + STOP/ROLE/FILLER 剥离）；CJK 用
+  `affordanceRule` 的「连续 token/首尾」语义，不做双向任意子串；href 只看剥掉 origin/query 的
+  展示投影，绝对 URL 的域名不会把同源无关链接判成相关。
+
+### 验证
+
+- `verify:pilot` **46/46**：retry 场景 `pilot_end.retries===1` 且 trace 里恰有 1 条
+  `drive.retried:true`；替代被遮挡 → 不 commit、无 `retried`、summary 无 `retries`；池空
+  `abstains===1`；遮挡/全排除 `precondition_named===1`；`needs_value` `abstains===1`；健康 arrival
+  三个键均不出现；绝对 href（`href` 展示投影、`href_full`、协议相对 `//host`、相对目录四种形状）/CJK 相关性正反例。
+- `verify:session-drive` 十二场景：空池 `abstains===1`；真实会话 `retry.html` → `retries===1`；
+  真实会话遮挡页 → `precondition_named===1`；旧字段不发明键。
+- `verify:session-drive` 九场景、`verify:pilot-loop` 4 组、`bridge:test` 39/39、
+  `session-contract:check`、`maintain:check`、`prompt-hit`、`npm run check` 全绿。
+
+## [Unreleased] — 真发 `retry` 边（W-P1-2）
+
+> P1-2：验证步第一次无变化且池中有同族替代时，真发既有树上的 `verify --retry→ select` 边，
+> 而不是等连续无变化阈值白烧预算。每 leg ≤1 次；retry 本身不产生动作、不计预算。
+
+### 新增/变更
+
+- `src/app/pilot-verify.ts`：把 `verify` 状态判定（信封 / 无变化记账 / retry / 连续 inert 停车）
+  从 800 行的 `pilot-runtime` 抽出；`retry` 只做路由决定，动作仍只由 `invoke` 执行。
+- 替代候选必须**同 affordance 族 + 同 tag、与 goal 词面相关、非聚合容器**且未禁选；
+  `PilotLedger.retry()` 记一次 retry 并把该目标标成 `no_change`（规则档不再复读；已有失败码不覆盖）。
+- 替代用 **esig 身份**跨重抽池解析（不是位置 ref）；`select` 一次性消费，`drive` 入口重置。
+- retry 回程标记 `retryPending`：替代候选仍无变化 → 立即 `stuck_inert`；成功后才回到连续阈值，
+  不会把整 leg 后续任何无变化都判停。
+
+### 验证
+
+- `verify:pilot` 45/45：`retry.html` 第一次 `changed:false` → retry 选同族相关替代 → 第二次
+  `changed:true`，`stepCount=2`、`ledger.retryCount()===1`；`retry-inert.html` 真场景 retry 回程仍无变化
+  → `stuck_inert`；`verifyStepOf` 纯函数断言“retry 后成功再无变化回到连续阈值”。
+- `verify:session-drive` 九场景、`verify:pilot-loop` 4 组、`bridge:test` 39/39、
+  `session-contract:check`、`maintain:check`、`prompt-hit`、`npm run check` 全绿。
+
+## [Unreleased] — 弃权原因 + 四义闭环（W-P1-1）
+
+> P1-1：把「引擎放弃继续驾驶」的原因从 `low_confidence` 里分出来：`abstain_reason` 闭集
+> （`no-valid-target` / `blocking-precondition` / `needs-human-value`）；`unblock_actions` 给
+> `needs_value` 一条结构化 `resume` 占位。`precondition_named` 与 `abstain_reason` 互斥；
+> `abstain_reason` 可与顶层 `low_confidence_kind` 并存（后者说池/模型处境，前者说引擎为何
+> 不再前进）。全部 additive，停因闭集不变。
+
+### 新增
+
+- `PILOT_ABSTAIN_REASONS` / `PilotAbstainReason`、`PilotUnblockAction`；`pilot-attribution.ts`
+  新增 `abstainReasonOf`（池空/模型弃权/缺值）与 `unblockActionsOf`（`needs_value` 的键名占位）。
+- handoff 顶层 `abstain_reason` / `unblock_actions`；`session-driver` 与桥 `driveHandoff` 有界投影；
+  `SESSION_HANDOFF_CAP_TABLE` 加 5 行（reason=闭集最长 21、actions 3、cmd 20、args 200、args 固定键数 1）。
+
+### 验证
+
+- `verify:pilot` 43/43：池空 → `abstain_reason:"no-valid-target"`；`needs_value` →
+  `abstain_reason:"needs-human-value"` + `unblock_actions[0]={cmd:"resume",args:{value:"<Search term>"}}`；
+  遮挡/全排除 → 只出 `precondition_named`，不出 `abstain_reason`；池空/模型弃权 →
+  `abstain_reason` 与 `low_confidence_kind` 并存；原样直传 `<键名>` 占位（字符串/对象两形）→
+  `config_error`，不写入页面；纯函数断言两义互斥与并存两种关系。
+- `verify:session-drive` 九场景、`verify:pilot-loop` 4 组、`bridge:test` 39/39（abstain/unblock
+  有界投影到达）、`session-contract:check`、`maintain:check`、`prompt-hit`、`npm run check` 全绿。
+
+## [Unreleased] — 归因键：`policy_refused` / `precondition_named` / `internal_error`（W-P0-5）
+
+> P0-5：策略拒绝与引擎可命名的前置条件从「无语义的 stuck_inert/low_confidence」里分出来；
+> 未预期异常的原文进交接 evidence。停因闭集不变，全部为顶层 additive 键。
+
+### 新增
+
+- `src/app/pilot-attribution.ts`：`policyRefusedFor`（`DESTRUCTIVE_PATTERNS` 单源）、
+  `modalPreconditionFromRejection`（本次 `unhittable:covered`）、`allForbiddenPrecondition`
+  （`forbidden >= pool_size`）、`attributionFacts`。
+- `PilotPolicyRefused` / `PilotPreconditionNamed` 与交接顶层键 `policy_refused`/`precondition_named`；
+  `SESSION_HANDOFF_CAP_TABLE` 加 7 行（key/requested/effective/name/evidence 各自 cap），桥
+  `driveHandoff` 有界投影。
+- `precondition_named` 一旦命名，**顶层**不再输出 `low_confidence_kind`（两义互斥；观测计数仍留在
+  evidence）；`modal-blocking` 只认**本次**动作前拒绝，不用账本历史（resume/成功动作即清）；
+  摘要方向同步为“先关弹层/遮罩”，不再沿用全排除方向。
+- `handoffWhyEvidence` 加 `internal_error`（仅 `stuck_inert`，原文有界进 evidence，不上顶层）。
+
+### 验证
+
+- `verify:pilot` 42/42：危险词面 → 顶层 `policy_refused` + pilot trace 的 drive 行
+  `action.code:"risk_declined"`；遮挡夹具 → `precondition_named.name:"modal-blocking"` 且
+  `low_confidence_kind` 不出现；注入未预期异常 → evidence `internal_error` 原文保留。
+- `verify:session-drive` 九场景、`verify:pilot-loop` 4 组、`bridge:test` 39/39（policy/precondition
+  有界投影到达）、`session-contract-gen` 新增 `driveHandoff` ↔ 交接表双向顶层键校验；`session-contract:check`、
+  `maintain:check`、`prompt-hit`、`npm run check` 全绿。
+
+## [Unreleased] — 降级可见：`degraded` 与默认监督档（W-P0-4）
+
+> P0-4：决策源降级不再只藏在控制台日志。`pilot_end` 与 `drive_status` 带
+> `degraded:{reason:"provider_degraded"|"rules_only", since, scope:"run"}`（仅非空出现）；
+> `drive_status` 同时暴露 `supervision:"rescue"`。健康 run 不出现 `degraded` 键（旧形状不变）。
+
+### 新增
+
+- `PILOT_DEGRADED_REASONS` / `PilotDegraded` 闭集；`src/app/pilot-degraded.ts` 统一判定
+  （运行中 provider 降级 → `provider_degraded`；rulesOnly/装配失败 → `rules_only`；本地模型
+  工件装配错 → `config_error`）。装配失败时显式清空进程内全局安装，避免同进程 lane 串上一轮 provider。
+- `pilot_end` 新增 `degraded`（仅非空）；`SessionPilotDriver.statusBody` 新增
+  `degraded` + `supervision:"rescue"`。
+- `pilot_end` 摘要构造抽到 `src/app/pilot-end.ts`（`pilot-runtime` 800 行，硬顶内）；`supervision`
+  同时进 `pilot_end`/summary 白名单，桥 `driveSummary`/`driveResult` 有界投影（`supervisionMaxChars`）。
+- 桥 `driveResult` / `driveSummary` 投影 `degraded`（reason/scope 有界、since 数字）；
+  `driveResult` 放行 `supervision`；`SESSION_EVIDENCE_CAP_TABLE.summary` 新增 `degraded` 与
+  `degradedReasonMaxChars`/`degradedScopeMaxChars`（`session-contract-gen --write`）。
+
+### 验证
+
+- `verify:pilot` 40/40：403 stub → `stop_code:no_model_runtime` + `pilot_end.degraded.reason:
+  "provider_degraded"`，且交接块 `low_confidence_kind` 不出现；本地工件缺失 → `config_error`
+  降级（不伪装 low_confidence）；健康 arrival 无 `degraded` 键。
+- `verify:session-drive` 九场景：真实无法达 provider → `drive_status`/`drive_close` 的
+  `degraded.reason:"provider_degraded"` + `supervision:"rescue"`；健康 run 的 close summary
+  无 `degraded`；`bridge:test` 39/39：summary/status 的 `degraded`/`supervision` 有界投影到达。
+- `verify:pilot-loop` 4 组、`session-contract:check`、`maintain:check`、`prompt-hit` 全绿；
+  `npm run check` exit 0。
+
+## [Unreleased] — 证明分层：`verified` / `proof` / `signal_source`（W-P0-3）
+
+> P0-3：`pilot_end.ok` 语义不变；新增 `verified`（只认预声明 final_signal）与 `proof`
+> （`predeclared | agent_declared | none`）；交接块在已预声明完成信号时带 `signal_source`。
+> Agent 现场 `finish{signal}` 成立只算 attested——完成仍只认信号，但「谁声明的」必须可辨。
+
+### 新增
+
+- `PILOT_PROOFS` / `PilotProof` 闭集；`PilotRuntime.proof` 由 `drive`（预声明成立）或
+  `finish`（Agent 声明成立）置位，`abort` 归零。
+- `pilot_end` 新增 `verified`、`proof`（`ok` 保持不变：仍只表示停在 `final_signal_held`）。
+- `PilotHandoff.signal_source`：仅交接时已预声明 `final_signal` 出现（`predeclared`）；
+  Agent 未验证的声明不透传到交接块。
+- 引擎投影 `projectHandoff`、`PILOT_END_KEYS`、桥 `driveHandoff`/`driveSummary`/`driveResult` 与
+  `SESSION_HANDOFF_CAP_TABLE` / `SESSION_EVIDENCE_CAP_TABLE.summary` 同步（`session-contract-gen --write`）；
+  `drive_status` 终态带 `verified`/`proof`。
+- `drive_command finish{signal}` 会话/桥两层接线：`driveCommandProblem` 用 `validateSignalSpec` 校验、
+  `driveCommandLine` 透传、桥 `driveCommandOp` 透传；回执 `command.finished/signal_held` 可达。
+- `finish{signal}`：**预声明成立优先**（双成立也记 `predeclared`/`verified:true`，与「verified 只认
+  预声明」一致）；预声明不成立而 Agent 信号成立 → `agent_declared`；回执 `command.proof` 说明是哪一种。
+  `finish` 公共入口要求 `proof` 非 none 才 `ok:true`，堵住外部注入 `final_signal_held` 造
+  `ok:true+proof:none`。
+
+### 验证
+
+- `verify:pilot` 39/39：新增「agent 现场 finish 只算 attested」（`ok:true, verified:false,
+  proof:"agent_declared"`）；`arrival`/`needs_value` 断言预声明路径 `verified:true,
+  proof:"predeclared"`；无预声明交接不出现 `signal_source`。
+- `verify:session-drive` 八场景（新增会话面 `driveCommand finish{signal}` → `agent_declared`）；
+  `verify:pilot-loop` 4 组、`bridge:test` 39/39（新增 `signal` 透传/`signal_source`/summary 证明）、
+  `session-contract:check`、`maintain:check`、`npm run check` 全绿。
+
+## [Unreleased] — 走查产物闭环：done 归纳 + 终局信号映射不变量（W-P0-2）
+
+> P0-2：`session export --induce` 用会话 `--record` 捕获的 before/after 状态快照归纳每步 `done`；
+> `--final-signal` 映射 `meta.invariants[0]`；未归纳步缺省失败（`--allow-unresolved` 才写 draft）；
+> 缺 `final_signal` 直接是 draft（不需要该旗标）。
+
+### 新增
+
+- `src/app/pilot-state-capture.ts`：`PilotStateCapture`——驾驶步前/后各落一份
+  `states/<step>-{before,after}.json`（`maxWitness: 120`），捕获失败只降级为日志，不打断驾驶。
+- `PilotOptions.captureStates` + `SessionPilotDeps.captureStates`：会话开了 `--record` 才由
+  `SessionRuntime` 注入；不声明 = 不捕获（旧行为不变）。
+- `src/app/pilot-attach.ts`：attach 起步判定从 `pilot-runtime` 抽出（`runAttachStart`；响应/停因语义不变），
+  让 `pilot-runtime` 回到 800 行硬顶内（791 行）。
+- `session export` 四个开关：`--induce`（归纳 done）、`--allow-unresolved`（draft 出口）、
+  `--final-signal <JSON>`（映射 invariant）、`--states-dir`（快照目录，缺省 `<record 目录>/states`）；
+  `ExportResult` 新增 `induced` / `draft`。
+- `RecordedAction.step`：pilot 驾驶步号（状态快照的键）；会话 record 与 pilot trace 两个 reader 都保留。
+  `RecordedAction.i` 的基数差异（pilot 0 基 / 会话 1 基）写进类型注释，归纳只认 `step`。
+
+### 变更
+
+- `session export` 缺省仍是骨架；`--induce` 时：每步 done 取 `induceSignals` 候选，排序
+  `all_of` > 非 URL DOM > URL（false→true 判别），`--final-signal` 过 `validateSignalSpec` 后写成
+  `meta.invariants[0]`；弱 done（裸否定、`isWeakNegativeSignal`）不单独采用，可用 URL 正向锚组合；
+  未归纳步**缺省失败**
+  （`--allow-unresolved` 才写 draft）；无 `final_signal` = draft（invariants 空，不计落地率）。
+- `pilot-runtime` 的 attach 起步改走 `runAttachStart`（响应形状/停因语义不变；`browser_dead` 的
+  reason 仍走 `errMsg` 的首行+截断）。
+- **状态快照含普通输入框明文值**（`WITNESS_JS` 只掩码 password/file/hidden）：它只落 pilot
+  证据目录、不进仓库/桥/响应；敏感值仍走 `secretSlots`/`--slot-file`，不要把 `states/` 当可分享产物。
+- 归纳只认显式 `action.step`：手写 `act` 行没有 step = 不可归纳，**不按数组位置猜**（否则会把
+  pilot 另一条动作的快照绑成自己的 done）；非 induce 导出模板保持基线（` * ` 前缀与 invariant 注释逐字不变）。
+- `--final-signal` 不带 `--induce` 也过 `validateSignalSpec`；`draft` 从产物事实算（非 induce 骨架、
+  缺 final_signal、有未归纳步都为 true），不再把占位符骨架标成 `draft:false`。
+- 空会话 record + `--induce` 直接失败（不写 `steps:0`）；快照捕获有界（`page.evaluate` 不返回时按
+  `ELEMENT_EVAL_TIMEOUT_MS` 超时降级），不再可能把驾驶热路径挂在无界等待上。
+
+### 验证
+
+- `verify:pilot-loop` 扩展（4 组断言）：真会话 2 个 pilot 步 + 1 个手写 act + 第 3 个 pilot 步——
+  happy path `--induce` 两步全归纳（`induced=2`、`draft=false`、无 TODO）、`apps check` dry、
+  `runScriptApp` **零介入真跑**、不变量 held；缺快照 → 缺省失败 / draft；无 `final_signal` → draft；
+  混用导出中手写 act 保持 TODO（不绑第 3 个 pilot 步的快照）；空 record 失败；非法 `--final-signal`
+  即使不带 `--induce` 也失败；非 induce 模板与 draft 口径回归；状态捕获 evaluate 不返回时 5s 内退出。
+- `verify:pilot` 38/38、`verify:session-drive` 七场景、`maintain:check`、`npm run check` 全绿。
+
+## [Unreleased] — 走查产物链修复（pilot 动作进会话 `--record` + 导出兼容读）
+
+> P0-1（`docs/MAIN_DRIVER_IMPLEMENTATION_PLAN.md`）：让「导出 → 零介入重放」先有输入。
+> 此前 pilot 只写 `pilot-trace.jsonl`，而 `session export` 只认会话 `--record` 的顶层 `op` 行；
+> 两条流互不相认，走查跑通也导不出动作（指向 pilot trace 判 problem、指向空会话 record 写出 `steps:0` 骨架）。
+
+### 新增
+
+- `src/app/pilot-record.ts`：`recordRowFromPilotLine`（唯一映射）——`type:"drive"` → 会话 record
+  平铺动作行；`handoff`/`command` 不映射（证据不是动作）。`observe_hints` 由 `suggestHints` 自证、
+  去重、≤4，导出器不再让作者从 40 字截断标签反推。
+- `PilotRuntime` 构造第 4 参 `recordSink`：旁路钩子**先于** trace 写，trace 写失败不连坐会话记录。
+- `SessionRuntime.recordPilotLine`：只在开 `--record` 时写；序号走会话 `actionCount`（与手写 act 同序列），
+  未开记录的会话行为不变。
+- `session-export.ts`：`detectRecordKind`（首行判别 session/pilot）、`readPilotTrace`（无会话 record 的
+  兼容读）、`exportSessionRecord` 走 `readAnyRecord` 分派；pilot trace 的 action 映射复用
+  `recordRowFromPilotLine`（单一出处，两条导出输入不会各长一套）；旧会话 record 路径仍走 `readRecord`，
+  逐字节不变。
+- `PilotStepRecord.action.observe_hints` / `DrivingStep.observe_hints`：记录可照抄候选，只进记录/证据。
+
+### 变更
+
+- pilot 驾驶的动作**另写**会话 `--record` 流（此前自述「不写」）；pilot trace 仍是完整证据，两条流各司其职。
+- 会话 record 的 `i` 与手写 act/tab 同一序：pilot 行先自增再落盘，混用时不重复、不留空洞。
+- **pilot 格式的 trace 若 0 动作，`session export` 现在失败**（`pilot trace contains no driving actions`），
+  不再写 `steps:0, ok:true` 的空骨架；会话格式的空 record 保持既有行为（D10）。
+- `verify:session-drive` 场景 6→7：新增「pilot 动作进会话 record」；头部注释同步。
+- 新增 `npm run verify:pilot-loop`（3 组断言：纯映射 / 真会话 2 步 → `readRecord` → `exportSessionRecord`
+  steps=2 → dry 通过 + 同 session 的 pilot trace 逐字段一致 / 格式判别与纯证据 trace 导出失败）；
+  `verify:lanes` 23→24，`AGENTS.md` 命令与 lane 清单同步。
+
+### 验证
+
+- `verify:pilot-loop` 3 组全过（会话 record 2 步 → export steps=2 → dry；pilot trace 成功导出同样 steps=2；
+  两条输入字段级等价；纯证据 trace 导出失败；空 `op` 被拒绝）；`verify:session-drive` 七场景；
+  `verify:pilot` 38/38；`bridge:test` 38/38；`session-contract:check`、`maintain:check`、`npm run check` 全绿。
+
 ## [Unreleased] — `apps new` 骨架生成物语法修复（块注释终止序列）
 
 ### 修复

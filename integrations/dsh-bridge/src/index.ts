@@ -1113,17 +1113,15 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'Start a state-preserving authoring session against one live page. `open` returns `session_id`; '
-        + 'then call `observe`/`act`/`goto`/`read`/`extract`/`signal`/`wait_for`/`snapshot`/`tab`; `close` ends '
-        + 'it. Calls do not re-navigate, so SPA state survives. Use it to try a flow step by step or debug '
-        + 'one failing step; `*_run` is completion truth: this tool '
-        + 'never judges completion. `observe` returns verified hint candidates; `act` needs an explicit '
-        + '`value`. Errors return `{ok:false, code, reason}` and keep the session alive. Sessions expire '
-        + 'after an idle TTL. `drive` ops run the pilot in this session\'s page (same browser, no '
-        + 're-navigation; state kept); evidence carries `pilot:true`/`attached:true`, never a run verdict. '
-        + 'A `drive` while a handoff is already open does not silently continue: it returns '
-        + '`code:"handoff_open"` with `reused:true`, the echoed `handoff_open` and `goal_ignored?` — use '
-        + '`drive_command` to continue that run, or start a new session for a different goal.',
+      'State-preserving authoring session on one page. `open` returns `session_id`; then '
+        + '`observe`/`act`/`goto`/`read`/`extract`/`signal`/`wait_for`/`snapshot`/`tab`; `close` ends. '
+        + 'Calls do not re-navigate, so SPA state survives. Use it to try a step or debug one; '
+        + '`*_run` is completion truth, this tool never judges completion. `observe` returns verified '
+        + 'hint candidates; `act` needs explicit `value`. Errors return `{ok:false,code,reason}` and '
+        + 'keep it alive; sessions expire after idle TTL. `drive` runs the pilot in this page (same '
+        + 'browser, no re-navigation); evidence carries `pilot:true`/`attached:true`, never a verdict. '
+        + '`drive` with an open handoff returns `code:"handoff_open"`, `reused:true`, `handoff_open`, '
+        + '`goal_ignored?` — use `drive_command` or a new session.',
     parameters: {
       op: {
         type: 'string', required: true,
@@ -1288,6 +1286,16 @@ export function apply(ctx: Context, config: Config): void {
         type: 'object', additionalProperties: true,
         description: 'drive: optional completion signal (same signal language as run done / pilot final-signal).',
       },
+      intent: {
+        type: 'object', additionalProperties: true,
+        description: 'drive: declared intent constraints (W-INTENT-1a). Engine evaluates typed probes and '
+          + 'reports enforced/violated/undecidable; it never relaxes or acts on the result.',
+      },
+      policy: {
+        type: 'object', additionalProperties: true,
+        description: 'drive: optional caller policy (only tightens; completion.attest enables the endpoint consult; '
+          + 'callers cannot grant waivers/handoff). Invalid policy is config_error before pilot construction.',
+      },
       max_steps: {
         type: 'integer',
         description: `drive: driving-step budget ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} `
@@ -1315,14 +1323,19 @@ export function apply(ctx: Context, config: Config): void {
       cmd: {
         type: 'string', enum: BRIDGE_DRIVE_COMMANDS,
         description: 'drive_command: fallback instruction (closed set). `resume` continues after a handoff '
-          + '(hint/value/target/skip), `redirect` changes the goal/URL, `finish` closes with a signal check, '
-          + '`abort` ends the walkthrough. `resume`/`redirect` on a terminal driver are refused with '
-          + '`drive_terminal` (+reason) / `budget_exhausted`; start a new session to drive again.',
+          + '(hint/value/target/skip), `redirect` changes the goal/URL, `finish` closes with a signal check '
+          + '(pass the signal in `signal`; a pre-declared final_signal also works), '
+          + '`abort` ends the walkthrough, `answer` answers an open consult (approve|reject). '
+          + '`resume`/`redirect` on a terminal driver are refused with `drive_terminal` (+reason) / '
+          + '`budget_exhausted`; start a new session to drive again.',
       },
       hint: {
         type: 'string',
         description: 'drive_command `resume`: name a sharper target (a unique hit runs deterministically, no model call).',
       },
+      consult_id: { type: 'string', description: 'drive_command `answer`: id from the consult block.' },
+      answer: { type: 'string', enum: ['approve', 'reject'], description: 'drive_command `answer`: approve|reject the open consult.' },
+      reason: { type: 'string', description: 'drive_command `answer`: optional human-readable reason.' },
       skip: {
         type: 'boolean',
         description: 'drive_command `resume`: add the last picked target to the skip set and continue without naming '

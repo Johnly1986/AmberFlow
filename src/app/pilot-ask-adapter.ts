@@ -125,7 +125,7 @@ export class PilotAskAdapter {
       ready: async () => {
         const mw = this.mwRef();
         await mw.ready();
-        return { rulesOnly: mw.rulesOnly };
+        return { rulesOnly: mw.rulesOnly, configError: mw.configError };
       },
       extract: async (page, wide) => {
         const mw = this.mwRef();

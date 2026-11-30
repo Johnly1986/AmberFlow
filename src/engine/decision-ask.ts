@@ -47,7 +47,7 @@ const LAYER1_CHARS_PER_CANDIDATE = 40;
  */
 export interface DecisionAskHost {
   /** 解析决策源并回报模型是否在位（`mw.ready()` + `rulesOnly` 的折叠；缺模型 = 如实 no_model）。 */
-  ready(): Promise<{ rulesOnly: boolean }>;
+  ready(): Promise<{ rulesOnly: boolean; configError?: string | null }>;
   /** 抽池：wide=false = 窄/默认可视窗；wide=true = 低置信宽扫视图。失败可抛（引擎按宽扫失败处理）。 */
   extract(page: ProviderPage, wide: boolean): Promise<ElemPool>;
   /** 池内闭集投票（唯一模型询问通道；模型只票 ref，不生成动作）。 */
@@ -226,9 +226,15 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
         }, goal, pool, notes);
 
       // ⓪ 模型不在位 = 如实 no_model（绝不装会抛的 runtime，也不伪装弃权）。
-      if (ready.rulesOnly) {
+      // 本地工件路径坏（configError）同样是「模型不可用」，不能降级成 low_confidence。
+      if (ready.rulesOnly || (ready.configError ?? "") !== "") {
         return {
-          kind: "no_model", asked: 0, reason: { code: "no_model_runtime" }, executionPool: null,
+          kind: "no_model", asked: 0,
+          reason: {
+            code: "no_model_runtime",
+            ...((ready.configError ?? "") === "" ? {} : { detail: ready.configError as string }),
+          },
+          executionPool: null,
           context: { layers: receipts(null, null) },
         };
       }

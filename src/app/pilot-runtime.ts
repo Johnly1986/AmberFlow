@@ -19,7 +19,6 @@
  * （intervention 合同形状），stdin JSONL 只认 resume/redirect/finish/abort。单行失败纪律与
  * session 同源：坏行只回执一条错误、继续等下一条；只有 finish(成立)/abort/EOF 关闭会话。
  */
-import fs from "node:fs";
 import path from "node:path";
 import { buildMiddleware } from "./middleware-factory.ts";
 import { createCtx, type Ctx } from "./ctx.ts";
@@ -35,7 +34,7 @@ import {
 } from "../engine/executor.ts";
 import { elemFamily, esig, urlOf } from "../engine/extraction.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
-import { DESTRUCTIVE_PATTERNS, hintCandidates, hintMatch } from "../engine/rules.ts";
+import { hintCandidates, hintMatch, suggestHints } from "../engine/rules.ts";
 import { foldNestedDuplicates, pickRejection } from "../engine/executor-actionability.ts";
 import { DEFAULT_SETTLE, settle } from "../engine/settle.ts";
 import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
@@ -54,23 +53,29 @@ import {
 } from "./pilot-value-need.ts";
 import { clipText } from "../support/text.ts";
 import {
-  emitStepRequest as emitStepRequestEvidence, envelopeStopNow, envelopeStopOf, finalSignalFact, finalSignalHeldImpl,
-  type EnvelopeStop, frameExclusionsOf, handoffEvidence, handoffWhyEvidence, lowConfidenceKindOf,
-  stopFactsOf, topHandoffFacts, weakPicksFrom, whyStuckSummary,
+  emitStepRequest as emitStepRequestEvidence, envelopeStopNow, envelopeStopOf, finalSignalHeldImpl,
+  type EnvelopeStop, frameExclusionsOf, handoffEvidence,
 } from "./pilot-evidence.ts";
 import { handlePilotLine, type PilotCommandTarget } from "./pilot-commands.ts";
-import { PILOT_AWAIT_PICK, PILOT_DEFAULT_MAX_STEPS, PILOT_INERT_LIMIT, drivingGoalText, pilotExitCode, unblockHintsFor, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode } from "./pilot-contract.ts";
-
+import { runAttachStart } from "./pilot-attach.ts";
+import { PilotStateCapture } from "./pilot-state-capture.ts";
+import { verifyStepOf } from "./pilot-verify.ts";
+import { buildHandoff } from "./pilot-handoff.ts";
+import { evaluateIntent, type PilotIntentResult } from "./pilot-intent.ts";
+import { PilotTraceWriter } from "./pilot-trace-writer.ts";
+import { PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_DEFAULT_MAX_STEPS, PILOT_DEFAULT_SUPERVISION, PILOT_INERT_LIMIT, drivingGoalText, pilotExitCode, type PilotConsult, type PilotDegraded, type PilotHandoff, type PilotOptions, type PilotProof, type PilotRecordLine, type PilotStopCode } from "./pilot-contract.ts";
+import { degradedOf } from "./pilot-degraded.ts";
+import { mergePolicy, pilotPolicyProblem, waiverFor } from "./pilot-policy.ts";
+import { pilotEndSummary, writePilotEnd } from "./pilot-end.ts";
+import { policyRefusedFor } from "./pilot-attribution.ts";
 /** 驾驶日志/交接的输出面（CLI 注入 stdout JSONL；测试可替换）。 */
 export interface PilotSink {
   respond(obj: Record<string, unknown>): void;
 }
-
 const MAX_LABEL = 40;
 /** 动作目标上限：与 hint 匹配口径一致（`full_label` ≤200）。`label` 只是模型视图的 40 字前缀，
  *  拿它当动作目标会在长标签上精确匹配落空——跨 frame/AX 长标签元素尤其常见。 */
 const MAX_HINT = 200;
-
 export class PilotRuntime implements PilotCommandTarget {
   readonly runId: string;
   readonly outDir: string;
@@ -78,52 +83,43 @@ export class PilotRuntime implements PilotCommandTarget {
   readonly sink: PilotSink;
   readonly hosts: string[] | null;
   private readonly maxSteps: number;
-  /** floor 优先级与 run 同链（app-runner-policy conf_floor）：CLI > provider 自报 > 缺省。 */
   private confFloor: number;
   readonly slots: Record<string, string>;
-
   private session: BrowserSession | null = null;
   private mwHolder: BrowserMiddleware | null = null;
   private ctxHolder: Ctx | null = null;
   private traceRef: AppTrace | null = null;
-  private recordStream: fs.WriteStream | null = null;
-  private recordPath: string | null = null;
-  /** 记录流写失败（ENOSPC/EIO）后永久停用：不再写、不再重建（重建只会反复失败）。 */
-  private recordFailed = false;
+  private traceWriter: PilotTraceWriter | null = null;
+  private readonly recordSink: ((line: PilotRecordLine) => void) | null;
+  private readonly stateCapture: PilotStateCapture | null;
   resumeHint: string | null = null;
   private lastError: string | null = null;
-  /** 最近一次信封/导航失败判定（越界落地 URL 或错误页原文；各自只随对应停因进证据）。 */
   private gate: EnvelopeStop | null = null;
-  /** 驾驶者：model = 决策模型投票（缺省）；agent = 每步等 Agent resume{hint} 点名（零模型票）。 */
   readonly driverMode: "model" | "agent";
-  /** 本地 laya checkpoint 名（配置 > 缺省 english；在线 provider 档不消费它）。 */
   private readonly checkpointId: string;
-  /** 发起方声明的任务页 URL 子串（null = 不判；见 PilotOptions.expectUrl）。 */
   private readonly expectUrl: string | null;
-  /** 附着模式（内部 seam）：驾驶宿主已打开的页面，不重新导航。started 与终态摘要都带 attached。 */
   private readonly attached: boolean;
-  /** 最近一轮被 hosts 信封排除的子 frame（交接证据与解锁建议用；每轮重算）。 */
   private excludedFrames: Array<{ origin: string; index: number }> = [];
-  /** 决策源装配结果（结束摘要的 asks/cache 取数口；装配失败 = null，摘要走本面计数兜底）。 */
   private applied: AppliedSpec | null = null;
-  /** 最近一次驾驶轮用的池（交接时落池快照；改道/换页即失效置 null）。 */
   lastPool: ElemPool | null = null;
-  /** 最近一次驾驶选中的 ref（resume.skip 禁选的对象）。 */
   lastPickedRef: string | null = null;
-  /** 未决值需求（needs_value 的选中目标；resume 字符串值的确定性绑定键 + 键漂移回放身份）。 */
   valueNeed: ValueNeed | null = null;
-  /** 已消费值的目标：同控件下轮换键时记录值仍可回放（换页/改道即清）。 */
   private lastValueNeed: ValueNeed | null = null;
-  /** resume 字符串值：hint 命中时注入**命中目标**的值袋键（值跟着 hint 目标走）。 */
   pendingValue: string | null = null;
-  /** 上一次 resume 的 hint 落空（下次交接 evidence 可见；落交接后清空，不粘）。 */
   private missedHint: string | null = null;
-  /** 最近一次模型**显式弃权**的事实（交接后清）。 */
   private modelAbstain: { pool_size: number; asks: number } | null = null;
   aborted = false;
-
+  private retryUsed = false;
+  private retryPending = false;
+  private abstainCount = 0;
+  private preconditionCount = 0;
+  private readonly effectivePolicy: import("./pilot-contract.ts").PilotEffectivePolicy | null;
+  private retryPick: { sig: string; tag: string } | null = null;
+  private retryInFlight = false;
+  private readonly waiverUses = new Map<string, number>();
+  private policyRefused: import("./pilot-contract.ts").PilotPolicyRefused | null = null;
+  private modalCovered: string | null = null;
   stepCount = 0; inertRun = 0;
-  /** 本面口径的模型咨询数兜底（applied.asks 在场时以 provider 计数为准）。 */
   private modelAsks = 0; private rulePicks = 0; private modelPicks = 0;
   private handoffCount = 0;
   fallbackCount = 0;
@@ -134,15 +130,29 @@ export class PilotRuntime implements PilotCommandTarget {
   /** 本轮 ref 键禁选视图（每轮抽池后由账本按新 esig 重算；模型票/证据消费）。 */
   readonly forbidden = new Set<string>();
   handoffOpen: PilotHandoff | null = null;
+  attestConsult: PilotConsult | null = null;
+  private intentResult: PilotIntentResult | null = null;
+  private attestApproved = false;
+  private attestRejected = false;
   finished = false; stopCode: PilotStopCode | null = null;
-
-  constructor(opts: PilotOptions, sink: PilotSink, runId?: string) {
-    this.opts = opts; this.sink = sink;
+  proof: PilotProof = "none";
+  degraded: PilotDegraded | null = null;
+  constructor(
+    opts: PilotOptions,
+    sink: PilotSink,
+    runId?: string,
+    recordSink?: (line: PilotRecordLine) => void,
+  ) {
+    this.opts = opts; this.sink = sink; this.recordSink = recordSink ?? null;
+    const appProblem = opts.appPolicy == null ? null : pilotPolicyProblem(opts.appPolicy);
+    this.effectivePolicy = (opts.policy == null && opts.appPolicy == null) || appProblem !== null
+      ? null : mergePolicy(null, opts.appPolicy, opts.policy);
     this.runId = runId ?? `${Date.now().toString(36)}-${process.pid}`;
     // 信封只来自声明：未声明 = 不设防（不推断入口 URL——那会把「未声明」变成「只准待在入口 host」）。
     const declared = (opts.hosts ?? []).map((h) => h.trim()).filter((h) => h !== "");
     this.hosts = declared.length > 0 ? declared : null;
     this.maxSteps = Math.max(1, Math.min(200, opts.maxSteps ?? PILOT_DEFAULT_MAX_STEPS));
+    if (this.effectivePolicy?.budget.max_steps != null) this.maxSteps = Math.min(this.maxSteps, this.effectivePolicy.budget.max_steps);
     this.confFloor = typeof opts.confFloor === "number" && Number.isFinite(opts.confFloor)
       ? Math.max(0, Math.min(1, opts.confFloor)) : DEFAULT_CONF_FLOOR;   // 单源：全局缺省
     this.slots = { ...(opts.slots ?? {}) };
@@ -160,25 +170,20 @@ export class PilotRuntime implements PilotCommandTarget {
     this.outDir = opts.outDir && opts.outDir.trim() !== ""
       ? path.resolve(opts.outDir)
       : path.join(amberflowHome(opts.env ?? process.env), "pilot", this.runId);
+    this.stateCapture = opts.captureStates === true
+      ? new PilotStateCapture(path.join(this.outDir, "states"), (l) => this.log(l))
+      : null;
   }
-
   private log(line: string): void {
     this.sink.respond({ type: "log", unsolicited: true, line });
   }
-
-  /** 兜底指令分派面的回执出口（pilot-commands 只经接口回调，不直接碰 sink）。 */
   respond(obj: Record<string, unknown>): void {
     this.sink.respond(obj);
   }
-
-  /** 未决值需求的值袋键（pilot-commands 字符串值键序：target ?? 本键 ?? "resumed"）。 */
   valueNeedKey(): string | null {
     return this.valueNeed === null ? null : this.valueNeed.key;
   }
-
-  /** resume 字符串值跟着 hint 目标走：写进命中元素的值袋键（fill/select 随即消费）。 */
   private bindPendingValue(el: Elem, value: string | null): void { if (value !== null) this.slots[valueKeyOf(el)] = value; }
-
   /** 驾驶面 middleware（惰性建）。公开是给证据/校验面读同一份实例，不是给状态改它。 */
   mw(): BrowserMiddleware {
     if (this.mwHolder === null) {
@@ -199,7 +204,6 @@ export class PilotRuntime implements PilotCommandTarget {
     }
     return this.mwHolder;
   }
-
   private ctx(): Ctx {
     if (this.ctxHolder !== null) return this.ctxHolder;
     const trace = newTrace({
@@ -219,7 +223,6 @@ export class PilotRuntime implements PilotCommandTarget {
     });
     return this.ctxHolder;
   }
-
   private async ensureSession(): Promise<BrowserSession> {
     if (this.session === null) {
       // 注入会话 = 宿主已经起好浏览器：不打印启动行，也不把启动失败算成 pilot 的导航失败。
@@ -232,30 +235,17 @@ export class PilotRuntime implements PilotCommandTarget {
     }
     return this.session;
   }
-
   async page(): Promise<AnyPage> {
     const s = await this.ensureSession();
     return s.page as AnyPage;
   }
-
   record(line: PilotRecordLine): void {
-    if (this.recordPath === null || this.recordFailed) return;
-    try {
-      let stream = this.recordStream;
-      if (stream === null) {
-        stream = fs.createWriteStream(this.recordPath, { flags: "a", encoding: "utf8" });
-        // 旁路记录写坏（如 /dev/full）时流会异步 emit "error"：接管降级，不打断驾驶。
-        stream.on("error", (e) => { this.recordFailed = true; this.recordStream = null; this.log(`record write failed: ${errMsg(e)}`); });
-        this.recordStream = stream;
-      }
-      stream.write(`${JSON.stringify(line)}\n`);
-    } catch (e) {
-      this.recordFailed = true;
-      this.recordStream = null;
-      this.log(`record write failed: ${errMsg(e)}`);
+    // 旁路钩子先走：它的可用性不该被 pilot trace 的写失败连坐。
+    if (this.recordSink !== null) {
+      try { this.recordSink(line); } catch (e) { this.log(`session record hook failed: ${errMsg(e)}`); }
     }
+    this.traceWriter?.record(line);
   }
-
   /**
    * 停驶现场四件套（截图/DOM/池快照/observe）：实现拆在 pilot-evidence.ts
    * （每件独立失败、独立缺字段——一件失败不掩盖停因本身）。
@@ -266,12 +256,10 @@ export class PilotRuntime implements PilotCommandTarget {
       lastPool: this.lastPool, observe: (o) => this.ctx().observe(o),
     });
   }
-
   /** 驾驶问句的 goal 底座（总目标 + 当前页/期望页 + 有界步史；实现见 pilot-contract.drivingGoalText）。 */
   private drivingGoal(url = ""): string {
     return drivingGoalText(this.opts.goal, this.history, url, this.expectUrl ?? "");
   }
-
   /**
    * 一步驾驶 = **走一遍浏览器决策树**（状态与转移表在 `pilot-tree.ts`，walker 在引擎
    * `decision-tree.ts`）。前置壳（任务页守卫 → 导航信封）由本方法强制、不在应用树里，因此
@@ -302,14 +290,21 @@ export class PilotRuntime implements PilotCommandTarget {
     if (out.kind === "stop") return out.code as PilotStopCode;
     return null;
   }
-
-  /** 状态 select：抽池 → resume 点名 → 规则档 → 模型票（三档同一认识论：前两档零模型票）。 */
   private async selectTool(b: DriveBoard): Promise<StateOutcome> {
     const elems = await this.extractPoolForDrive(b.page);
     const poolSize = Object.keys(elems).length;
     const hint = await this.takeResumeHint(elems, b.page);
     if (hint.kind === "ambiguous") { b.stopCode = "target_ambiguous"; return { result: "ambiguous" }; }
     if (hint.kind === "picked") return this.picked(b, elems, hint.ref, "rule", null, poolSize);
+    const want = this.retryPick; this.retryPick = null;
+    const retryRef = want === null ? undefined : Object.entries(elems).find(([, el]) => el.tag === want.tag
+      && esig(el).join("\u0000") === want.sig)?.[0];
+    if (retryRef !== undefined) {
+      this.retryInFlight = true;
+      return this.picked(b, elems, retryRef, "rule", null, poolSize);
+    }
+    // 身份落空不是 retry 回程：清回程标记，后续 inert 回到连续阈值，不能误判成 retry 失败。
+    if (want !== null) this.retryPending = false;
     const ruleRef = ruleRefOf(this.opts.goal, elems, this.ledger);
     if (ruleRef !== null) return this.picked(b, elems, ruleRef, "rule", null, poolSize);
     // agent 驾驶（消融对照臂）：决策权交还 Agent，不发模型票。
@@ -336,7 +331,6 @@ export class PilotRuntime implements PilotCommandTarget {
     };
     return this.picked(b, vote.pool, vote.ref, "model", evidence, Object.keys(vote.pool).length);
   }
-
   /** 抽池（settle 门 + 与 run 同一条抽取链）并重建本轮禁选集合。 */
   private async extractPoolForDrive(page: AnyPage): Promise<ElemPool> {
     let { elems } = await this.mw()._extractPoolSettled(page, "bucketed");
@@ -348,7 +342,6 @@ export class PilotRuntime implements PilotCommandTarget {
     for (const r of this.ledger.forbiddenRefs(elems)) this.forbidden.add(r);
     return elems;
   }
-
   /**
    * resume 点名（Agent 兜底）：hint 唯一命中即执行，不花模型票；歧义（签名互异 >1）只停不选、
    * 不静默回落；落空才回落规则档/模型路径。待注入值与点名**一次性消费**（不粘到更晚的点名）。
@@ -376,12 +369,10 @@ export class PilotRuntime implements PilotCommandTarget {
     this.missedHint = hint;
     return { kind: "miss" };
   }
-
   private picked(b: DriveBoard, pool: ElemPool, ref: string, by: "rule" | "model", evidence: PickEvidence | null, poolSize: number): StateOutcome {
     b.pick = { ref, pool, by, evidence, poolSize };
     return { result: "picked" };
   }
-
   /**
    * 状态 resolve：族判定 → 值绑定。族判定单源 `elemFamily`（textarea/contenteditable/
    * role=textbox|combobox|listbox 都归 fill/select，只看原生 tag 会推成不可执行的 click）。
@@ -414,7 +405,6 @@ export class PilotRuntime implements PilotCommandTarget {
     b.action = { el, op, bind, need, drift, targetFull, target, urlBefore };
     return { result: "bound" };
   }
-
   /**
    * 状态 invoke：动作前拒绝 → 危险闸门 → 执行。动作类型来自 affordance 族（红线①，永不来自
    * 模型文本）；危险闸门 default-deny（单源 DESTRUCTIVE_PATTERNS，actOnce 不经 run 的风险闸门）。
@@ -422,17 +412,33 @@ export class PilotRuntime implements PilotCommandTarget {
   private async invokeAction(b: DriveBoard): Promise<StateOutcome> {
     const pick = b.pick!;
     const { el, op, bind, need, drift, targetFull, target, urlBefore } = b.action!;
+    // 观察侧可照抄候选（导出器写 ctx.hint/ctx.command 用）：同一 `hintMatch` 自证唯一，
+    // 有界 ≤4；只进记录/证据，不参与动作语义，也不改变驾驶问句。
+    const observeHints = suggestHints(el, pick.pool);
+    const stepNo = this.stepCount + 1;
+    const retried = this.retryInFlight;
+    this.retryInFlight = false;
     // 连续拒绝达阈值 = 如实停（不做无意义重试）。
-    if (this.ledger.guardStop(el, target)) return { stop: "stuck_inert" };
+    if (this.ledger.guardStop(el, target)) { this.retryPending = false; return { stop: "stuck_inert" }; }
     // 动作前快速拒绝（pickRejection）：被覆盖/离屏的选中不执行、不耗步、不烧探针。
     const rejected = await pickRejection(this.mw(), b.page, pick.pool, pick.ref, op);
-    if (rejected !== null) { this.forbidden.add(pick.ref); this.ledger.bump(el, target, rejected); return { result: "rejected" }; }
-
-    if (DESTRUCTIVE_PATTERNS.some((x) => `${op} ${targetFull}`.toLowerCase().includes(x))) {
+    if (rejected !== null) {
+      this.modalCovered = rejected.startsWith("unhittable:covered") ? rejected : null;
+      this.retryPending = false;
+      this.forbidden.add(pick.ref); this.ledger.bump(el, target, rejected); return { result: "rejected" };
+    }
+    const refused = policyRefusedFor(op, targetFull);
+    const currentHost = (() => { try { return new URL(urlBefore).hostname; } catch { return null; } })();
+    const waiver = refused === null ? null : waiverFor(this.effectivePolicy, op, targetFull, currentHost, this.waiverUses, refused.key);
+    if (waiver !== null) this.waiverUses.set(waiver.key, (this.waiverUses.get(waiver.key) ?? 0) + 1);
+    if (refused !== null && waiver === null) {
+      this.policyRefused = refused;
       this.history.push({ op, target, ref: null, how: null, ok: false, changed: false, step: this.stepCount + 1,
-        picked_by: pick.by, ...(pick.evidence === null ? {} : { conf: pick.evidence.conf }) });
+        picked_by: pick.by, ...(pick.evidence === null ? {} : { conf: pick.evidence.conf }),
+        ...(observeHints.length === 0 ? {} : { observe_hints: observeHints }) });
       this.stepCount += 1;
-      const deniedAction = { op, target, ref: null, how: null, ok: false, changed: false, elapsed_ms: 0, code: "risk_declined" };
+      const deniedAction = { op, target, ref: null, how: null, ok: false, changed: false, elapsed_ms: 0, code: "risk_declined",
+        ...(observeHints.length === 0 ? {} : { observe_hints: observeHints }) };
       this.record({
         i: this.stepCount - 1, ts: new Date().toISOString(), type: "drive", goal: b.goal,
         picked_by: pick.by, ...(pick.evidence === null ? {} : { pick: pick.evidence }),
@@ -443,6 +449,7 @@ export class PilotRuntime implements PilotCommandTarget {
         op, target, ref: null, changed: false, url: urlBefore, elapsed_ms: 0,
         ...(pick.evidence === null ? {} : { conf: pick.evidence.conf, shape: pick.evidence.shape, pool_size: pick.evidence.pool_size, via: pick.evidence.via }),
       });
+      this.retryPending = false;
       this.forbidden.add(pick.ref);
       this.ledger.bump(el, target, "risk_declined");
       this.inertRun += 1;
@@ -451,22 +458,29 @@ export class PilotRuntime implements PilotCommandTarget {
     }
     // 决策 ref 执行锁（engine `ActLock`）：按同一轮抽池的身份定位（签名 + 活章双证），不还原
     // 成 label 重解析——同名重复候选（两个 "4.5"）必撞 target_ambiguous，高置信票会被丢弃。
+    await this.stateCapture?.before(stepNo, b.page);
     const started = Date.now();
     const out = await this.mw().actOnce(b.page, targetFull, op, bind, "fail", undefined, {
       ...(op === "click" || op === "check" ? { occlusionProbe: true } : {}),
       diagnostics: true,
       lock: { pool: pick.pool, ref: pick.ref, sig: esig(el) },
     });
+    if (retried) this.ledger.commitRetry();
+    if (out.ok === true) { this.policyRefused = null; this.lastError = null; this.modalCovered = null; }
     const elapsedMs = Date.now() - started;
     const urlAfter = urlOf(b.page);
+    await this.stateCapture?.after(stepNo, b.page);
     const step: DrivingStep = { op, target, ref: out.ref ?? null, how: out.how ?? null, ok: out.ok === true,
       changed: out.changed === true, step: this.stepCount + 1, picked_by: pick.by,
-      ...(pick.evidence === null ? {} : { conf: pick.evidence.conf }) };
+      ...(pick.evidence === null ? {} : { conf: pick.evidence.conf }),
+      ...(observeHints.length === 0 ? {} : { observe_hints: observeHints }) };
     this.history.push(step);
     this.stepCount += 1;
     this.record({
       i: this.stepCount - 1, ts: new Date().toISOString(), type: "drive", goal: b.goal,
       picked_by: pick.by, ...(pick.evidence === null ? {} : { pick: pick.evidence }),
+      ...(retried ? { retried: true as const } : {}),
+      ...(waiver === null ? {} : { waiver_used: { pattern: waiver.pattern, scope: waiver.scope, expires: waiver.expires, destructive_key: waiver.destructive_key } }),
       action: {
         ...step, elapsed_ms: elapsedMs,
         ...(out.ok === true ? {} : { code: String(out.stopCode ?? "action_failed") }),
@@ -481,10 +495,10 @@ export class PilotRuntime implements PilotCommandTarget {
       ...(drift === null ? {} : { value_target_drift: drift }),   // 只出现在 fill/select 步
       ...(out.resolved_via === undefined ? {} : { resolved_via: out.resolved_via }),
       ...(pick.evidence === null ? {} : { conf: pick.evidence.conf, shape: pick.evidence.shape, pool_size: pick.poolSize, via: pick.evidence.via }),
+      ...(waiver === null ? {} : { waiver_used: { pattern: waiver.pattern, scope: waiver.scope, expires: waiver.expires, destructive_key: waiver.destructive_key } }),
     });
     b.step = step;
     b.urlAfter = urlAfter;
-
     if (out.ok !== true) {
       // 执行失败不立即停：连续落空由 inert 判定兜住（同一元素禁再选）。
       const code = String(out.stopCode ?? "action_failed");
@@ -503,75 +517,66 @@ export class PilotRuntime implements PilotCommandTarget {
     }
     return { result: step.changed === true ? "changed" : "no-change" };
   }
-
   /** 状态 verify：步尾信封 + anti-repeat 记账（"是哪一步走出的"进交接证据；连续无变化达阈值 = 停）。 */
   private async verifyStep(b: DriveBoard): Promise<StateOutcome> {
-    const step = b.step!;
-    const tail = await envelopeStopOf(b.page, b.urlAfter!, this.hosts);
-    if (tail !== null) { this.gate = tail; return { stop: tail.stop }; }
-    const inert = !step.ok || step.changed !== true;
-    this.inertRun = inert ? this.inertRun + 1 : 0;
-    if (this.inertRun >= PILOT_INERT_LIMIT) { b.stopCode = "stuck_inert"; return { result: "inert" }; }
-    return { result: "as-expected" };
+    const r = await verifyStepOf({
+      page: b.page, urlAfter: b.urlAfter!, hosts: this.hosts, step: b.step!,
+      pickRef: b.pick!.ref, pickedEl: b.action!.el, target: b.action!.target, pool: b.pick!.pool,
+      forbidden: this.forbidden, ledger: this.ledger, inertRun: this.inertRun,
+      retryUsed: this.retryUsed, retryPending: this.retryPending, goal: this.opts.goal,
+    });
+    if (r.gate !== null) this.gate = r.gate;
+    this.inertRun = r.inertRun;
+    this.retryUsed = r.retryUsed;
+    this.retryPending = r.retryPending;
+    if (r.stopCode !== null) b.stopCode = r.stopCode;
+    if (r.retrySig !== null && r.retryTag !== null) this.retryPick = { sig: r.retrySig, tag: r.retryTag };
+    return r.outcome;
   }
-
   /** checkSignal 验证一条信号声明在当前页是否成立（--final-signal 每轮判与 finish 指令共用）。 */
   async signalHeld(spec: Record<string, unknown>): Promise<boolean> {
     return await finalSignalHeldImpl(spec, () => this.page(), this.hosts);
   }
-
   private async finalSignalHeld(): Promise<boolean> { return await finalSignalHeldImpl(this.opts.finalSignal, () => this.page(), this.hosts); }
-
+  /** 终点见证应答：approve 前重验信号，过期/reject/信号不再成立都不落终态。 */
+  async answerAttest(answer: "approve" | "reject"): Promise<"approved" | "rejected" | "expired" | "stale" | "off_envelope" | "none"> {
+    const c = this.attestConsult;
+    if (c === null) return "none";
+    if (Date.now() > c.deadline_ms) return "expired";
+    if (answer === "reject") { this.attestRejected = true; return "rejected"; }
+    if (this.attestRejected) return "rejected";
+    if (await envelopeStopNow(() => this.page(), this.hosts) !== null) return "off_envelope";
+    if (!(await this.finalSignalHeld())) return "stale";
+    this.attestApproved = true;
+    this.stopCode = "final_signal_held";
+    this.finished = true;
+    this.attestConsult = null;
+    return "approved";
+  }
   /* ---------------------------------------------------------------- 兜底协议 */
-
   /** 停止时投影交接块（intervention 合同形状）并写记录；返回交接块。
    *  停因同时钉进 this.stopCode：无人应答（EOF/idle）时终态摘要不失停因。 */
   private async handoff(stop: PilotStopCode): Promise<PilotHandoff> {
     this.stopCode = stop;
     this.handoffCount += 1;
-    let page: AnyPage | null = null;
-    try { page = await this.page(); } catch { /* 浏览器已死：证据缺字段 */ }
-    const url = page === null ? "" : urlOf(page);
-    const valueNeed = stop === "needs_value" ? this.valueNeed : null;
-    const missedHint = this.missedHint;
-    this.missedHint = null;
-    // 停因专属事实（弃权/导航原文/越界落地页/观测体检）一次装配：证据块与交接顶层同源。
-    const facts = stopFactsOf({
-      stop, gate: this.gate, modelAbstain: this.modelAbstain, pool: this.lastPool, forbidden: this.forbidden,
+    const r = await buildHandoff({
+      stop, stepCount: this.stepCount, goal: this.opts.goal,
+      page: async () => { try { return await this.page(); } catch { return null; } },
+      evidenceRefs: (p) => this.evidenceRefs(p), lastPool: this.lastPool,
+      forbidden: this.forbidden, history: this.history, ledger: this.ledger, gate: this.gate,
+      modelAbstain: this.modelAbstain, policyRefused: this.policyRefused, modalCovered: this.modalCovered,
+      lastError: this.lastError, inertRun: this.inertRun, excludedFrames: this.excludedFrames,
+      expectUrl: this.expectUrl, valueNeed: this.valueNeed, missedHint: this.missedHint,
+      finalSignal: this.opts.finalSignal ?? null,
     });
-    // 弃权事实只属于本次交接（下一次停因不该复用上一次的"模型说不行"）。
-    this.modelAbstain = null;
-    // 结束态可见性（evidence-only）：低置信票 + 完成信号事实都是顶层字段（桥面丢 why_stuck.evidence）。
-    const weakPicks = weakPicksFrom(this.history);
-    const h: PilotHandoff = {
-      stop_code: stop,
-      step_id: this.stepCount,
-      goal_digest: clipText(this.opts.goal, 200),
-      why_stuck: {
-        summary: whyStuckSummary({ stop, step: this.stepCount, url, observation: facts.observation ?? null, loopTrip: this.ledger.loopTrip }),
-        evidence: handoffWhyEvidence({
-          inertRun: this.inertRun, forbidden: this.forbidden, ledgerEvidence: this.ledger.evidence(),
-          framesExcluded: this.excludedFrames, expectUrl: this.expectUrl, valueNeed, missedHint, stopFacts: facts,
-        }),
-      },
-      what_would_unblock: unblockHintsFor(stop, {
-        framesExcluded: this.excludedFrames.map((f) => f.origin),
-        ...(valueNeed === null ? {} : { needsValueKey: valueNeed.key, needsValueTarget: valueNeed.target }),
-      }),
-      evidence_refs: page === null ? {} : await this.evidenceRefs(page),
-      url,
-      ...(facts.observation === undefined ? {} : { low_confidence_kind: lowConfidenceKindOf(facts.observation) }),
-      ...topHandoffFacts(facts, { expectUrl: this.expectUrl, valueNeed, missedHint }),
-      ...(this.excludedFrames.length === 0 ? {} : { frames_excluded: this.excludedFrames }),
-      ...(weakPicks === undefined ? {} : { weak_picks: weakPicks }),
-      final_signal: finalSignalFact(this.opts.finalSignal),
-    };
-    this.handoffOpen = h;
-    this.record({ i: this.stepCount, ts: new Date().toISOString(), type: "handoff", handoff: h, resolved_by: null });
-    this.sink.respond({ type: "handoff", unsolicited: true, pilot: true, handoff: h });
-    return h;
+    this.missedHint = null; this.modelAbstain = null;
+    if (r.abstain) this.abstainCount += 1;
+    if (r.precondition) this.preconditionCount += 1;
+    this.handoffOpen = r.handoff;
+    this.record({ i: this.stepCount, ts: new Date().toISOString(), type: "handoff", handoff: r.handoff, resolved_by: null });
+    this.sink.respond({ type: "handoff", unsolicited: true, pilot: true, handoff: r.handoff });
+    return r.handoff;
   }
-
   /**
    * agent 驾驶的步间投影（--driver agent）：候选行拆在 pilot-evidence.ts
    * （observe 契约行的有界子集，hint_candidates 经 hintMatch 自证唯一命中，Agent 照抄进
@@ -586,7 +591,6 @@ export class PilotRuntime implements PilotCommandTarget {
       goal: this.drivingGoal(page === null ? "" : urlOf(page)), step: this.stepCount,
     });
   }
-
   /** 改道即换语境：步史与禁选清段重新累计（预算不清零——它是已执行驾驶步的事实）。 */
   redirectReset(): void {
     this.history.length = 0;
@@ -604,16 +608,16 @@ export class PilotRuntime implements PilotCommandTarget {
     this.lastValueNeed = null;
     this.resumeHint = null;
     this.gate = null;
+    this.attestConsult = null; this.attestApproved = false; this.attestRejected = false;
   }
-
   /** 起飞：解析决策源 → 开入口页 → 驾驶直到停因/预算/信号。 */
   async start(): Promise<void> {
     ensureDir(this.outDir);
-    this.recordPath = this.opts.record !== null && this.opts.record !== undefined
+    const recordPath = this.opts.record !== null && this.opts.record !== undefined
       ? path.resolve(this.opts.record)
       : path.join(this.outDir, "pilot-trace.jsonl");
-    ensureDir(path.dirname(this.recordPath));
-
+    ensureDir(path.dirname(recordPath));
+    this.traceWriter = new PilotTraceWriter(recordPath, (l) => this.log(l));
     // 决策源装配（与 run 面同一序列：resolveProviderSpec → applySpecToRuntime）。
     // floor 优先级与 run 同链（app-runner-policy 的 conf_floor）：CLI --conf-floor >
     // provider 自报（ProviderInfo.floor）> 全局缺省（`DEFAULT_CONF_FLOOR`）——mw 惰性构造，此处改写后首个驾驶轮才读。
@@ -626,13 +630,16 @@ export class PilotRuntime implements PilotCommandTarget {
       }
     } catch (e) {
       this.log(`决策源装配失败（继续以 rules-only 探路）：${errMsg(e)}`);
+      // 清掉进程内安装：否则同一 lane 进程里的下一次 boot 会串用 provider。
+      try {
+        await applySpecToRuntime({ kind: "none", name: "none", tier: "off(ablation:rules-only)", ablation: true });
+      } catch { /* 清空失败也继续 */ }
     }
-
+    this.degraded = degradedOf(this.applied, "", 0);
     if (this.attached) {
       await this.startAttached();
       return;
     }
-
     try {
       const page = await this.page();
       const bad = disallowedHost(this.opts.url, this.hosts ?? undefined);
@@ -652,54 +659,51 @@ export class PilotRuntime implements PilotCommandTarget {
       return;
     }
   }
-
   /**
    * 附着起步（attach seam）：宿主已打开页面——不导航、不 settle，只校验当前页在 hosts
-   * 信封内后如实发 `started(attached)`。越界 = 结构化 `config_error` 且不再驾驶：动作/导航
+   * 信封内后如实发 `started(attached)`。越界 = 结构化 `config_error` 且停止驾驶：动作/导航
    * 守卫都会拒绝越界 host，继续只会把配置错误拖成驾驶停因，误导兜底方。
    */
   private async startAttached(): Promise<void> {
-    let page: AnyPage;
-    let currentUrl: string;
-    try {
-      page = await this.page();
-      currentUrl = urlOf(page);
-    } catch (e) {
-      this.finished = true;
-      this.stopCode = "browser_dead";
-      this.sink.respond({ type: "started", ok: false, code: "browser_dead", reason: errMsg(e) });
-      return;
-    }
-    const bad = disallowedHost(currentUrl, this.hosts ?? undefined);
-    if (bad !== null) {
-      this.finished = true;
-      this.sink.respond({
-        type: "started", ok: false, code: "config_error",
-        reason: `attached page is outside the hosts envelope: ${bad} (${clipText(currentUrl, 120)})`,
-      });
-      return;
-    }
-    this.excludedFrames = frameExclusionsOf(page, this.hosts);
-    this.sink.respond({
-      type: "started", ok: true, attached: true, url: currentUrl, out_dir: this.outDir,
-      ...(this.excludedFrames.length === 0 ? {} : { frames_excluded: this.excludedFrames }),
-      ...(this.expectUrl === null ? {} : { expect_url: this.expectUrl }),
+    const start = await runAttachStart({
+      page: () => this.page(), hosts: this.hosts, outDir: this.outDir, expectUrl: this.expectUrl,
+      respond: (o) => this.sink.respond(o),
     });
+    this.finished = start.finished;
+    if (start.stopCode !== null) this.stopCode = start.stopCode;
+    this.excludedFrames = start.frames;
   }
-
   /**
    * 驾驶主循环：每轮先判信封/导航失败、再判最终信号 → 驾驶一步 → 停因投影交接 → 等兜底指令。
    * 返回最终停因（null = 被中断/abort）；agent 模式另返回 PILOT_AWAIT_PICK（等 resume{hint}）。
    */
-  async drive(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | null> {
+  async drive(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | null> {
+    if (this.attestConsult !== null) return PILOT_AWAIT_ATTEST;   // 见证期间重入只回同一 consult，不继续驾驶
+    // 每次进入驾驶轮都清瞬时归因：resume/成功动作不应复用上一段的拒绝/异常。
+    this.policyRefused = null; this.lastError = null; this.modalCovered = null;
+    this.retryUsed = false; this.retryPending = false; this.retryPick = null; this.retryInFlight = false;
     while (!this.finished && this.stepCount < this.maxSteps) {
       // 信封先于完成裁决：越界页上的「信号成立」不是完成（SSO/第三方页能偶然满足选择器）。
       const first = await envelopeStopNow(() => this.page(), this.hosts);
       if (first !== null) { this.gate = first; await this.handoff(first.stop); return this.stopCode; }
+      if (this.opts.intent != null && this.intentResult === null) {
+        try { this.intentResult = await evaluateIntent(this.opts.intent, await this.page()); }
+        catch { this.intentResult = { status: "undecidable", constraints: [] }; }
+      }
       // 完成只认信号（每步动作后判一次；动作前不判——forceAct 语义）。
       if (await this.finalSignalHeld()) {
+        this.proof = "predeclared";
+        if (this.effectivePolicy?.completion.attest === true && !this.attestApproved) {
+          this.attestConsult ??= {
+            id: `${this.runId}-attest-${this.stepCount}`, kind: "attest",
+            question_digest: clipText(this.opts.goal, 200),
+            answer_set: ["approve", "reject"] as const,
+            deadline_ms: Date.now() + 30_000,
+            evidence: `final signal held at step ${this.stepCount}`,
+          };
+          return PILOT_AWAIT_ATTEST;
+        }
         this.stopCode = "final_signal_held";
-        // 正因收尾即终态：外层循环不再进兜底等待（无人需要接管一次成功）。
         this.finished = true;
         return this.stopCode;
       }
@@ -715,6 +719,8 @@ export class PilotRuntime implements PilotCommandTarget {
           stop = "stuck_inert";
         }
       }
+      this.degraded = this.degraded
+        ?? degradedOf(this.applied, this.mw().providerDegraded, this.stepCount, this.mw().rulesOnly, this.mw().configError ?? "");
       if (stop === PILOT_AWAIT_PICK) {
         // agent 驾驶的步间等待：投影候选（step_request）后回入口等 resume{hint}；不是停因。
         await this.emitStepRequest();
@@ -734,7 +740,6 @@ export class PilotRuntime implements PilotCommandTarget {
     }
     return this.stopCode;
   }
-
   /**
    * 兜底指令入口（外部 readline 循环把每行递进来）。单行失败纪律与 session 同源：
    * 空行/坏 JSON/未知指令/被拒指令都只是**单行失败**——回执已发、继续等下一条，不杀会话。
@@ -743,7 +748,6 @@ export class PilotRuntime implements PilotCommandTarget {
   async handleLine(line: string): Promise<"stay" | "drive" | "close"> {
     return await handlePilotLine(this, line);
   }
-
   /**
    * 收尾：产物落盘（trace + 汇总）。终态行 `pilot_end` 只在这里发一条——入口层的
    * idle/中断/异常路径把 {code, reason} 作为 note 并进来，不各自再发一条。
@@ -756,37 +760,33 @@ export class PilotRuntime implements PilotCommandTarget {
     // 装配失败（rules-only 探路）走本面计数兜底。
     const asks = this.applied !== null && this.applied.asks !== null ? this.applied.asks() : this.modelAsks;
     const failedAsks = this.applied !== null && this.applied.failedAsks != null ? this.applied.failedAsks() : null;
-    const summary: Record<string, unknown> = {
-      type: "pilot_end", unsolicited: true, pilot: true,
-      ok: finalStop === "final_signal_held" && !this.aborted,
-      stop_code: finalStop, steps: this.stepCount, max_steps: this.maxSteps, conf_floor: this.confFloor,
-      model_asks: asks, rule_picks: this.rulePicks, model_picks: this.modelPicks,
-      handoffs: this.handoffCount, fallbacks: this.fallbackCount,
-      ...(this.driverMode === "agent" ? { driver: "agent" } : {}),
-      ...(this.aborted ? { aborted: true } : {}),
-      ...(failedAsks !== null && failedAsks > 0 ? { failed_asks: failedAsks } : {}),
-      ...(cache !== null ? { cache: { hits: cache.hits, misses: cache.misses } } : {}),
-      url: (() => { try { return urlOf(this.session?.page as never); } catch { return ""; } })(),
-      ...(this.attached ? { attached: true } : {}),
-      ...(this.expectUrl === null ? {} : { expect_url: this.expectUrl }),
-      out_dir: this.outDir,
-      ...(note !== null ? { code: note.code, reason: note.reason } : {}),
-      ...(this.lastError !== null ? { last_error: this.lastError } : {}),
-    };
+    this.degraded = this.degraded
+      ?? degradedOf(this.applied, this.mw().providerDegraded, this.stepCount, this.mw().rulesOnly, this.mw().configError ?? "");
+    if (this.opts.intent != null && this.intentResult === null) {
+      this.intentResult = { status: "undecidable", constraints: [] };
+    }
+    const summary = pilotEndSummary({
+      finalStop, aborted: this.aborted, proof: this.proof, degraded: this.degraded,
+      effectivePolicy: this.effectivePolicy, intent: this.intentResult, supervision: PILOT_DEFAULT_SUPERVISION,
+      retries: this.ledger.retryCount(), abstains: this.abstainCount, preconditions: this.preconditionCount,
+      stepCount: this.stepCount, maxSteps: this.maxSteps, confFloor: this.confFloor,
+      asks, rulePicks: this.rulePicks, modelPicks: this.modelPicks,
+      handoffCount: this.handoffCount, fallbackCount: this.fallbackCount, driverMode: this.driverMode,
+      failedAsks, cache, url: (() => { try { return urlOf(this.session?.page as never); } catch { return ""; } })(),
+      attached: this.attached, expectUrl: this.expectUrl, outDir: this.outDir, note, lastError: this.lastError,
+    });
+    if (!writePilotEnd(this.outDir, summary as unknown as Record<string, unknown>)) this.log("pilot-end write failed");
     if (this.traceRef !== null) {
       try { writeTrace(path.join(this.outDir, "pilot-trace.json"), this.traceRef); } catch { /* 落盘失败不掩盖停因 */ }
     }
-    try { this.recordStream?.end(); } catch { /* 关流失败不影响结论 */ }
-    try { this.recordStream?.close?.(); } catch { /* already closed */ }
+    this.traceWriter?.close();
     this.sink.respond(summary);
   }
-
   async closeBrowser(): Promise<void> {
     // 宿主拥有浏览器（attach seam）：pilot 的收尾不得关掉宿主仍在用的会话。
     if (this.opts.ownsSession === false) return;
     try { await this.session?.close(); } catch { /* 幂等收尾 */ }
   }
-
   /** 驾驶是否已被 finish/abort 终结。 */
   get done(): boolean { return this.finished; }
   get stoppedAt(): PilotStopCode | null { return this.stopCode; }
@@ -795,6 +795,5 @@ export class PilotRuntime implements PilotCommandTarget {
     return 3;
   }
 }
-
 /** 选项面校验的单一实现在契约模块（本文件只 re-export，公开面不变）。 */
 export { validatePilotOptions } from "./pilot-contract.ts";

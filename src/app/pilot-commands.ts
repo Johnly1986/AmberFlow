@@ -15,7 +15,7 @@ import { settle } from "../engine/settle.ts";
 import type { PilotLedger } from "./pilot-ledger.ts";
 import {
   PILOT_AGENT_COMMANDS,
-  type PilotAgentCommand, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
+  type PilotAgentCommand, type PilotConsult, type PilotHandoff, type PilotOptions, type PilotProof, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { errMsg, isObj, nonEmpty } from "./session-runtime-contract.ts";
 import { clipText } from "../support/text.ts";
@@ -32,6 +32,7 @@ export interface PilotCommandTarget {
   readonly lastPickedRef: string | null;
   readonly stepCount: number;
   handoffOpen: PilotHandoff | null;
+  attestConsult: PilotConsult | null;
   resumeHint: string | null;
   /** resume 字符串值的待注入值（hint 命中时按命中目标的键落地）。 */
   pendingValue: string | null;
@@ -39,6 +40,7 @@ export interface PilotCommandTarget {
   finished: boolean;
   aborted: boolean;
   stopCode: PilotStopCode | null;
+  proof: PilotProof;
   fallbackCount: number;
   respond(obj: Record<string, unknown>): void;
   /** 未决值需求的值袋键（needs_value 记录的键；null = 无未决值需求）。 */
@@ -46,6 +48,7 @@ export interface PilotCommandTarget {
   page(): Promise<AnyPage>;
   redirectReset(): void;
   signalHeld(spec: Record<string, unknown>): Promise<boolean>;
+  answerAttest(answer: "approve" | "reject"): Promise<"approved" | "rejected" | "expired" | "stale" | "off_envelope" | "none">;
   record(line: PilotRecordLine): void;
 }
 
@@ -80,15 +83,81 @@ export async function handlePilotLine(target: PilotCommandTarget, line: string):
   return await handlePilotCommand(target, cmd as PilotAgentCommand, req);
 }
 
+function maskAnswerArgs(args: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...args, ...(args["value"] === undefined ? {} : { value: "<已省略>" }),
+    ...(typeof args["consult_id"] === "string" ? { consult_id: clipText(args["consult_id"], 200) } : {}),
+    ...(typeof args["reason"] === "string" ? { reason: clipText(args["reason"], 300) } : {}),
+  };
+}
+
+function consultGate(target: PilotCommandTarget, cmd: PilotAgentCommand): "stay" | null {
+  if (target.attestConsult !== null && cmd !== "answer" && cmd !== "redirect" && cmd !== "abort") {
+    target.record({ i: target.stepCount, ts: new Date().toISOString(), type: "command", command: cmd, args: {}, rejected: "consult_open" });
+    target.respond({ type: "command_result", ok: false, code: "consult_open", reason: `consult is open; answer or redirect/abort (got ${cmd})` });
+    return "stay";
+  }
+  return null;
+}
+
+/** `answer` 的应答面：只认 open consult + 匹配 id + answer_set 内的值；超时不落终态。 */
+async function answerConsult(target: PilotCommandTarget, args: Record<string, unknown>): Promise<"stay" | "close"> {
+  const consult = target.attestConsult;
+  if (consult === null) {
+    target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer without an open consult" });
+    return "stay";
+  }
+  if (String(args["consult_id"] ?? "") !== consult.id) {
+    target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer.consult_id does not match the open consult" });
+    return "stay";
+  }
+  if (args["kind"] !== undefined && args["kind"] !== consult.kind) {
+    target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer.kind does not match the open consult" });
+    return "stay";
+  }
+  if (args["answer"] !== "approve" && args["answer"] !== "reject") {
+    target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer must be approve|reject" });
+    return "stay";
+  }
+  if (args["answer"] === "reject") {
+    const rejected = await target.answerAttest("reject");
+    if (rejected === "expired") {
+      target.respond({ type: "command_result", ok: false, code: "consult_expired", reason: "consult deadline passed" });
+      return "stay";
+    }
+    target.respond({ type: "command_result", ok: true, answer: "rejected" });
+    return "stay";
+  }
+  const result = await target.answerAttest("approve");
+  if (result === "expired" || result === "stale" || result === "off_envelope") {
+    target.respond({
+      type: "command_result", ok: false,
+      code: result === "expired" ? "consult_expired" : result === "off_envelope" ? "consult_off_envelope" : "consult_stale",
+      reason: result === "expired" ? "consult deadline passed"
+        : result === "off_envelope" ? "the page is outside the declared host envelope or unreachable"
+          : "final signal is no longer held",
+    });
+    return "stay";
+  }
+  if (result === "rejected") {
+    target.respond({ type: "command_result", ok: false, code: "consult_rejected", reason: "consult was rejected; redirect/abort to continue" });
+    return "stay";
+  }
+  target.respond({ type: "command_result", ok: true, answer: "approved" });
+  return "close";
+}
+
 /** 一条已校验指令的分派（resume/redirect/finish/abort 闭集）。 */
 export async function handlePilotCommand(
   target: PilotCommandTarget, cmd: PilotAgentCommand, args: Record<string, unknown>,
 ): Promise<"stay" | "drive" | "close"> {
   target.fallbackCount += 1;
+  const gate = consultGate(target, cmd);
+  if (gate !== null) return gate;
   // 值不落明文轨迹（与 pilot export 的「值已省略」同一纪律）：record 里 value 只留省略标记。
   // `note` 等非敏感协议字段刻意保留在 command 行：它唯一出口就是 pilot 自身 trace/record，
   // 不进会话/桥响应投影（投影只回 cmd/outcome 等固定键）。
-  const masked = { ...args, ...(args["value"] === undefined ? {} : { value: "<已省略>" }) };
+  const masked = maskAnswerArgs(args);
   target.record({ i: target.stepCount, ts: new Date().toISOString(), type: "command", command: cmd, args: masked });
   switch (cmd) {
     case "resume": {
@@ -104,11 +173,27 @@ export async function handlePilotCommand(
       const value = args["value"];
       if (isObj(value)) {
         for (const [k, v] of Object.entries(value)) {
+          // 对象形的首选给值路径同样可能是占位直传；字符串/对象两臂必须同一 fail-closed。
+          if (typeof v === "string" && /^<[^<>]+>$/.test(v)) {
+            target.respond({
+              type: "command_result", ok: false, code: "config_error",
+              reason: "resume value is a key placeholder (<...>) — supply the real value explicitly",
+            });
+            return "stay";
+          }
           if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
             target.slots[clipText(String(k), 40)] = String(v);
           }
         }
       } else if (typeof value === "string" && nonEmpty(value)) {
+        // `unblock_actions` 的值位是 `<键名>` 占位；原样直传必须 fail-closed，不能把占位写进页面。
+        if (/^<[^<>]+>$/.test(value)) {
+          target.respond({
+            type: "command_result", ok: false, code: "config_error",
+            reason: "resume value is a key placeholder (<...>) — supply the real value explicitly",
+          });
+          return "stay";
+        }
         const key = clipText(String(args["target"] ?? ""), 40) || target.valueNeedKey() || "resumed";
         target.slots[key] = value;
         target.pendingValue = value;
@@ -164,11 +249,11 @@ export async function handlePilotCommand(
       // --final-signal），checkSignal 验证成立才记 final_signal_held；不成立 = 单行被拒，
       // 交接保持打开，Agent 可 resume/redirect/abort。
       const argSig = args["signal"];
-      const spec = isObj(argSig) && Object.keys(argSig).length > 0
-        ? argSig
-        : (isObj(target.opts.finalSignal) && Object.keys(target.opts.finalSignal).length > 0
-          ? target.opts.finalSignal
-          : null);
+      const agentDeclared = isObj(argSig) && Object.keys(argSig).length > 0;
+      const pre = isObj(target.opts.finalSignal) && Object.keys(target.opts.finalSignal).length > 0
+        ? target.opts.finalSignal
+        : null;
+      const spec = agentDeclared ? argSig : pre;
       if (spec === null) {
         target.respond({
           type: "command_result", ok: false, code: "config_error",
@@ -186,7 +271,11 @@ export async function handlePilotCommand(
         });
         return "stay";
       }
-      if (!(await target.signalHeld(spec))) {
+      // verified 只认预声明：预声明成立优先于 Agent 现场声明（否则「双成立」反而拿不到 verified）。
+      let proof: PilotProof | null = null;
+      if (pre !== null && await target.signalHeld(pre)) proof = "predeclared";
+      else if (agentDeclared && await target.signalHeld(spec)) proof = "agent_declared";
+      if (proof === null) {
         target.respond({
           type: "command_result", ok: false, code: "signal_not_held", pilot: true,
           reason: "declared final signal does not hold on the current page",
@@ -195,12 +284,15 @@ export async function handlePilotCommand(
       }
       target.finished = true;
       target.stopCode = "final_signal_held";
-      target.respond({ type: "command_result", ok: true, finished: true, signal_held: true, pilot: true });
+      target.proof = proof;
+      target.respond({ type: "command_result", ok: true, finished: true, signal_held: true, proof, pilot: true });
       return "close";
     }
+    case "answer": return await answerConsult(target, args);
     case "abort": {
       target.finished = true;
       target.aborted = true;   // 终止（落已走轨迹）：stop_code 保持最近一次停因
+      target.proof = "none";
       target.respond({ type: "command_result", ok: true, aborted: true });
       return "close";
     }

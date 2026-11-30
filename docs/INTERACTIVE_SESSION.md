@@ -69,8 +69,8 @@ amber session --url https://books.toscrape.com/ --on-ambiguous act
 | `mark` | `note` | `note`（只进 `--record` 轨迹，不动页面） | `config_error` |
 | `tab` | `action?`(`list` 缺省 \| `switch`), `match?`(`{index}` \| `{urlContains}` \| `{titleContains}`，多键 AND) | `list`：`action:"list",tabs:[{index,url,title,active}],active`（免费只读，**不写轨迹、不记动作**）；`switch`：`action:"switch",switched:{index,url,title}`（写一条 JSONL record） | `config_error`（缺/空/未知 match 键、0 个或多于 1 个匹配）/ `host_not_allowed` |
 | `drive` | `goal`(必填), `max_steps?`(1..200), `final_signal?`(对象), `conf_floor?`(0..1), `expect_url?`, `driver?`(`model`\|`agent`), `slots?`(`{k:v}` 字符串) | `pilot:true,attached:true,status,stop_code?,url,steps,model_asks,out_dir,terminal,handoff?{…},handoff_open?{…},started?（仅首次＝引擎 started 事件；桥面同样投影该块与其 `events[]` 行）,reused?,goal_ignored?,next?,events?≤20`（有界投影；不回池/候选/槽值；`handoff` = 本次新开交接，`handoff_open` = 交接未决时再 `drive` 的拒绝回显；完整形状见下「drive 系列响应形状」） | 引擎停因（`low_confidence`/`needs_value`/`target_*`/`off_task_page`/`budget_exceeded`…，交接结构化返回；`handoff_open` 拒绝也走 `ok:false`）/ `config_error`（参数形状错，不消费驾驶面） |
-| `driveCommand` | `cmd`(`resume/redirect/finish/abort`), `hint?`, `value?`, `target?`, `skip?`, `goal?`, `url?`, `note?` | 按 outcome 三形（见下）：`outcome:"drive"` = 继续一轮驾驶后的 drive 形状 + `cmd/outcome/command(null|object)`；`outcome:"close"` = `cmd,outcome,command(null|object),pilot,attached,status,stop_code?,steps,model_asks,out_dir,events?`；`outcome:"stay"` = `cmd,outcome,command(null|object),pilot,attached,status,code?,reason?`；终态短路 = `ok:false,cmd,outcome:"stay",code,reason,stop_code?,status` | 同上（单行失败 = 结构化回执，会话与驾驶面继续） |
-| `driveStatus` | — | `pilot:true,attached:true,active,terminal,status,stop_code?,url?,steps,model_asks,out_dir,handoff_open?`（已开交接的回显，键名同拒绝回执） | — |
+| `driveCommand` | `cmd`(`resume/redirect/finish/abort`), `signal?`, `hint?`, `value?`, `target?`, `skip?`, `goal?`, `url?`, `note?` | 按 outcome 三形（见下）：`outcome:"drive"` = 继续一轮驾驶后的 drive 形状 + `cmd/outcome/command(null|object)`；`outcome:"close"` = `cmd,outcome,command(null|object),pilot,attached,status,stop_code?,steps,model_asks,out_dir,events?`（`command` 带 `finished/signal_held`）；`outcome:"stay"` = `cmd,outcome,command(null|object),pilot,attached,status,code?,reason?`；终态短路 = `ok:false,cmd,outcome:"stay",code,reason,stop_code?,status` | 同上（单行失败 = 结构化回执，会话与驾驶面继续） |
+| `driveStatus` | — | `pilot:true,attached:true,active,terminal,status,supervision,stop_code?,verified?,proof?,degraded?,url?,steps,model_asks,out_dir,handoff_open?`（`verified/proof` 在有 `stop_code` 时出现；`degraded` 仅降级时出现；`supervision` 当前恒 `"rescue"`） | — |
 | `driveClose` | — | `pilot:true,attached:true,closed,stop_code?,steps,model_asks,out_dir,summary(null|object),events?≤20`（驾驶面已收尾；浏览器仍归 session）。未起驾驶 = `{closed:false,note}`、重复关闭 = `{closed:true,already:true,out_dir}`（桥面同样保留 `note`/`already`/`out_dir`，不再只留 `closed`/`out_dir`）。**不含交接回显**：`handoff_open` / `handoff` 都不在这里——需要交接事实用 `driveStatus` | — |
 | `close` | — | `closed,requests,actions,snapshots,duration_ms,urls,evidence_dir` | — |
 
@@ -131,9 +131,14 @@ amber session --url https://books.toscrape.com/ --on-ambiguous act
   `outcome:"stay"` + `stop_code?` + `status`，不带驾驶字段。
 - `driveClose` 的两种无驾驶面形态：从未驾驶 = `{ok:true,closed:false,note}`；重复关闭 =
   `{ok:true,closed:true,already:true,out_dir}`。正常收尾的 `summary` 是引擎 `pilot_end` 摘要
-  （`pilot/stop_code/steps/max_steps/conf_floor/model_asks/rule_picks/model_picks/handoffs/
-  fallbacks/aborted?/driver?/url/out_dir`，laya 档另带 `cache`，异常路径另带 `code/reason`；
-  桥面 `drive_close.summary` 同一白名单投影，另保留 `failed_asks`/`expect_url`/`last_error`，
+  （`ok/verified/proof/pilot/stop_code/steps/max_steps/conf_floor/model_asks/rule_picks/model_picks/
+  handoffs/fallbacks/retries?:number/abstains?:number/precondition_named?:number/aborted?/driver?/url/out_dir`；`verified` 只认预声明 final_signal，Agent
+  `finish{signal}` 记 `proof:"agent_declared"`；`degraded` 仅在决策源降级时出现
+  （`provider_degraded`/`rules_only`/`config_error`）；`supervision` 当前恒 `"rescue"`；laya 档另带
+  `cache`，异常路径另带 `code/reason`；
+  交接块另有 `policy_refused`/`precondition_named`/`abstain_reason`/`unblock_actions`（有界；
+  `precondition_named` 命名后不再带 `low_confidence_kind`/`abstain_reason`；`needs_value` 的
+  `unblock_actions` 值位只放键名占位）；桥面 `drive_close.summary` 同一白名单投影，另保留 `failed_asks`/`expect_url`/`last_error`，
   `cache` 只留 `hits`/`misses`；未拿到摘要时显式 `null`）。
 - 单行失败纪律与 session 同源：`{ok:false,code,reason}` 不杀会话（驾驶面状态保留）；参数形状错
   在消费驾驶面**之前**拒绝。
@@ -649,9 +654,10 @@ headless 实现选择面（换完整 Chrome new headless）另见 task-39 的受
 amber session --url https://books.toscrape.com/ --input requests.jsonl \
   --record .amberflow/session/books.jsonl
 
-# 2) 轨迹 → app.mjs 骨架（缺省落 $AMBERFLOW_HOME/apps/<id>/app.mjs）
+# 2) 轨迹 → app.mjs（缺省骨架；--induce 用会话捕获的 states/ 归纳 done）
 amber session export --record .amberflow/session/books.jsonl --id books-skeleton \
-  --goal "在 books.toscrape.com 打开 Travel 分类"
+  --goal "在 books.toscrape.com 打开 Travel 分类" \
+  --induce --final-signal '{"css_exists":"#travel"}' --states-dir <pilot 证据目录>/states
 
 # 3) 离线自检（dry，无浏览器）→ 补 done/slot → 真跑
 amber apps check books-skeleton
@@ -662,8 +668,11 @@ amber run books-skeleton
 
 - 只出 `meta` 占位 + `flow(ctx)` 的 `steps[]`；每个 step 带 `observe_hints` 注释
   （来自 `--record` 时的只读观察，已由同一个 `hintMatch` 在观察集合上自证，可直接照抄）。
-- **不归纳 done**：每步 `done` 是占位符 `ctx.judge.url("TODO-REPLACE-ME")`，轨迹里观察到的落点 URL
-  只作为**注释候选**（未验证）。归纳/验证信号是 `record`/`learn` 的职责。
+- **done 两种模式**：缺省**不归纳**（每步 `done` 是占位符 `ctx.judge.url("TODO-REPLACE-ME")`，
+  轨迹落点 URL 只作注释候选）；`--induce` 读 `states/<step>-{before,after}.json` 归纳每步 done
+  （判别式：动作前 false、动作后 true），`--final-signal` 映射成 `meta.invariants[0]`。
+  未声明 final_signal = **draft**（`--induce` 只归纳每步 done，不产不变量；draft 计落地率分母、
+  不计分子）；未归纳步缺省失败（`--allow-unresolved` 才写 draft）。
   占位符故意在真跑里不可能成立——不补 done 就真跑，会如实在 done 等待上失败，而不是假装通过。
 - **不发明值**：`fill/select` 在轨迹里只有 `value_hash`/`value_len`，导出为注释块（提示用
   `ctx.value.slot(...)` 绑定），不生成空值/假值。

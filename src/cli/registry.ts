@@ -272,7 +272,8 @@ amber apps remove <应用> [--yes] [--force]`,
               [--record <轨迹文件>] [--record-values] [--on-ambiguous fail|act]
               [--target-resolution off|declared] [--idle-timeout-ms N] [--max-request-bytes N]
 amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <appId>]
-                     [--goal "<一句话>"] [--host HOST]... [--force] [--json]`,
+                     [--goal "<一句话>"] [--host HOST]... [--force] [--json]
+                     [--induce] [--allow-unresolved] [--final-signal <JSON>] [--states-dir <目录>]`,
     examples: [
       'amber session --url https://books.toscrape.com/ --input requests.jsonl',
       'amber session --url https://books.toscrape.com/ --record ./.amberflow/session/books.jsonl',
@@ -294,10 +295,14 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
       "--target-resolution off|declared  class-only 控件（无 id/data-test/aria-label）默认要靠它才可寻址：declared（缺省）= 池内落空后按同一份 hint 形状（含 within:#容器）在 DOM 里结构化解析，恰好一个可见才动作，多个 = target_ambiguous 零动作；off = 关掉这层兜底（池内解析结果逐字节不变）。非法值 = 用法错误",
       "--idle-timeout-ms N       两次请求之间的静默上限（缺省 300000；0 = 不限）；超时干净关会话并 exit 3",
       "--max-request-bytes N     单行请求上限（缺省 1048576）",
-      "session export：--record 轨迹 → app.mjs 骨架（meta 占位 + steps + observe_hints；done 未归纳，写成占位符+注释候选）",
+      "session export：--record 轨迹 → app.mjs（缺省骨架；--induce 用 pilot 的 states/ 快照归纳 done，--final-signal 映射成 invariants）",
       "--id <appId>              export 的应用 id（缺省 session-<轨迹文件名>）；--out 缺省 $AMBERFLOW_HOME/apps/<id>/app.mjs",
       "--goal \"<一句话>\"          export 的 meta.goal 占位文案（本命令只记录动作、不记录意图）",
       "--force                    export 覆盖已存在的 app.mjs",
+      "--induce                   export 读 <record 目录>/states/<step>-{before,after}.json 归纳每步 done（pilot 会话 --record 自动捕获）",
+      "--allow-unresolved         归纳不出 done 时仍写 draft（缺省失败，避免 TODO 骨架静默流进落地率）",
+      "--final-signal <JSON>      走查声明的终局信号，映射成 meta.invariants[0]；缺省 = draft",
+      "--states-dir <目录>        --induce 的快照目录（缺省 <record 所在目录>/states）",
       "协议：stdin 每行 {\"type\":\"open|observe|act|read|extract|waitFor|signal|snapshot|mark|close\",...}；stdout 每行一个 JSON 响应",
     ],
     related: ["inspect", "apps", "run"],

@@ -306,7 +306,11 @@ test('session drive：结束态可见性（weak_picks/final_signal/conf_floor）
     why_stuck: { summary: 'needs_value @ step 2', evidence: { needs_value: { key: 'q' } } },
     what_would_unblock: ['resume 带 value'],
     evidence_refs: { screenshot: '/tmp/h2.png' },
-    final_signal: null,
+    final_signal: 'css_exists: #done', signal_source: 'predeclared',
+    policy_refused: { key: 'delete', requested: 'click 删除全部数据', effective: 'denied' },
+    precondition_named: { name: 'modal-blocking', evidence: 'unhittable:covered' },
+    abstain_reason: 'needs-human-value',
+    unblock_actions: [{ cmd: 'resume', args: { value: '<Search term>' } }],
     weak_picks: Array.from({ length: 8 }, (_, i) => ({
       step: i + 1, target: `t-${String(i)}`, conf: 0.1, picked_by: 'model', pool: ['LEAK'],
     })),
@@ -317,7 +321,7 @@ test('session drive：结束态可见性（weak_picks/final_signal/conf_floor）
       { type: 'drive', respond: { ok: true, status: 'handoff', stop_code: 'needs_value', steps: 2, url: 'http://fixture.local/page', handoff } },
       { type: 'driveClose', respond: {
         ok: true, status: 'closed', closed: true,
-        summary: { type: 'pilot_end', pilot: true, stop_code: 'needs_value', steps: 2, conf_floor: 0.2, max_steps: 5 },
+        summary: { type: 'pilot_end', pilot: true, verified: false, proof: 'none', supervision: 'rescue', degraded: { reason: 'provider_degraded', since: 2, scope: 'run' }, effective_policy: { risk: { destructive: 'deny', waivers: [] }, completion: { attest: true } }, intent: { status: 'violated', constraints: [{ key: 'rating', status: 'violated', requested: 'gt 4.6', observed: '4.0 4.5' }] }, retries: 1, abstains: 2, precondition_named: 3, stop_code: 'needs_value', steps: 2, conf_floor: 0.2, max_steps: 5 },
       } },
     ],
   }, async (h) => {
@@ -329,11 +333,62 @@ test('session drive：结束态可见性（weak_picks/final_signal/conf_floor）
     assert.deepEqual(picks[0], { step: 1, target: 't-0', conf: 0.1, picked_by: 'model' },
       'weak pick rows are whitelisted (no pool/candidates leak)')
     assert.ok(!('pool' in picks[0]!))
-    assert.equal(ho.final_signal, null, 'the unverified end-state fact is visible')
+    assert.equal(ho.final_signal, 'css_exists: #done', 'the declared end-state fact is visible')
+    assert.equal(ho.signal_source, 'predeclared', 'the declared evidence source reaches the caller')
+    assert.deepEqual(ho.policy_refused, { key: 'delete', requested: 'click 删除全部数据', effective: 'denied' },
+      'the bounded policy refusal reaches the caller')
+    assert.deepEqual(ho.precondition_named, { name: 'modal-blocking', evidence: 'unhittable:covered' },
+      'the named precondition reaches the caller')
+    assert.equal(ho.abstain_reason, 'needs-human-value', 'the abstain reason reaches the caller')
+    assert.deepEqual(ho.unblock_actions, [{ cmd: 'resume', args: { value: '<Search term>' } }],
+      'the structured unblock action reaches the caller')
     assert.equal(ho.goal_digest, 'find a restaurant', 'the active goal digest is echoed')
     const cl = await h.call({ op: 'drive_close' })
     const sm = cl.summary as Record<string, unknown>
     assert.equal(sm.conf_floor, 0.2, 'the effective floor scale reaches the caller')
+    assert.equal(sm.verified, false, 'the acceptance flag reaches drive_close')
+    assert.equal(sm.proof, 'none', 'the evidence source reaches drive_close')
+    assert.deepEqual(sm.degraded, { reason: 'provider_degraded', since: 2, scope: 'run' },
+      'the bounded degraded fact reaches drive_close')
+    assert.equal(sm.supervision, 'rescue', 'the supervision level reaches drive_close')
+    assert.equal(sm.retries, 1, 'the retry count reaches drive_close')
+    assert.deepEqual(sm.intent, { status: 'violated', constraints: [{ key: 'rating', status: 'violated', requested: 'gt 4.6', observed: '4.0 4.5' }] },
+      'the intent facts reach drive_close')
+    assert.equal(sm.abstains, 2, 'the abstain count reaches drive_close')
+    assert.equal(sm.precondition_named, 3, 'the precondition count reaches drive_close')
+    assert.deepEqual(sm.effective_policy, {
+      risk: { destructive: 'deny', waiver_count: 0 },
+      completion: { attest: true },
+      drift: { audit_every_n: null },
+      budget: { max_steps: null },
+      escalation: { on_provider_down: 'stop' },
+    }, 'the compact effective policy reaches drive_close')
+  })
+})
+
+test('session drive：consult 有界透传 + answer 闭集参数', async () => {
+  await withHarness({
+    routes: [
+      { type: 'drive', lineIncludes: '"policy":{"completion":{"attest":true}}', respond: { ok: true, status: 'consult', steps: 2, url: 'http://fixture.local/detail',
+        consult: { id: 'run-attest-2', kind: 'attest', question_digest: 'finish the walk',
+          answer_set: ['approve', 'reject'], deadline_ms: 1700000000000, evidence: 'final signal held at step 2' } } },
+      { type: 'driveCommand', lineIncludes: '"answer":"approve"', respond: {
+        ok: true, status: 'done', stop_code: 'final_signal_held', verified: true, proof: 'predeclared',
+        steps: 2, url: 'http://fixture.local/detail', command: { type: 'command_result', ok: true, answer: 'approved' } } },
+    ],
+  }, async (h) => {
+    const step = await h.call({ op: 'drive', goal: 'finish the walk', policy: { completion: { attest: true } } })
+    const consult = step.consult as Record<string, unknown>
+    assert.equal(consult.kind, 'attest')
+    assert.equal(consult.id, 'run-attest-2')
+    assert.deepEqual(consult.answer_set, ['approve', 'reject'])
+    const answered = await h.call({ op: 'drive_command', cmd: 'answer', consult_id: 'run-attest-2', answer: 'approve' })
+    assert.equal(answered.ok, true)
+    assert.equal(answered.status, 'done')
+    assert.equal((answered.command as Record<string, unknown>).answer, 'approved')
+    const bad = await h.call({ op: 'drive_command', cmd: 'answer', consult_id: 'run-attest-2', answer: 'yes' as never })
+    assert.equal(bad.ok, false)
+    assert.equal(bad.code, 'config_error')
   })
 })
 
@@ -345,6 +400,7 @@ test('session drive：无 weak_picks/final_signal = 旧形状（键不出现）'
     const r = await h.call({ op: 'drive', goal: 'x' })
     const ho = r.handoff as Record<string, unknown>
     assert.equal('weak_picks' in ho, false, 'no weak votes = no key (old handoff shape)')
+    assert.equal('signal_source' in ho, false, 'no pre-declared signal = no signal_source key')
     assert.equal('final_signal' in ho, false, 'no final-signal fact in the response = no key (bridge invents nothing)')
     assert.equal('low_confidence_kind' in ho, false, 'no classification from the engine = no key (bridge invents nothing)')
   })
@@ -623,11 +679,32 @@ test('session drive：无排除帧 = 两处都不出现该键（旧形状不变�
   })
 })
 
+test('session drive_command finish：signal 透传 + 完成回执', async () => {
+  await withHarness({
+    routes: [{
+      type: 'driveCommand',
+      lineIncludes: '"signal":{"css_exists":"#done"}',
+      respond: {
+        ok: true, status: 'done', stop_code: 'final_signal_held', finished: true, signal_held: true, outcome: 'close',
+        command: { ok: true, finished: true, signal_held: true },
+      },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive_command', cmd: 'finish', signal: { css_exists: '#done' } })
+    assert.equal(r.ok, true, 'finish with an agent-declared signal is accepted')
+    assert.equal(r.status, 'done')
+    assert.equal(r.stop_code, 'final_signal_held')
+    const c = r.command as Record<string, unknown>
+    assert.equal(c.finished, true, 'the completion receipt reaches the caller')
+    assert.equal(c.signal_held, true, 'the signal-held receipt reaches the caller')
+  })
+})
+
 test('session drive_command / drive_status / drive_close：闭集与往返', async () => {
   await withHarness({
     routes: [
       { type: 'driveCommand', respond: { ok: true, status: 'final_signal_held', stop_code: 'final_signal_held', url: 'http://fixture.local/detail', steps: 4, model_asks: 5, out_dir: '/tmp/pilot-run-2' } },
-      { type: 'driveStatus', respond: { ok: true, status: 'handoff', url: 'http://fixture.local/detail', steps: 4, model_asks: 5, out_dir: '/tmp/pilot-run-2', pilot: true, attached: true, active: true, terminal: false, handoff_open: { stop_code: 'low_confidence', step_id: 3, why_stuck: { summary: 'x' } } } },
+      { type: 'driveStatus', respond: { ok: true, status: 'done', verified: true, proof: 'predeclared', supervision: 'rescue', degraded: { reason: 'provider_degraded', since: 2, scope: 'run' }, url: 'http://fixture.local/detail', steps: 4, model_asks: 5, out_dir: '/tmp/pilot-run-2', pilot: true, attached: true, active: false, terminal: true, handoff_open: { stop_code: 'low_confidence', step_id: 3, why_stuck: { summary: 'x' } } } },
       { type: 'driveClose', respond: { ok: true, status: 'closed', url: 'http://fixture.local/detail', steps: 4, model_asks: 5, out_dir: '/tmp/pilot-run-2', pilot: true, attached: true, closed: true, summary: { ok: true, pilot: true, stop_code: 'final_signal_held', steps: 4, model_asks: 5, url: 'http://fixture.local/detail', out_dir: '/tmp/pilot-run-2' } } },
     ],
   }, async (h) => {
@@ -638,8 +715,13 @@ test('session drive_command / drive_status / drive_close：闭集与往返', asy
     assert.equal(st.ok, true)
     assert.equal(st.op, 'drive_status')
     assert.equal(st.steps, 4)
-    assert.equal(st.active, true)
-    assert.equal(st.terminal, false)
+    assert.equal(st.active, false)
+    assert.equal(st.terminal, true)
+    assert.equal(st.verified, true, 'drive_status exposes the acceptance flag')
+    assert.equal(st.proof, 'predeclared', 'drive_status exposes the proof source')
+    assert.equal(st.supervision, 'rescue', 'drive_status exposes the supervision level')
+    assert.deepEqual(st.degraded, { reason: 'provider_degraded', since: 2, scope: 'run' },
+      'drive_status exposes the bounded degraded fact')
     // drive_status 的 `handoff_open` 是同一交接的回显，键名跟事实走（不混进 `handoff`）。
     assert.equal('handoff' in st, false, 'a read-only echo is not reported as a newly opened handoff')
     assert.equal((st.handoff_open as Record<string, unknown>).stop_code, 'low_confidence')

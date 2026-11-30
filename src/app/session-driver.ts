@@ -22,10 +22,13 @@ import { amberflowHome } from "../support/amberflow-home.ts";
 import type { AnyPage, BrowserSession } from "../engine/executor.ts";
 import { urlOf } from "../engine/extraction.ts";
 import {
-  PILOT_AWAIT_PICK, type PilotHandoff, type PilotOptions, type PilotStopCode,
+  PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_DEFAULT_SUPERVISION, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { PilotRuntime, type PilotSink } from "./pilot-runtime.ts";
 import { clipText } from "../support/text.ts";
+import { projectEffectivePolicy } from "./pilot-policy.ts";
+import { projectPilotIntent } from "./pilot-intent.ts";
+import { PILOT_ABSTAIN_REASON_MAX_CHARS } from "../support/session-contract.ts";
 import {
   driveCommandLine, driveCommandProblem, driveStartProblem, errMsg, isObj, nonEmpty,
 } from "./session-runtime-contract.ts";
@@ -39,6 +42,13 @@ export interface SessionPilotDeps {
   env?: NodeJS.ProcessEnv;
   /** 宿主会话（惰性创建；会话当前的 page 就是驾驶现场）。 */
   session: () => Promise<BrowserSession>;
+  /**
+   * 旁路记录钩子：把 pilot 的 `type:"drive"` 行交给会话 `--record` 流（`SessionRuntime` 注入）。
+   * 缺省 = 只写 pilot 自己的 trace——导出器另有 `readPilotTrace` 兼容入口。
+   */
+  recordPilot?: (line: PilotRecordLine) => void;
+  /** 会话开了 `--record` 才捕获 before/after 状态（导出归纳 done 的原料；缺省不捕获）。 */
+  captureStates?: boolean;
 }
 
 /** 事件缓冲上限与单条上限（会话响应里的事件是**有界证据**，不是完整轨迹）。 */
@@ -56,7 +66,7 @@ const clip = (v: unknown, max = MAX_TEXT): string => {
 
 /** pilot_end 摘要里值得回给会话的字段（其余键不进事件投影）。 */
 const PILOT_END_KEYS = [
-  "ok", "stop_code", "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks",
+  "ok", "verified", "proof", "degraded", "effective_policy", "intent", "retries", "abstains", "precondition_named", "supervision", "stop_code", "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks",
   "handoffs", "fallbacks", "driver", "aborted", "failed_asks", "cache", "url", "attached",
   "expect_url", "out_dir", "code", "reason", "last_error",
 ] as const;
@@ -144,7 +154,7 @@ function projectLocatorFacts(h: PilotHandoff): Record<string, unknown> {
  * 优先保留**停驶现场定位键**（存在就留），再按 evidence 的原插入序补足；输出仍按原插入序，
  * 所以未超限的投影逐字节不变，超限时的键序也不引入新的排列语义。
  */
-const EVIDENCE_LOCATOR_KEYS: readonly string[] = ["off_envelope", "expect_url", "needs_value", "resume_hint"];
+const EVIDENCE_LOCATOR_KEYS: readonly string[] = ["off_envelope", "expect_url", "needs_value", "resume_hint", "internal_error"];
 const EVIDENCE_KEY_LIMIT = 8;
 
 function boundedEvidenceKeys(evidence: Record<string, unknown>): string[] {
@@ -194,6 +204,27 @@ export function projectHandoff(h: PilotHandoff): Record<string, unknown> {
     url: clip(h.url),
     ...(h.final_signal === undefined ? {}
       : { final_signal: h.final_signal === null ? null : clip(h.final_signal, MAX_WHY) }),
+    ...(h.signal_source === undefined ? {} : { signal_source: clip(h.signal_source, 20) }),
+    ...(h.policy_refused === undefined ? {} : {
+      policy_refused: {
+        key: clip(h.policy_refused.key, 40),
+        requested: clip(h.policy_refused.requested, 200),
+        effective: h.policy_refused.effective,
+      },
+    }),
+    ...(h.precondition_named === undefined ? {} : {
+      precondition_named: {
+        name: h.precondition_named.name,
+        evidence: clip(h.precondition_named.evidence, 200),
+      },
+    }),
+    ...(h.abstain_reason === undefined ? {} : { abstain_reason: clip(h.abstain_reason, PILOT_ABSTAIN_REASON_MAX_CHARS) }),
+    ...(h.unblock_actions === undefined ? {} : {
+      unblock_actions: h.unblock_actions.slice(0, 3).map((a) => ({
+        cmd: clip(a.cmd, 20),
+        args: typeof a.args["value"] === "string" ? { value: clip(a.args["value"], 200) } : {},
+      })),
+    }),
     ...(h.weak_picks === undefined || h.weak_picks.length === 0 ? {} : { weak_picks: projectWeakPicks(h.weak_picks) }),
   };
 }
@@ -222,7 +253,13 @@ function projectPilotEnd(obj: Record<string, unknown>): Record<string, unknown> 
     if (value === undefined) continue;
     if (typeof value === "string") out[key] = clip(value, 300);
     else if (typeof value === "number" || typeof value === "boolean") out[key] = value;
-    else if (isObj(value) && JSON.stringify(value).length <= 300) out[key] = value;
+    else if (key === "effective_policy" && isObj(value)) {
+      const policy = projectEffectivePolicy(value);
+      if (policy !== null) out[key] = policy;
+    } else if (key === "intent") {
+      const intent = projectPilotIntent(value);
+      if (intent !== null) out[key] = intent;
+    } else if (isObj(value) && JSON.stringify(value).length <= 300) out[key] = value;
   }
   return out;
 }
@@ -308,7 +345,8 @@ function mergeEvents(a: Array<Record<string, unknown>>, b: Array<Record<string, 
 export class SessionPilotDriver {
   readonly runId: string;
   readonly hosts: string[] | null;
-  /** pilot 证据目录（独立于会话证据目录；不写会话 --record 流）。 */
+  /** pilot 证据目录（独立于会话证据目录；驾驶动作由 `SessionRuntime.recordPilotLine` 另写会话
+   *  `--record` 流，pilot trace 仍是完整证据——两条流各司其职）。 */
   readonly outDir: string;
 
   private readonly deps: SessionPilotDeps;
@@ -344,6 +382,7 @@ export class SessionPilotDriver {
     if (rt.aborted) return "aborted";
     if (rt.stopCode === "final_signal_held" || rt.done) return "done";
     if (rt.stopCode === "browser_dead") return "browser_dead";
+    if (rt.attestConsult !== null) return "consult";
     if (rt.handoffOpen !== null) return "handoff";
     return this.lastStatusName;
   }
@@ -365,11 +404,19 @@ export class SessionPilotDriver {
   private statusBody(rt: PilotRuntime): Record<string, unknown> {
     return {
       status: this.statusName(),
+      supervision: PILOT_DEFAULT_SUPERVISION,
       ...(rt.stopCode === null ? {} : { stop_code: rt.stopCode }),
       steps: rt.stepCount,
       model_asks: askCountOf(rt),
       out_dir: rt.outDir,
+      ...(rt.stopCode === null ? {}
+        : {
+          verified: rt.stopCode === "final_signal_held" && !rt.aborted && rt.proof === "predeclared",
+          proof: rt.proof,
+        }),
+      ...(rt.degraded === null ? {} : { degraded: rt.degraded }),
       ...(rt.handoffOpen === null ? {} : { handoff_open: projectHandoff(rt.handoffOpen) }),
+      ...(rt.attestConsult === null ? {} : { consult: rt.attestConsult }),
     };
   }
 
@@ -409,18 +456,21 @@ export class SessionPilotDriver {
         goal: String(req["goal"]).trim(),
         hosts: this.hosts !== null && this.hosts.length > 0 ? [...this.hosts] : undefined,
         finalSignal: isObj(req["final_signal"]) ? req["final_signal"] as Record<string, unknown> : null,
+        intent: isObj(req["intent"]) ? req["intent"] as never : null,
         expectUrl: nonEmpty(req["expect_url"]) ? String(req["expect_url"]) : null,
         maxSteps: typeof req["max_steps"] === "number" ? req["max_steps"] : undefined,
         confFloor: typeof req["conf_floor"] === "number" ? req["conf_floor"] : undefined,
+        policy: isObj(req["policy"]) ? req["policy"] as never : null,
         driver: req["driver"] === "agent" ? "agent" : "model",
         slots: isObj(req["slots"]) ? { ...(req["slots"] as Record<string, string>) } : {},
+        captureStates: this.deps.captureStates === true,
         outDir: this.outDir,
         sessionFactory: this.deps.session,
         ownsSession: false,
         skipStartNavigation: true,
         env: this.deps.env,
       };
-      this.rt = new PilotRuntime(opts, sink, `${this.sessionId}-pilot`);
+      this.rt = new PilotRuntime(opts, sink, `${this.sessionId}-pilot`, this.deps.recordPilot);
       await this.rt.start();
       const events = this.takeEvents();
       const started = events.find((e) => e["type"] === "started");
@@ -469,7 +519,7 @@ export class SessionPilotDriver {
         stop_code: rt.stopCode,
       };
     }
-    let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | null;
+    let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | null;
     try {
       stop = await rt.drive();
     } catch (e) {
@@ -477,7 +527,8 @@ export class SessionPilotDriver {
       return { ok: false, session_id: this.sessionId, code: "browser_dead", reason: errMsg(e), events: this.takeEvents() };
     }
     this.lastStatusName = stop === PILOT_AWAIT_PICK ? "await_pick"
-      : stop === "final_signal_held" ? "done"
+      : stop === PILOT_AWAIT_ATTEST ? "consult"
+        : stop === "final_signal_held" ? "done"
         : stop === "browser_dead" ? "browser_dead"
           : stop !== null ? "handoff"
             : rt.done ? "done" : "driving";
@@ -487,7 +538,8 @@ export class SessionPilotDriver {
       pilot: true,
       attached: true,
       status: this.statusName(),
-      ...(stop === null || stop === PILOT_AWAIT_PICK ? {} : { stop_code: stop }),
+      ...(stop === null || stop === PILOT_AWAIT_PICK || stop === PILOT_AWAIT_ATTEST ? {} : { stop_code: stop }),
+      ...(rt.attestConsult === null ? {} : { consult: rt.attestConsult }),
       url: await this.urlNow(),
       steps: rt.stepCount,
       model_asks: askCountOf(rt),

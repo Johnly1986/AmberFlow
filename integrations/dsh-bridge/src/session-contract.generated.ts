@@ -45,7 +45,7 @@ export const BRIDGE_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type BridgeDriveDriver = (typeof BRIDGE_DRIVE_DRIVERS)[number];
 
 /** drive_command 的兜底指令闭集。 */
-export const BRIDGE_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort"] as const;
+export const BRIDGE_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
 
 /** 兜底指令。 */
 export type BridgeDriveCommand = (typeof BRIDGE_DRIVE_COMMANDS)[number];
@@ -139,9 +139,30 @@ export const BRIDGE_HANDOFF_CAPS = {
   unblockItemMaxChars: 200,
   urlMaxChars: 300,
   finalSignalMaxChars: 200,
+  signalSourceMaxChars: 20,
+  abstainReasonMaxChars: 21,
+  unblockActionsMaxItems: 3,
+  unblockActionCmdMaxChars: 20,
+  unblockActionArgsMaxChars: 200,
+  policyRefusedKeyMaxChars: 40,
+  policyRefusedRequestedMaxChars: 200,
+  policyRefusedEffectiveMaxChars: 20,
+  preconditionNameMaxChars: 20,
+  preconditionEvidenceMaxChars: 200,
   weakPicksMax: 6,
   weakPickTargetMaxChars: 120,
   weakPickPickedByMaxChars: 20,
+} as const;
+
+/** consult 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_CONSULT_FIELDS = ["id", "kind", "question_digest", "answer_set", "deadline_ms", "evidence"] as const;
+
+/** consult 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_CONSULT_FIELDS）。 */
+export const BRIDGE_EVIDENCE_CONSULT_CAPS = {
+  idMaxChars: 120,
+  questionDigestMaxChars: 200,
+  evidenceMaxChars: 200,
+  answerSetMaxItems: 4,
 } as const;
 
 /** scroll 证据块白名单（引擎给了才出现）。 */
@@ -209,17 +230,27 @@ export const BRIDGE_EVIDENCE_STARTED_CAPS = {
 } as const;
 
 /** summary 证据块白名单（引擎给了才出现）。 */
-export const BRIDGE_EVIDENCE_SUMMARY_FIELDS = ["ok", "pilot", "attached", "driver", "stop_code", "aborted", "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks", "handoffs", "fallbacks", "failed_asks", "cache", "url", "out_dir", "expect_url", "code", "reason", "last_error"] as const;
+export const BRIDGE_EVIDENCE_SUMMARY_FIELDS = ["ok", "verified", "proof", "degraded", "effective_policy", "retries", "abstains", "precondition_named", "supervision", "pilot", "attached", "driver", "stop_code", "aborted", "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks", "handoffs", "fallbacks", "failed_asks", "cache", "url", "out_dir", "expect_url", "code", "reason", "last_error", "intent"] as const;
 
 /** summary 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_SUMMARY_FIELDS）。 */
 export const BRIDGE_EVIDENCE_SUMMARY_CAPS = {
   driverMaxChars: 60,
+  proofMaxChars: 20,
+  degradedReasonMaxChars: 40,
+  degradedScopeMaxChars: 20,
+  supervisionMaxChars: 20,
   stopCodeMaxChars: 60,
+  effectivePolicyMaxChars: 500,
   urlMaxChars: 300,
   outDirMaxChars: 300,
   expectUrlMaxChars: 300,
   codeMaxChars: 120,
   reasonMaxChars: 300,
   lastErrorMaxChars: 300,
+  intentMaxItems: 8,
+  intentKeyMaxChars: 40,
+  intentRequestedMaxChars: 80,
+  intentObservedMaxChars: 80,
+  intentReasonMaxChars: 40,
   cacheKeys: 2,
 } as const;

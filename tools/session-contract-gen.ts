@@ -47,7 +47,7 @@ import {
   SESSION_ELEMENT_VIEW_FIELDS,
   SESSION_ELEMENT_VIEW_LIMITS,
   SESSION_EVIDENCE_CAP_TABLE,
-  SESSION_HANDOFF_CAP_TABLE,
+  PILOT_ABSTAIN_REASON_MAX_CHARS, SESSION_HANDOFF_CAP_TABLE,
 } from "../src/support/session-contract.ts";
 import {
   AMBIGUITY_HINT_MAX as ENGINE_AMBIGUITY_HINT_MAX,
@@ -64,7 +64,7 @@ import { projectFrameExclusions, projectHandoff, projectStarted } from "../src/a
 import {
   FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, topLocatorFacts, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
-import { PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts } from "../src/app/pilot-contract.ts";
+import { PILOT_ABSTAIN_REASONS, PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts, type PilotHandoff } from "../src/app/pilot-contract.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const GENERATED_PATH = path.join(REPO, "integrations", "dsh-bridge", "src", "session-contract.generated.ts");
@@ -323,6 +323,10 @@ function expectEngineCap(problems: string[], field: string, actual: number): voi
 /** handoff 三层 cap 表：引擎列按实测行为校验，producer 列按可导入的生成侧校验。 */
 function checkHandoffCaps(): string[] {
   const problems: string[] = [];
+  const maxAbstain = Math.max(...PILOT_ABSTAIN_REASONS.map((r) => r.length));
+  if (maxAbstain !== PILOT_ABSTAIN_REASON_MAX_CHARS) {
+    problems.push(`handoff abstain_reason：闭集最长 ${maxAbstain} ≠ PILOT_ABSTAIN_REASON_MAX_CHARS ${PILOT_ABSTAIN_REASON_MAX_CHARS}`);
+  }
   const longText = "x".repeat(1200);
   const evidence: Record<string, unknown> = {};
   for (let i = 0; i < 12; i += 1) evidence[`k${i}`] = longText;
@@ -401,6 +405,22 @@ function checkHandoffCaps(): string[] {
   if (producerOf("model_abstain") !== Object.keys(topFacts["model_abstain"] as object).length
     || producerOf("observation") !== Object.keys(topFacts["observation"] as object).length) {
     problems.push("handoff model_abstain/observation：producer 列必须等于顶层投影实测键数");
+  }
+  const abuse = projectHandoff({
+    stop_code: "needs_value", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
+    abstain_reason: longText,
+    unblock_actions: Array.from({ length: 5 }, () => ({ cmd: longText, args: { value: longText, extra: longText } })),
+  } as unknown as PilotHandoff);
+  expectEngineCap(problems, "abstain_reason", String(abuse["abstain_reason"]).length);
+  const actions = abuse["unblock_actions"] as Array<Record<string, unknown>>;
+  const rowActions = capRow("unblock_actions");
+  if (rowActions === undefined || rowActions.engine !== actions.length) problems.push("handoff unblock_actions：引擎列与投影条数不等");
+  expectEngineCap(problems, "unblock_actions[].cmd", String(actions[0]?.["cmd"]).length);
+  expectEngineCap(problems, "unblock_actions[].args", String((actions[0]?.["args"] as Record<string, unknown>)["value"]).length);
+  const rowArgKeys = capRow("unblock_actions[].args.keys");
+  if (rowArgKeys === undefined || rowArgKeys.engine !== Object.keys(actions[0]?.["args"] as object).length) {
+    problems.push("handoff unblock_actions[].args.keys：args 必须收窄到固定键数");
   }
   // 现场定位键：文本项按引擎投影实测（超长必须裁到表列），对象按键数实测；producer 列按
   // 生成侧顶层投影实测（`topLocatorFacts`，不是只声明一个数字），缺省时三个键都不出现。
@@ -686,6 +706,33 @@ function checkEvidenceProjections(): string[] {
         problems.push(`evidence ${block}：表登记 '${key}'，但桥投影 ${method} 不产它（表与源码脱钩 = Agent 预期一个永不到来的键）`);
       }
     }
+  }
+  return problems;
+}
+
+/**
+ * 交接块桥投影（`driveHandoff`）与 `SESSION_HANDOFF_CAP_TABLE` 的**顶层键**双向校验：
+ * 表里的每个 exposed 字段都必须真的被桥发，桥发的每个顶层键都必须在表里。
+ * 只做 summary 的双向校验会漏掉 handoff（这正是 `signal_source`/`policy_refused` 滑过去的原因）。
+ */
+function checkHandoffProjection(): string[] {
+  const problems: string[] = [];
+  const text = fs.existsSync(SESSION_SRC_PATH) ? fs.readFileSync(SESSION_SRC_PATH, "utf8") : "";
+  if (text === "") { problems.push("handoff：桥 session.ts 读不到——交接块投影校验空转"); return problems; }
+  const body = projectionBody(text, "driveHandoff");
+  if (body === null) { problems.push("handoff：driveHandoff 扫不到（源码形状变了，断言空转）"); return problems; }
+  const emitted = emittedProjectionKeys(body);
+  if (emitted.length === 0) { problems.push("handoff：driveHandoff 扫不到任何 out 键（源码形状变了，断言空转）"); return problems; }
+  const declaredKeys: string[] = [];
+  for (const row of SESSION_HANDOFF_CAP_TABLE) {
+    if (typeof row.exposed === "string" && !declaredKeys.includes(row.exposed)) declaredKeys.push(row.exposed);
+  }
+  const declared = declaredKeys;
+  for (const key of emitted) {
+    if (!declared.includes(key)) problems.push(`handoff：桥投影发 '${key}'，但 SESSION_HANDOFF_CAP_TABLE 未登记 exposed`);
+  }
+  for (const key of declared) {
+    if (!emitted.includes(key)) problems.push(`handoff：表登记 exposed '${key}'，但桥投影 driveHandoff 不产它`);
   }
   return problems;
 }
@@ -1024,7 +1071,7 @@ function main(argv: readonly string[]): number {
   }
   const problems = [
     ...checkSets(), ...checkEngineContract(), ...checkOpMapping(), ...checkBounds(),
-    ...checkHandoffCaps(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
+    ...checkHandoffCaps(), ...checkHandoffProjection(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
     ...checkElementViewLimits(), ...checkElementViewFields(),
   ];
   // 生成物快照先算齐（契约自检失败时也要能报错，故 render 只在通过后调用）。

@@ -41,6 +41,8 @@ export interface DrivingStep {
   changed: boolean;
   /** 票面事实（低置信 `weak_picks` 的取数口；不参与驾驶问句/裁决）。 */
   step: number; picked_by?: "rule" | "model"; conf?: number;
+  /** 观察侧可照抄候选（`suggestHints` 自证；≤4；只进记录/导出证据，不进驾驶问句）。 */
+  observe_hints?: string[];
 }
 
 /**

@@ -34,6 +34,9 @@ import { observeReadiness } from "./session-readiness.ts";
 import { doTabRequest, type TabOpDeps } from "./session-ops-extra.ts";
 // 会话内托管 pilot 驾驶：附着式 driver（状态机/响应投影在独立模块，主文件只加接线）。
 import { SessionPilotDriver } from "./session-driver.ts";
+// pilot 驾驶动作 → 会话 `--record` 平铺动作行（导出器只认一种格式；映射单源在 pilot-record）。
+import { recordRowFromPilotLine } from "./pilot-record.ts";
+import type { PilotRecordLine } from "./pilot-contract.ts";
 import { buildMiddleware } from "./middleware-factory.ts";
 import { amberflowHome, ensureDir } from "../support/amberflow-home.ts";
 import { sleepMs } from "../support/sleep.ts"; import { NAVIGATION_GOTO_TIMEOUT_MS } from "../support/tuning.ts";
@@ -256,6 +259,21 @@ export class SessionRuntime {
 
   private recordMark(note: string): void {
     this.recordEvent({ type: "mark", note: note.slice(0, 300) });
+  }
+
+  /**
+   * pilot 动作进会话 `--record` 流（唯一出口；形状映射在 `pilot-record`）。
+   * 只在开记录时做：没开 record 的会话保持既有行为（close 摘要的 `actions` 也不变——pilot
+   * 自己的 trace 仍是完整证据）。序号走会话的 `actionCount`，与手写 act 同一序列；
+   * `i`/`ts` 由 `recordAction` 统一补，适配器只交事实。
+   */
+  private recordPilotLine(line: PilotRecordLine): void {
+    if (this.opts.record === null || this.opts.record === undefined) return;
+    const row = recordRowFromPilotLine(line);
+    if (row === null) return;
+    // 先自增再落盘（与手写 act/tab 同一序）：`i` 是记录行唯一序号，混用时不得重复/空洞。
+    this.actionCount += 1;
+    this.recordAction(row);
   }
 
   /**
@@ -903,6 +921,8 @@ export class SessionRuntime {
       hosts: this.hosts,
       env: this.opts.env,
       session: () => this.ensureSession(),
+      recordPilot: (line) => this.recordPilotLine(line),
+      captureStates: this.opts.record !== null && this.opts.record !== undefined,
     });
     return this.driver;
   }

@@ -153,9 +153,11 @@ run 面的**决策语句步**（`ctx.step(goal, { done })`，无 `act`）早已�
 
 ### PW3：闭环——轨迹导出 + 桥面 + 消融对比
 
-1. `amber session export`：会话 `--record` 轨迹 → `app.mjs` flow 骨架（衔接 `session-export.ts` 先例：
-   只出骨架；驾驶步的 before/after 可喂 `signal-induction.ts` 归纳候选 done——归纳结果
-   是**候选**，落盘前照 learn 纪律复现验证，没把握返回 manual 而不是猜）。
+1. `amber session export`：会话 `--record` 轨迹 → `app.mjs` flow（衔接 `session-export.ts` 先例：
+   缺省只出骨架；**已实施 `--induce`**——会话 `--record` 捕获的 before/after 快照喂
+   `signal-induction.ts` 归纳每步 done，`--final-signal` 映射 `meta.invariants[0]`；
+   未声明 final_signal = draft（`--induce` 只归纳每步 done，不产不变量；draft 计落地率分母、不计分子）；未归纳步缺省失败（`--allow-unresolved` 才写
+   draft）。
 2. ~~桥面 `amberflow_pilot`~~（已被替代）：agent 侧驾驶经 `amberflow_session` 的
    `drive/drive_command/drive_status/drive_close` op（同一 session 子进程/同一 page）；原
    one-shot 工具因独立会话无登录态已移除。

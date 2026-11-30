@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>retry loop</title></head>
+<body>
+  <!-- 第一次点击无变化：验证步应发 retry，而不是等到 inert 阈值。 -->
+  <a id="noop" href="#" onclick="return false">Zorb details</a>
+  <!-- 同 tag 替代：href 含 goal 实词，点击真正导航。 -->
+  <a id="real" href="/details.html">More</a>
+  <div id="out">idle</div>
+</body>
+</html>

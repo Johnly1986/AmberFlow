@@ -11,7 +11,11 @@
  *     保留"需要作者补值绑定"，不写空值/假值；
  *   - 生成的骨架必须能过 `amber apps check`（dry、无浏览器）——这是本工具的自检门。
  *
- * 输入契约：`amber session --record <file>` 产出的 JSONL：
+ * 输入契约（两种，`detectRecordKind` 按首行判别）：
+ *   ① `amber session --record <file>` 产出的 JSONL（会话格式，动作行有顶层 `op`）；
+ *   ② pilot 的 `pilot-trace.jsonl`（`type:"drive"` + `action` 子对象；`readPilotTrace` 兼容读）。
+ *
+ * 会话格式：
  *   {"type":"open","url":…,"title":…}                     入口页（meta.site.pages.entry 来源）
  *   {"type":"mark","note":…}                              人工标记（转成 flow 注释）
  *   {"i":N,"op":"click|check|fill|select|hover|scroll", "target":…, "to"?,"by"?,
@@ -26,10 +30,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { amberflowHome } from "../support/amberflow-home.ts";
+import { recordRowFromPilotLine, type PilotDriveRecordInput } from "./pilot-record.ts";
+import { induceDoneFor } from "./session-export-induce.ts";
+import { validateSignalSpec, type SignalSpec } from "../engine/signals.ts";
 
 /** 轨迹里动作事件的最小形状（缺字段按"未知"处理，不猜）。 */
 export interface RecordedAction {
+  /** 记录序号：pilot trace 是 0 基、会话 record 是 1 基（两 reader 原样保留；归纳只认 `step`）。 */
   i?: number;
+  /** pilot 驾驶步号（1 基；状态快照 `states/<step>-*.json` 的键）。缺 = 手写 act 行，无快照。 */
+  step?: number;
   op: string;
   target?: string | null;
   to?: string;
@@ -90,6 +100,14 @@ export interface ExportOptions {
   hosts?: string[] | null;
   /** `--force`：覆盖已存在的 app.mjs。 */
   force?: boolean;
+  /** `--induce`：读 `states/<step>-{before,after}.json` 归纳每步 `done`（不放宽完成判据）。 */
+  induce?: boolean;
+  /** `--allow-unresolved`：归纳不出 done 时仍写 draft（缺省失败，避免占位符骨架静默流进落地率）。 */
+  allowUnresolved?: boolean;
+  /** `--final-signal`：走查声明的终局信号，映射成 `meta.invariants[0]`（缺省 = draft）。 */
+  finalSignal?: Record<string, unknown> | null;
+  /** `--states-dir`：状态快照目录（缺省 `<record 所在目录>/states`）。 */
+  statesDir?: string | null;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
 }
@@ -105,6 +123,12 @@ export interface ExportResult {
   unresolved_actions: number;
   /** 骨架里 done 占位符的正文（给人和断言看）。 */
   done_placeholder: string;
+  /** `--induce` 实际写进文件的 done 数（只计 `ctx.step` 的 done；失败态归零）。 */
+  induced: number;
+  /** 仍是占位符的 done 数（`ctx.judge.url("TODO-REPLACE-ME")`；失败态归零）。 */
+  placeholders: number;
+  /** 仍是 draft（非 induce 骨架 / 缺 final_signal / 未归纳步 / fill 等未生成动作）：**不计落地率**。 */
+  draft: boolean;
 }
 
 /** done 占位符：非空、合法信号，**故意**不可能在真跑里成立（作者必须替换）。 */
@@ -197,6 +221,7 @@ export function readRecord(file: string): {
     })();
     actions.push({
       ...(typeof parsed["i"] === "number" ? { i: parsed["i"] } : {}),
+      ...(typeof parsed["step"] === "number" ? { step: parsed["step"] } : {}),
       op: parsed["op"],
       ...(typeof parsed["target"] === "string" ? { target: parsed["target"] } : {}),
       ...(typeof parsed["to"] === "string" ? { to: parsed["to"] } : {}),
@@ -237,6 +262,106 @@ export function readRecord(file: string): {
   return { problems, entry, marks, actions };
 }
 
+/**
+ * 轨迹格式判别：pilot trace 的 `type:"drive"` 行把动作放在 `action` 子对象里，没有顶层
+ * `op`；会话 `--record` 的动作行一定有顶层 `op`。只读首条非空行，空/坏文件按会话格式
+ * 交给 `readRecord` 如实报问题。
+ */
+export function detectRecordKind(file: string): "session" | "pilot" {
+  let raw: string;
+  try { raw = fs.readFileSync(file, "utf-8"); } catch { return "session"; }
+  for (const line of raw.split(/\r?\n/)) {
+    const text = line.trim();
+    if (text === "") continue;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (!isObj(parsed)) return "session";
+      if (parsed["type"] === "drive" && !("op" in parsed)) return "pilot";
+      if (parsed["type"] === "handoff" || parsed["type"] === "command") return "pilot";
+      return "session";
+    } catch {
+      return "session";
+    }
+  }
+  return "session";
+}
+
+/**
+ * 读 pilot 自己的 `pilot-trace.jsonl`（没有会话 `--record` 时的兼容入口）。
+ *
+ * 只认 `type:"drive"` 行的 `action` 子对象；`handoff`/`command` 行是证据不是动作，跳过。
+ * 形状映射与会话 record 适配器（`pilot-record.recordRowFromPilotLine`）保持同一组字段，
+ * 出口仍是 `RecordedAction`，导出器不需要知道来源。
+ */
+export function readPilotTrace(file: string): {
+  problems: string[];
+  entry: string | null;
+  marks: string[];
+  actions: RecordedAction[];
+} {
+  const problems: string[] = [];
+  const actions: RecordedAction[] = [];
+  let entry: string | null = null;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, "utf-8");
+  } catch (e) {
+    return { problems: [`cannot read pilot trace ${JSON.stringify(file)}: ${(e as Error).message}`], entry, marks: [], actions };
+  }
+  raw.split(/\r?\n/).forEach((line, idx) => {
+    const text = line.trim();
+    if (text === "") return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      problems.push(`line ${idx + 1}: not valid JSON`);
+      return;
+    }
+    if (!isObj(parsed)) {
+      problems.push(`line ${idx + 1}: not a JSON object`);
+      return;
+    }
+    const type = parsed["type"];
+    if (type === "handoff" || type === "command") return;   // 证据行，不是动作
+    if (type !== "drive") {
+      problems.push(`line ${idx + 1}: unknown pilot record type ${JSON.stringify(type)}`);
+      return;
+    }
+    if (entry === null && typeof parsed["url_before"] === "string" && parsed["url_before"] !== "") {
+      entry = parsed["url_before"];
+    }
+    // 与运行期适配器共用同一映射（唯一出处 `pilot-record`）：两条导出输入不许各长一套形状。
+    const row = recordRowFromPilotLine(parsed as unknown as PilotDriveRecordInput);
+    if (row === null) {
+      problems.push(`line ${idx + 1}: drive row without an action.op`);
+      return;
+    }
+    const a = parsed["action"];
+    actions.push({
+      ...(typeof parsed["i"] === "number" ? { i: parsed["i"] } : {}),
+      ...(typeof row["step"] === "number" ? { step: row["step"] } : {}),
+      op: String(row["op"]),
+      ...(typeof row["target"] === "string" ? { target: row["target"] } : {}),
+      ok: row["ok"] === true,
+      ...(typeof row["code"] === "string" ? { code: row["code"] } : {}),
+      ...(isObj(a) && typeof a["reason"] === "string" ? { reason: a["reason"] } : {}),
+      ...(typeof row["ref"] === "string" ? { ref: row["ref"] } : {}),
+      ...(typeof row["how"] === "string" ? { how: row["how"] } : {}),
+      ...(typeof row["changed"] === "boolean" ? { changed: row["changed"] } : {}),
+      ...(typeof row["url"] === "string" ? { url: row["url"] } : {}),
+      ...(Array.isArray(row["observe_hints"]) ? { observe_hints: row["observe_hints"] as string[] } : {}),
+    });
+  });
+  return { problems, entry, marks: [], actions };
+}
+
+/** 轨迹读入的唯一分派：pilot trace 与会话 record 走不同 reader，出口形状相同。 */
+function readAnyRecord(file: string): ReturnType<typeof readRecord> & { kind: "session" | "pilot" } {
+  const kind = detectRecordKind(file);
+  return { ...(kind === "pilot" ? readPilotTrace(file) : readRecord(file)), kind };
+}
+
 /** JS 字符串字面量（`null/undefined` 折成空串——轨迹缺字段时不猜内容）。 */
 function js(s: string | null | undefined): string {
   return JSON.stringify(s ?? "");
@@ -250,6 +375,11 @@ interface BuiltFile {
   warnings: string[];
 }
 
+/** 该动作是否真的生成一个带 `done` 的 `ctx.step`（scroll 只有 into_view 生成）。 */
+function usesDoneStep(a: RecordedAction): boolean {
+  return a.op === "scroll" ? a.scroll_mode === "into_view" : a.op !== "set_range" && a.op !== "tab";
+}
+
 /** 由轨迹生成 app.mjs 源码（纯函数：不写盘、不做 I/O，便于单测/离线校验）。 */
 export function buildAppSource(input: {
   actions: RecordedAction[];
@@ -258,9 +388,17 @@ export function buildAppSource(input: {
   appId: string;
   goal: string;
   hosts: string[];
-}): BuiltFile {
+  /** `--induce`：本批是否在归纳模式（决定未归纳步计入 `unresolvedDone`/draft 口径）。 */
+  induce?: boolean;
+  /** 步号 → 归纳出的 done 信号；缺 = 该步仍是占位符。 */
+  doneByStep?: Map<number, SignalSpec>;
+  /** 终局信号：映射成 `meta.invariants[0]`；缺 = draft。 */
+  finalSignal?: Record<string, unknown> | null;
+}): BuiltFile & { unresolvedDone: number[]; emittedDone: number } {
   const { actions, entry, marks, appId, goal, hosts } = input;
   const warnings: string[] = [];
+  const unresolvedDone: number[] = [];
+  let emittedDone = 0;
   let failed = 0;
   let unresolved = 0;
   const body: string[] = [];
@@ -307,6 +445,8 @@ export function buildAppSource(input: {
     const desc = `${a.op}${a.target === undefined ? "" : ` ${a.target}`}`.slice(0, 80);
     const hints = Array.isArray(a.observe_hints) && a.observe_hints.length > 0 ? a.observe_hints : [];
     const marker = a.changed === false ? "（轨迹 changed=false：页面无变化，done 需特别核对）" : "";
+    // 只认显式 pilot 步号：手写 act 行没有 step，不能按骨架位置猜（会绑到别人的快照）。
+    const induced = a.step === undefined ? null : input.doneByStep?.get(a.step) ?? null;
     body.push(`  // ── step ${stepNo} · ${desc}${marker}`);
     if (hints.length > 0) {
       body.push(`  // observe_hints（采自观察面，同一 hintMatch 自证；可照抄进 ctx.hint/command）：`);
@@ -315,60 +455,23 @@ export function buildAppSource(input: {
       body.push(`  // observe_hints：轨迹未采到候选（观察面未命中）——先用 amber session observe 或 inspect 核对。`);
     }
     const doneCandidate = doneCandidateFor(a);
-    body.push(`  // TODO done（未归纳）：轨迹落点 ${js(a.url ?? "")}`);
-    if (doneCandidate !== null) {
-      body.push(`  //   候选信号（未验证，按站点实况核对后再启用）：${doneCandidate}`);
-    } else {
-      body.push(`  //   候选信号：本步没有可用的落点 URL；用 actions 之后的页面证据（如 css_exists_text）自拟。`);
-    }
-    body.push(`  //   替换下面的占位符 ${js(EXPORT_DONE_PLACEHOLDER)} 后，真跑才会认完成。`);
-    if (a.op === "scroll") {
-      if (a.scroll_mode === "into_view" || a.scroll_mode === "container") {
-        // B2：新轨迹带 scroll_mode，按**实际发生的那一种**滚动导出。旧轨迹（无 mode）走下面
-        // 既有映射，逐字节不变。
-        const scrollTarget = a.target !== undefined && a.target !== "" ? a.target : "document";
-        const fact = `moved=${a.moved === true}${a.delta === undefined ? "" : ` delta=${a.delta}`}`
-          + `${a.scrollTop === undefined ? "" : ` scrollTop=${a.scrollTop}`}`;
-        if (a.scroll_mode === "into_view") {
-          // 滚入视口 = 命令闭集里**不带 to** 的 scroll（与 run 命令步同一条执行路径：
-          // `_executeElement` 的 scroll 分支 → scrollIntoViewIfNeeded），不是容器滚动。
-          body.push(
-            `  // scroll 导出为命令闭集的 scroll（无 to = 滚入视口；轨迹事实 ${fact}）：`,
-            `  const s${stepNo} = await ctx.step(${js(desc)}, {`,
-            `    id: ${js(id)},`,
-            `    act: [ctx.command("scroll", ${js(scrollTarget)})],`,
-            `    done: ctx.judge.url(${js(EXPORT_DONE_PLACEHOLDER)}),`,
-            `  });`,
-            `  if (!s${stepNo}.ok) ctx.fail(s${stepNo}.stopCode ?? "step_failed", s${stepNo}.reason);`,
-            "",
-          );
-          continue;
-        }
-        // 容器滚动 = `ctx.scrollList`（to/by 语义与 `_scrollWithLoc` 同一实现，by 优先于 to）。
-        const parts: string[] = [];
-        if (typeof a.by === "number" && Number.isFinite(a.by) && a.by !== 0) parts.push(`by: ${a.by}`);
-        if (a.to === "top" || a.to === "page" || a.to === "bottom") parts.push(`to: ${js(a.to)}`);
-        if (parts.length === 0) {
-          // by=0 / 非法方向：轨迹里那次滚动不可能移动任何像素，不生成假动作。
-          body.push(`  // 轨迹里的容器滚动没有可导出的方向（${fact}），未生成动作——按现场手写。`, "");
-          continue;
-        }
-        body.push(
-          `  // scroll 导出为容器滚动原语（轨迹 scroll_mode=container；事实 ${fact}）：`,
-          `  await ctx.scrollList(${js(scrollTarget)}, { ${parts.join(", ")} });`,
-          "",
-        );
-        continue;
+    const emitsDone = usesDoneStep(a);
+    if (induced !== null && emitsDone) {
+      emittedDone += 1;
+      body.push(`  // done：由动作前/后状态归纳（判别式：动作前 false、动作后 true；一次归纳=候选，未做多次重放）；轨迹落点 ${js(a.url ?? "")}`);
+    } else if (induced === null) {
+      if (input.induce === true && emitsDone) unresolvedDone.push(stepNo);
+      body.push(`  // TODO done（未归纳）：轨迹落点 ${js(a.url ?? "")}`);
+      if (doneCandidate !== null) {
+        body.push(`  //   候选信号（未验证，按站点实况核对后再启用）：${doneCandidate}`);
+      } else {
+        body.push(`  //   候选信号：本步没有可用的落点 URL；用 actions 之后的页面证据（如 css_exists_text）自拟。`);
       }
-      // 旧轨迹（无 scroll_mode）：scroll 是纯 DOM 滚动原语（元素 scrollIntoView / document
-      // scrollTop），导出用同一族原语 scrollList（各计 1 flow step），不伪装成点击。
-      const target = a.target !== undefined && a.target !== "" && a.target !== "document" ? a.target : "document";
-      const to = a.to === "top" || a.to === "page" ? a.to : "bottom";
-      body.push(
-        `  // scroll 导出为原语（轨迹里是 ${a.target === "document" ? "mw.scrollDocument" : "元素 scrollIntoView"}）：`,
-        `  await ctx.scrollList(${js(target === "document" ? "document" : target)}, { to: ${js(to)} });`,
-        "",
-      );
+      body.push(`  //   替换下面的占位符 ${js(EXPORT_DONE_PLACEHOLDER)} 后，真跑才会认完成。`);
+    }
+    const doneExpr = induced === null ? `ctx.judge.url(${js(EXPORT_DONE_PLACEHOLDER)})` : JSON.stringify(induced);
+    if (a.op === "scroll") {
+      body.push(...scrollExportOf(a, { stepNo, id, desc, doneExpr }));
       continue;
     }
     if (a.op === "set_range") { body.push(...rangeStepOf(a, where)); continue; }
@@ -409,7 +512,7 @@ export function buildAppSource(input: {
       `  const s${stepNo} = await ctx.step(${js(desc)}, {`,
       `    id: ${js(id)},`,
       `    act: ${act},`,
-      `    done: ctx.judge.url(${js(EXPORT_DONE_PLACEHOLDER)}),`,
+      `    done: ${doneExpr},`,
       `  });`,
       `  if (!s${stepNo}.ok) ctx.fail(s${stepNo}.stopCode ?? "step_failed", s${stepNo}.reason);`,
       "",
@@ -418,6 +521,14 @@ export function buildAppSource(input: {
 
   for (const m of marks) body.push(`  // mark: ${m}`);
 
+  if (input.induce === true) {
+    if (input.finalSignal === null || input.finalSignal === undefined) {
+      warnings.push("未声明 final_signal：meta.invariants 为空，导出是 draft（不计落地率）");
+    }
+    if (unresolvedDone.length > 0) {
+      warnings.push(`第 ${unresolvedDone.join(", ")} 步未能归纳 done（缺 before/after 快照或没有判别信号）：仍是占位符（draft）`);
+    }
+  }
   if (!actions.some((a) => a.ok)) warnings.push("轨迹里没有成功的动作：骨架只有注释，真跑前请补动作");
   if (entry === null) warnings.push("轨迹里没有 open 事件：meta.site.pages.entry 未生成，第一步需要作者补 url 或先 open 入口页");
   if (hosts.length === 0) warnings.push("无法从轨迹推导 hosts（没有 open/动作 URL）：请在 meta.hosts 补允许主机");
@@ -428,13 +539,32 @@ export function buildAppSource(input: {
   const openLine = entry === null
     ? `// TODO 入口页：轨迹里没有 open 事件——补 meta.site.pages.entry 后再启用下一行。\n  // await ctx.openPage("entry");`
     : `await ctx.openPage("entry");`;
+  const invariantsLine = input.finalSignal === null || input.finalSignal === undefined
+    ? "invariants: [],"
+    : `invariants: [{ id: "final", signal: ${JSON.stringify(input.finalSignal)} }],`;
+  const hasFinal = input.finalSignal !== null && input.finalSignal !== undefined;
+  const invariantNote = hasFinal
+    ? "  // 结束态不变量：走查声明的 final_signal（导出只搬运，不发明）。"
+    : input.induce === true
+      ? "  // 结束态不变量：未声明 final_signal（draft；不计落地率），留空由作者补。"
+      : "  // 结束态不变量：导出不发明，留空由作者补（空数组 = ctx.done() 恒过）。";
+  const inducedAll = input.induce === true && hasFinal && unresolvedDone.length === 0;
+  const discipline = input.induce === true
+    ? ` *   - done 由动作前/后状态归纳（判别式：动作前 false、动作后 true；一次归纳=候选，未做多次重放）；${inducedAll
+      ? "final_signal 已映射成 meta.invariants[0]。"
+      : `仍有未归纳步或未声明 final_signal：这是 draft，不计落地率；未归纳步仍是占位符 ${js(EXPORT_DONE_PLACEHOLDER)}。`}`
+    : ` *   - 只还原**动作序列**；done 信号**未归纳**，每步是占位符 ${js(EXPORT_DONE_PLACEHOLDER)}，\n *     轨迹观察到的落点 URL 只作为注释候选；归纳/验证信号请走 amber record（learn）通道。`;
+  const flowNote = input.induce === true
+    ? hasFinal && unresolvedDone.length === 0
+      ? "  // done 由 before/after 归纳；预声明 final_signal 已映射成 meta.invariants。"
+      : "  // 部分/全部 done 已由 before/after 归纳；未归纳步仍是占位符（draft）。"
+    : `  // TODO done 待作者补：下面每个 step 的 done 都是占位符 ${js(EXPORT_DONE_PLACEHOLDER)}。`;
 
   const header = `/**
  * ${appId} —— 由 \`amber session export\` 从动作轨迹（--record）生成的 **app.mjs 骨架**。
  *
  * 生成纪律（不要期待它"直接能跑"）：
- *   - 只还原**动作序列**；done 信号**未归纳**，每步是占位符 ${js(EXPORT_DONE_PLACEHOLDER)}，
- *     轨迹观察到的落点 URL 只作为注释候选；归纳/验证信号请走 amber record（learn）通道。
+${discipline}
  *   - fill/select 的值在轨迹里只有 hash（--record 不落明文），以注释块保留，需作者补 slot 绑定。
  *   - 轨迹里失败的动作（ok:false）以注释块保留，不生成假动作。
  *   - 本骨架保证能过 \`amber apps check\`（dry、无浏览器）；真跑前必须补 done 并逐条核对。
@@ -450,12 +580,12 @@ export function buildAppSource(input: {
   hosts: ${JSON.stringify(hosts)},
   ${pagesLine}
   slots: {},
-  // 结束态不变量：导出不发明，留空由作者补（空数组 = ctx.done() 恒过）。
-  invariants: [],
+${invariantNote}
+  ${invariantsLine}
 });
 
 export async function flow(ctx) {
-  // TODO done 待作者补：下面每个 step 的 done 都是占位符 ${js(EXPORT_DONE_PLACEHOLDER)}。
+${flowNote}
   // 骨架的最短演化路径：先跑 apps check（dry 必过）→ 补一个真实 done → run 单步试通 → 再补全。
   ${openLine}
 
@@ -463,7 +593,58 @@ ${body.join("\n")}${body.length > 0 ? "\n" : ""}  await ctx.done();
 }
 `;
 
-  return { source: header + meta, steps: stepNo, failed, unresolved, warnings };
+  return { source: header + meta, steps: stepNo, failed, unresolved, warnings, unresolvedDone, emittedDone };
+}
+
+/** scroll 三条路径（into_view / container / 旧轨迹）的导出：返回要写进 body 的行，不碰 buildAppSource 的计数。 */
+function scrollExportOf(
+  a: RecordedAction,
+  ctx: { stepNo: number; id: string; desc: string; doneExpr: string },
+): string[] {
+  const { stepNo, id, desc, doneExpr } = ctx;
+  if (a.scroll_mode === "into_view" || a.scroll_mode === "container") {
+    // B2：新轨迹带 scroll_mode，按**实际发生的那一种**滚动导出。旧轨迹（无 mode）走下面
+    // 既有映射，逐字节不变。
+    const scrollTarget = a.target !== undefined && a.target !== "" ? a.target : "document";
+    const fact = `moved=${a.moved === true}${a.delta === undefined ? "" : ` delta=${a.delta}`}`
+      + `${a.scrollTop === undefined ? "" : ` scrollTop=${a.scrollTop}`}`;
+    if (a.scroll_mode === "into_view") {
+      // 滚入视口 = 命令闭集里**不带 to** 的 scroll（与 run 命令步同一条执行路径：
+      // `_executeElement` 的 scroll 分支 → scrollIntoViewIfNeeded），不是容器滚动。
+      return [
+        `  // scroll 导出为命令闭集的 scroll（无 to = 滚入视口；轨迹事实 ${fact}）：`,
+        `  const s${stepNo} = await ctx.step(${js(desc)}, {`,
+        `    id: ${js(id)},`,
+        `    act: [ctx.command("scroll", ${js(scrollTarget)})],`,
+        `    done: ${doneExpr},`,
+        `  });`,
+        `  if (!s${stepNo}.ok) ctx.fail(s${stepNo}.stopCode ?? "step_failed", s${stepNo}.reason);`,
+        "",
+      ];
+    }
+    // 容器滚动 = `ctx.scrollList`（to/by 语义与 `_scrollWithLoc` 同一实现，by 优先于 to）。
+    const parts: string[] = [];
+    if (typeof a.by === "number" && Number.isFinite(a.by) && a.by !== 0) parts.push(`by: ${a.by}`);
+    if (a.to === "top" || a.to === "page" || a.to === "bottom") parts.push(`to: ${js(a.to)}`);
+    if (parts.length === 0) {
+      // by=0 / 非法方向：轨迹里那次滚动不可能移动任何像素，不生成假动作。
+      return [`  // 轨迹里的容器滚动没有可导出的方向（${fact}），未生成动作——按现场手写。`, ""];
+    }
+    return [
+      `  // scroll 导出为容器滚动原语（轨迹 scroll_mode=container；事实 ${fact}）：`,
+      `  await ctx.scrollList(${js(scrollTarget)}, { ${parts.join(", ")} });`,
+      "",
+    ];
+  }
+  // 旧轨迹（无 scroll_mode）：scroll 是纯 DOM 滚动原语（元素 scrollIntoView / document
+  // scrollTop），导出用同一族原语 scrollList（各计 1 flow step），不伪装成点击。
+  const target = a.target !== undefined && a.target !== "" && a.target !== "document" ? a.target : "document";
+  const to = a.to === "top" || a.to === "page" ? a.to : "bottom";
+  return [
+    `  // scroll 导出为原语（轨迹里是 ${a.target === "document" ? "mw.scrollDocument" : "元素 scrollIntoView"}）：`,
+    `  await ctx.scrollList(${js(target === "document" ? "document" : target)}, { to: ${js(to)} });`,
+    "",
+  ];
 }
 
 /**
@@ -514,14 +695,33 @@ function doneCandidateFor(a: RecordedAction): string | null {
 /** 写盘 + 自检形状（不跑 apps check；那一步由调用方/验收执行）。 */
 export function exportSessionRecord(opts: ExportOptions): ExportResult {
   const record = path.resolve(opts.cwd ?? process.cwd(), opts.record);
-  const read = readRecord(record);
+  const read = readAnyRecord(record);
   const problems = [...read.problems];
+  // pilot 格式空动作 = 大声失败（方向文档 §13 #2：无信号/无动作不得写成 `steps:0` 骨架；
+  // 会话格式保持既有行为，D10）。`--allow-unresolved` 的 draft 口径留给 P0-2 的 done 归纳。
+  if (read.kind === "pilot" && read.actions.length === 0) {
+    problems.push("pilot trace contains no driving actions — nothing to export (drive at least one step, or export the session --record file)");
+  }
   const appId = opts.id !== null && opts.id !== undefined && opts.id.trim() !== ""
     ? opts.id.trim()
     : slugAppId(record);
   if (!/^[a-z0-9][a-z0-9-]*$/.test(appId)) {
     problems.push(`app id ${JSON.stringify(appId)} must be lowercase letters/digits/hyphens (use --id)`);
   }
+  const induce = opts.induce === true;
+  const finalSignal = opts.finalSignal ?? null;
+  // 新键先校验再落盘：--final-signal 不带 --induce 也要过同一校验器（不得原样写进 invariants）。
+  if (finalSignal !== null) {
+    const sigProblems = validateSignalSpec(finalSignal, "session export --final-signal");
+    if (sigProblems.length > 0) problems.push(...sigProblems);
+  }
+  if (induce && read.actions.length === 0) {
+    problems.push("--induce needs driving actions in the record — an empty record cannot yield a replayable app");
+  }
+  const induced = induce
+    ? induceDoneFor(read.actions, record, { cwd: opts.cwd, statesDir: opts.statesDir })
+    : null;
+  const doneByStep = induced?.doneByStep;
   const hosts = opts.hosts !== null && opts.hosts !== undefined && opts.hosts.length > 0
     ? [...opts.hosts]
     : dedupe([
@@ -533,7 +733,25 @@ export function exportSessionRecord(opts: ExportOptions): ExportResult {
     : "（待作者补：一句话目标——轨迹只记录动作，不记录意图）";
   const built = buildAppSource({
     actions: read.actions, entry: read.entry, marks: read.marks, appId, goal, hosts,
+    induce, ...(doneByStep === undefined ? {} : { doneByStep }), finalSignal,
   });
+  if (induce && built.steps === 0) {
+    problems.push("--induce produced no flow steps — nothing replayable to write");
+  }
+  if (induce && built.unresolvedDone.length > 0 && opts.allowUnresolved !== true) {
+    const why = induced === null ? "" : ` (looked under ${induced.statesDir};`
+      + ` gaps: ${induced.gaps.map((g) => `${g.step}=${g.reason}`).join(", ") || "none"})`;
+    problems.push(
+      `could not induce done for step(s) ${built.unresolvedDone.join(", ")}${why};`
+      + " pass --allow-unresolved to write a draft",
+    );
+  }
+  // draft 从**产物事实**算：非 induce 的占位符骨架、空 final_signal、未归纳步、fill 等未生成动作都算 draft。
+  const draft = !induce || finalSignal === null || built.unresolvedDone.length > 0 || built.unresolved > 0;
+  const placeholders = built.source.split(`done: ctx.judge.url(${JSON.stringify(EXPORT_DONE_PLACEHOLDER)})`).length - 1;
+  if (induce && built.emittedDone > 0) {
+    built.warnings.push("done 为一次归纳候选（动作前 false、动作后 true）；跨 run 稳定性未验证（重放由调用方/lane 负责）");
+  }
   let outPath: string;
   const out = opts.out;
   if (out !== null && out !== undefined && out.trim() !== "") {
@@ -564,6 +782,9 @@ export function exportSessionRecord(opts: ExportOptions): ExportResult {
     failed_actions: built.failed,
     unresolved_actions: built.unresolved,
     done_placeholder: EXPORT_DONE_PLACEHOLDER,
+    induced: problems.length === 0 ? built.emittedDone : 0,
+    placeholders: problems.length === 0 ? placeholders : 0,
+    draft: problems.length === 0 ? draft : true,
   };
 }
 

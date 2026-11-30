@@ -20,6 +20,9 @@
  */
 import { SESSION_IDLE_TIMEOUT_MS } from "./tuning.ts";
 
+/** 最长弃权原因（`blocking-precondition` = 21；生成器与 `PILOT_ABSTAIN_REASONS` 交叉校验）。 */
+export const PILOT_ABSTAIN_REASON_MAX_CHARS = 21;
+
 /* ------------------------------------------------------------ 请求 op（引擎协议 ↔ 桥工具面） */
 
 /**
@@ -73,7 +76,7 @@ export const SESSION_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type SessionDriveDriver = (typeof SESSION_DRIVE_DRIVERS)[number];
 
 /** drive_command 的兜底指令闭集（与 pilot 面同一套指令）。 */
-export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort"] as const;
+export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
 export type SessionDriveCommand = (typeof SESSION_DRIVE_COMMANDS)[number];
 
 /** `drive` 请求的形状边界。`maxStepsMin/Max` 与引擎 `SESSION_DRIVE_MAX_STEPS`、pilot `--max-steps` 同口径。 */
@@ -202,6 +205,19 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   { field: "evidence_refs[]", exposed: "evidence_refs", producer: null, engine: 400, bridge: null, note: "单条落盘路径（字符；桥面不裁剪）" },
   { field: "url", exposed: "url", bridgeKey: "urlMaxChars", producer: null, engine: 200, bridge: 300, note: "停驶页 URL（字符）" },
   { field: "final_signal", exposed: "final_signal", bridgeKey: "finalSignalMaxChars", producer: 200, engine: 400, bridge: 200, note: "结束态声明摘要（字符；`null` 原样透传）" },
+  { field: "signal_source", exposed: "signal_source", bridgeKey: "signalSourceMaxChars", producer: null, engine: 20, bridge: 20, note: "完成信号来源（当前只有 `predeclared`；仅交接时已预声明 final_signal 出现）" },
+  { field: "abstain_reason", exposed: "abstain_reason", bridgeKey: "abstainReasonMaxChars", producer: PILOT_ABSTAIN_REASON_MAX_CHARS, engine: PILOT_ABSTAIN_REASON_MAX_CHARS, bridge: PILOT_ABSTAIN_REASON_MAX_CHARS, note: "弃权原因闭集（`PILOT_ABSTAIN_REASONS`；仅对应现场出现）" },
+  { field: "unblock_actions", exposed: "unblock_actions", bridgeKey: "unblockActionsMaxItems", producer: 3, engine: 3, bridge: 3, note: "结构化解锁动作条数（≤3；与 what_would_unblock 并存）" },
+  { field: "unblock_actions[].cmd", exposed: "unblock_actions", bridgeKey: "unblockActionCmdMaxChars", producer: 20, engine: 20, bridge: 20, note: "指令闭集（字符）" },
+  { field: "unblock_actions[].args", exposed: "unblock_actions", bridgeKey: "unblockActionArgsMaxChars", producer: 200, engine: 200, bridge: 200, note: "args 值占位（字符；不发明值）" },
+  { field: "unblock_actions[].args.keys", exposed: "unblock_actions", producer: 1, engine: 1, bridge: 1, note: "args 固定键数（当前只有 `value`）" },
+  { field: "policy_refused", exposed: "policy_refused", producer: 3, engine: 3, bridge: 3, note: "策略拒绝三键（key/requested/effective；仅拒绝事实出现）" },
+  { field: "policy_refused.key", exposed: "policy_refused", bridgeKey: "policyRefusedKeyMaxChars", producer: 40, engine: 40, bridge: 40, note: "命中的危险模式词面（字符）" },
+  { field: "policy_refused.requested", exposed: "policy_refused", bridgeKey: "policyRefusedRequestedMaxChars", producer: 200, engine: 200, bridge: 200, note: "请求原文（op target；字符）" },
+  { field: "policy_refused.effective", exposed: "policy_refused", bridgeKey: "policyRefusedEffectiveMaxChars", producer: 20, engine: 20, bridge: 20, note: "实际处置（闭集 `denied`）" },
+  { field: "precondition_named", exposed: "precondition_named", producer: 2, engine: 2, bridge: 2, note: "命名前置条件两键（name/evidence）" },
+  { field: "precondition_named.name", exposed: "precondition_named", bridgeKey: "preconditionNameMaxChars", producer: 20, engine: 20, bridge: 20, note: "闭集 `all-forbidden|modal-blocking`" },
+  { field: "precondition_named.evidence", exposed: "precondition_named", bridgeKey: "preconditionEvidenceMaxChars", producer: 200, engine: 200, bridge: 200, note: "有界现场证据（字符）" },
   { field: "weak_picks", exposed: "weak_picks", bridgeKey: "weakPicksMax", producer: 6, engine: 6, bridge: 6, note: "低置信票条数" },
   { field: "weak_picks[].target", exposed: "weak_picks", bridgeKey: "weakPickTargetMaxChars", producer: 40, engine: 120, bridge: 120, note: "票面目标文本（字符）" },
   { field: "weak_picks[].picked_by", exposed: "weak_picks", bridgeKey: "weakPickPickedByMaxChars", producer: null, engine: null, bridge: 20, note: "票来源（闭集 `rule|model`，桥面只做有界化）" },
@@ -220,6 +236,12 @@ export const SESSION_HANDOFF_CAP_TABLE = [
  * 短标识，对齐引擎界属可见变化，需单独成批。
  */
 export const SESSION_EVIDENCE_CAP_TABLE = {
+  consult: {
+    bridgeKey: "consult",
+    fields: ["id", "kind", "question_digest", "answer_set", "deadline_ms", "evidence"],
+    idMaxChars: 120, questionDigestMaxChars: 200, evidenceMaxChars: 200, answerSetMaxItems: 4,
+    note: "终点见证咨询（v1 只 attest；answer_set 由 consult 声明，answer 走 drive_command）",
+  },
   scroll: {
     bridgeKey: "scroll",
     fields: ["moved", "delta", "scroll", "strategy", "at_bottom",
@@ -287,18 +309,25 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
   },
   summary: {
     bridgeKey: "summary",
-    fields: ["ok", "pilot", "attached", "driver", "stop_code", "aborted",
+    fields: ["ok", "verified", "proof", "degraded", "effective_policy", "retries", "abstains", "precondition_named", "supervision", "pilot", "attached", "driver", "stop_code", "aborted",
       "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks",
       "handoffs", "fallbacks", "failed_asks", "cache", "url", "out_dir", "expect_url",
-      "code", "reason", "last_error"],
+      "code", "reason", "last_error", "intent"],
     driverMaxChars: 60,
+    proofMaxChars: 20,
+    degradedReasonMaxChars: 40,
+    degradedScopeMaxChars: 20,
+    supervisionMaxChars: 20,
     stopCodeMaxChars: 60,
+    effectivePolicyMaxChars: 500,
     urlMaxChars: 300,
     outDirMaxChars: 300,
     expectUrlMaxChars: 300,
     codeMaxChars: 120,
     reasonMaxChars: 300,
     lastErrorMaxChars: 300,
+    intentMaxItems: 8, intentKeyMaxChars: 40, intentRequestedMaxChars: 80,
+    intentObservedMaxChars: 80, intentReasonMaxChars: 40,
     cacheKeys: 2,
     note: "`drive_close` 的 pilot_end 摘要（有界白名单；cache 固定只投影 hits/misses 两个整数，异常路径另带 code/reason，last_error 只在有值时出现）",
   },

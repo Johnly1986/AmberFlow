@@ -25,7 +25,8 @@ import { hostsEnvelopeLogLine, normalizeHostsEnvelope } from "../../engine/host-
 import { commandHelp } from "../registry.ts";
 
 const EXPORT_USAGE = `amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <appId>]
-                     [--goal "<一句话>"] [--host HOST]... [--force] [--json]`;
+                     [--goal "<一句话>"] [--host HOST]... [--force] [--json]
+                     [--induce] [--allow-unresolved] [--final-signal <JSON>] [--states-dir <目录>]`;
 
 /** 从 `--url` 推 hosts（与 apps new 的推断同口径：只取主机名）。 */
 function inferHosts(url: string | undefined): string[] | null {
@@ -39,12 +40,13 @@ function inferHosts(url: string | undefined): string[] | null {
 }
 
 /**
- * `amber session export`：把 `--record` 轨迹还原成 app.mjs 骨架（Phase 2）。
- * 只出骨架、不归纳 done（占位符 + 注释候选），生成物必须能过 `amber apps check`。
+ * `amber session export`：把 `--record` 轨迹还原成 app.mjs。
+ * 缺省只出骨架（done 占位符）；`--induce` 用 pilot 的 `states/` 快照归纳 done，
+ * 并把 `--final-signal` 映射成 `meta.invariants[0]`。生成物必须能过 `amber apps check`。
  */
 export async function runSessionExport(args: string[], ctx: CliContext): Promise<number> {
   if (args.includes("--help") || args.includes("-h")) {
-    say(ctx, `session export —— 把 --record 动作轨迹导出成 app.mjs 骨架（done 未归纳，占位符待补）\n\n语法：\n  ${EXPORT_USAGE}`);
+    say(ctx, `session export —— 把 --record 动作轨迹导出成 app.mjs（缺省骨架；--induce 归纳 done）\n\n语法：\n  ${EXPORT_USAGE}`);
     return EXIT.OK;
   }
   let parsed;
@@ -60,6 +62,10 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
         host: { type: "string", multiple: true },
         hosts: { type: "string" },
         force: { type: "boolean" },
+        induce: { type: "boolean" },
+        "allow-unresolved": { type: "boolean" },
+        "final-signal": { type: "string" },
+        "states-dir": { type: "string" },
       },
     });
   } catch (err) {
@@ -75,6 +81,20 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
   const hosts: string[] = [];
   for (const h of v.host ?? []) for (const part of h.split(",")) if (part.trim()) hosts.push(part.trim());
   if (typeof v.hosts === "string") for (const part of v.hosts.split(",")) if (part.trim()) hosts.push(part.trim());
+  let finalSignal: Record<string, unknown> | null = null;
+  if (typeof v["final-signal"] === "string") {
+    try {
+      const parsed: unknown = JSON.parse(v["final-signal"]);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("must be a JSON object");
+      }
+      finalSignal = parsed as Record<string, unknown>;
+    } catch (e) {
+      throw usageError(`--final-signal 不是合法 JSON 对象：${(e as Error).message}`, {
+        hint: '例：--final-signal \'{"css_exists":"#done"}\'',
+      });
+    }
+  }
   const result = exportSessionRecord({
     record: v.record,
     out: typeof v.out === "string" ? v.out : null,
@@ -82,6 +102,10 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
     goal: typeof v.goal === "string" ? v.goal : null,
     hosts: hosts.length > 0 ? hosts : null,
     force: v.force === true,
+    induce: v.induce === true,
+    allowUnresolved: v["allow-unresolved"] === true,
+    finalSignal,
+    statesDir: typeof v["states-dir"] === "string" ? v["states-dir"] : null,
     cwd: ctx.cwd,
     env: ctx.env,
   });
@@ -98,15 +122,22 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
       failed_actions: result.failed_actions,
       unresolved_actions: result.unresolved_actions,
       done_placeholder: result.done_placeholder,
+      induced: result.induced,
+      placeholders: result.placeholders,
+      draft: result.draft,
       warnings: result.warnings,
       next: [`amber apps check ${result.app_id}`, `amber run ${result.app_id}`],
     }));
     return EXIT.OK;
   }
-  say(ctx, `导出 app.mjs 骨架：${result.path}`);
+  say(ctx, `导出 app.mjs：${result.path}`);
   say(ctx, `  app id: ${result.app_id}`);
   say(ctx, `  steps: ${result.steps}（失败动作 ${result.failed_actions} 条以注释保留，待补值/待手写 ${result.unresolved_actions} 条）`);
-  say(ctx, `  done: 占位符 ${JSON.stringify(result.done_placeholder)} —— 真跑前必须替换（export 不归纳 done）`);
+  if (result.induced > 0) say(ctx, `  done: 归纳 ${result.induced} 步（before/after 判别式；未归纳步仍是占位符）`);
+  if (result.placeholders > 0) {
+    say(ctx, `  done: 占位符 ${JSON.stringify(result.done_placeholder)} ×${result.placeholders} —— 真跑前必须替换`);
+  }
+  if (result.draft) say(ctx, "  draft: true（缺 final_signal 或仍有未归纳步；不计落地率）");
   for (const w of result.warnings) say(ctx, `  ⚠ ${w}`);
   say(ctx, `下一步：amber apps check ${result.app_id} → 补 done/slot → amber run ${result.app_id}`);
   diag(ctx, `[session export] 轨迹 ${path.resolve(ctx.cwd, v.record)} → ${result.path}`);

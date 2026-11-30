@@ -38,6 +38,7 @@ import {
   BRIDGE_EVIDENCE_SCROLL_CAPS,
   BRIDGE_EVIDENCE_STARTED_CAPS,
   BRIDGE_EVIDENCE_SUMMARY_CAPS,
+  BRIDGE_EVIDENCE_CONSULT_CAPS,
   BRIDGE_HANDOFF_CAPS,
 } from './session-contract.generated.ts'
 
@@ -174,6 +175,9 @@ export interface SessionToolArgs {
   act_op?: string
   /** act：目标 hint 字符串；drive_command `resume`：字符串 value 的显式值袋键。 */
   target?: string
+  consult_id?: string
+  answer?: 'approve' | 'reject'
+  reason?: string
   /** A2：不传 = 引擎缺省 fail（歧义不执行）；`"act"` 恢复旧行为。只在有值时透传。 */
   on_ambiguous?: BridgeAmbiguousMode
   /** F72：act 的 rehydrate 重扫 opt-in（true 才透传；缺省不传 = 引擎缺省关）。 */
@@ -222,6 +226,8 @@ export interface SessionToolArgs {
   goal?: string
   /** drive：可选完成信号（与 run done / pilot --final-signal 同一信号语言）。 */
   final_signal?: Record<string, unknown>
+  policy?: Record<string, unknown>
+  intent?: Record<string, unknown>
   /** drive：驾驶步预算 1..200（缺省引擎缺省）。 */
   max_steps?: number
   /** drive：置信下限 [0,1]（缺省引擎/provider 口径）。 */
@@ -1560,6 +1566,14 @@ export class SessionManager {
       }
       body['final_signal'] = args.final_signal
     }
+    if (args.intent !== undefined) {
+      if (!isObj(args.intent)) throw new SessionToolError('config_error', 'intent must be a JSON object when present')
+      body['intent'] = args.intent
+    }
+    if (args.policy !== undefined) {
+      if (!isObj(args.policy)) throw new SessionToolError('config_error', 'policy must be a JSON object when present')
+      body['policy'] = args.policy
+    }
     if (args.conf_floor !== undefined) {
       if (typeof args.conf_floor !== 'number' || !Number.isFinite(args.conf_floor)
         || args.conf_floor < BRIDGE_DRIVE_LIMITS.confFloorMin || args.conf_floor > BRIDGE_DRIVE_LIMITS.confFloorMax) {
@@ -1602,6 +1616,10 @@ export class SessionManager {
       })
     }
     const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.drive_command, cmd }
+    if (args.signal !== undefined) {
+      if (!isObj(args.signal)) throw new SessionToolError('config_error', 'signal must be a JSON object when present')
+      body['signal'] = args.signal
+    }
     if (args.hint !== undefined) {
       if (!nonEmpty(args.hint)) throw new SessionToolError('config_error', 'hint must be a non-empty string when present')
       body['hint'] = args.hint
@@ -1628,6 +1646,18 @@ export class SessionManager {
     if (args.skip !== undefined) {
       if (typeof args.skip !== 'boolean') throw new SessionToolError('config_error', 'skip must be a boolean when present')
       body['skip'] = args.skip
+    }
+    if (args.consult_id !== undefined) {
+      if (!nonEmpty(args.consult_id)) throw new SessionToolError('config_error', 'consult_id must be a non-empty string when present')
+      body['consult_id'] = args.consult_id
+    }
+    if (args.answer !== undefined) {
+      if (args.answer !== 'approve' && args.answer !== 'reject') throw new SessionToolError('config_error', 'answer must be approve|reject')
+      body['answer'] = args.answer
+    }
+    if (args.reason !== undefined) {
+      if (!nonEmpty(args.reason)) throw new SessionToolError('config_error', 'reason must be a non-empty string when present')
+      body['reason'] = args.reason
     }
     const response = await this.request(state, body)
     return this.driveResult(state, 'drive_command', response)
@@ -1662,11 +1692,11 @@ export class SessionManager {
       out['reason'] = clip(response['command']['reason'], 1000)
     }
     // 驾驶面白名单（t7 契约：pilot/attached/status/.../terminal/active/closed/cmd/outcome）。
-    for (const key of ['status', 'stop_code', 'steps', 'model_asks', 'out_dir', 'cmd', 'outcome'] as const) {
+    for (const key of ['status', 'proof', 'stop_code', 'steps', 'model_asks', 'out_dir', 'cmd', 'outcome'] as const) {
       const v = response[key]
       if (typeof v === 'string' || typeof v === 'number') out[key] = v
     }
-    for (const key of ['pilot', 'attached', 'terminal', 'active', 'closed', 'already', 'reused', 'goal_ignored'] as const) {
+    for (const key of ['pilot', 'verified', 'attached', 'terminal', 'active', 'closed', 'already', 'reused', 'goal_ignored'] as const) {
       if (response[key] === true || response[key] === false) out[key] = response[key]
     }
     // `drive_close` 的两种无驾驶面形态：从未驾驶带 `note`（解释为什么没关闭）、重复关闭
@@ -1685,12 +1715,19 @@ export class SessionManager {
     }
     // 两个键名是不同事实，不能互换：`handoff` = 本次停驶**新开**的交接；`handoff_open` =
     // 已开交接的**回显**（引擎在 `statusBody` 与 `code:"handoff_open"` 拒绝回执里发它）。
+    if (typeof response['supervision'] === 'string') {
+      out['supervision'] = clip(response['supervision'], BRIDGE_EVIDENCE_SUMMARY_CAPS.supervisionMaxChars)
+    }
+    const degraded = this.driveDegraded(response['degraded'])
+    if (degraded !== undefined) out['degraded'] = degraded
     const handoff = this.driveHandoff(response['handoff'])
     if (handoff !== undefined) out['handoff'] = handoff
     const openHandoff = this.driveHandoff(response['handoff_open'])
     if (openHandoff !== undefined) out['handoff_open'] = openHandoff
     const started = this.driveStarted(response['started'])
     if (started !== undefined) out['started'] = started
+    const consult = this.driveConsult(response['consult'])
+    if (consult !== undefined) out['consult'] = consult
     const command = this.driveCommandSummary(response['command'])
     if (command !== undefined) out['command'] = command
     const summary = this.driveSummary(response['summary'])
@@ -1716,6 +1753,20 @@ export class SessionManager {
       out.push({ origin: clip(origin, BRIDGE_HANDOFF_CAPS.frameExcludedOriginMaxChars), index: item['index'] })
     }
     return out.length === 0 ? undefined : out
+  }
+
+  /** 降级事实的有界投影：reason/scope 有界，since 只认数字；缺键 = 桥不补。 */
+  private driveDegraded(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const reason = raw['reason']
+    const scope = raw['scope']
+    const since = raw['since']
+    if (typeof reason !== 'string' || typeof scope !== 'string' || typeof since !== 'number') return undefined
+    return {
+      reason: clip(reason, BRIDGE_EVIDENCE_SUMMARY_CAPS.degradedReasonMaxChars),
+      since,
+      scope: clip(scope, BRIDGE_EVIDENCE_SUMMARY_CAPS.degradedScopeMaxChars),
+    }
   }
 
   /** 交接块有界投影（step_id/stop_code/低置信分类/停因专属事实/现场定位键/被排除 frame/goal_digest/summary/url/≤3 条解锁建议/证据路径 + 结束态可见性）。 */
@@ -1771,6 +1822,44 @@ export class SessionManager {
     // 结束态可见性（evidence-only）：无完成信号声明 = 显式 null；无低置信票 = 键不出现。
     if (raw['final_signal'] === null) out['final_signal'] = null
     else if (typeof raw['final_signal'] === 'string') out['final_signal'] = clip(raw['final_signal'], BRIDGE_HANDOFF_CAPS.finalSignalMaxChars)
+    if (typeof raw['signal_source'] === 'string') {
+      out['signal_source'] = clip(raw['signal_source'], BRIDGE_HANDOFF_CAPS.signalSourceMaxChars)
+    }
+    if (isObj(raw['policy_refused'])) {
+      const p = raw['policy_refused']
+      if (typeof p['key'] === 'string' && typeof p['requested'] === 'string' && p['effective'] === 'denied') {
+        out['policy_refused'] = {
+          key: clip(p['key'], BRIDGE_HANDOFF_CAPS.policyRefusedKeyMaxChars),
+          requested: clip(p['requested'], BRIDGE_HANDOFF_CAPS.policyRefusedRequestedMaxChars),
+          effective: 'denied',
+        }
+      }
+    }
+    if (typeof raw['abstain_reason'] === 'string') {
+      out['abstain_reason'] = clip(raw['abstain_reason'], BRIDGE_HANDOFF_CAPS.abstainReasonMaxChars)
+    }
+    if (Array.isArray(raw['unblock_actions'])) {
+      const actions = raw['unblock_actions'].filter(isObj).slice(0, BRIDGE_HANDOFF_CAPS.unblockActionsMaxItems).map((a) => {
+        const args: Record<string, string> = {}
+        if (isObj(a['args']) && typeof a['args']['value'] === 'string') {
+          args['value'] = clip(a['args']['value'], BRIDGE_HANDOFF_CAPS.unblockActionArgsMaxChars)
+        }
+        return {
+          cmd: clip(typeof a['cmd'] === 'string' ? a['cmd'] : '', BRIDGE_HANDOFF_CAPS.unblockActionCmdMaxChars),
+          args,
+        }
+      })
+      if (actions.length > 0) out['unblock_actions'] = actions
+    }
+    if (isObj(raw['precondition_named'])) {
+      const p = raw['precondition_named']
+      if (typeof p['name'] === 'string' && typeof p['evidence'] === 'string') {
+        out['precondition_named'] = {
+          name: clip(p['name'], BRIDGE_HANDOFF_CAPS.preconditionNameMaxChars),
+          evidence: clip(p['evidence'], BRIDGE_HANDOFF_CAPS.preconditionEvidenceMaxChars),
+        }
+      }
+    }
     if (Array.isArray(raw['weak_picks'])) {
       const picks = raw['weak_picks'].filter(isObj).slice(0, BRIDGE_HANDOFF_CAPS.weakPicksMax).map((p) => {
         const row: Record<string, unknown> = {}
@@ -1801,15 +1890,56 @@ export class SessionManager {
   }
 
   /** drive_command 的单行回执（command_result/error）有界投影：ok/code/reason + 少量事实键。 */
+  /** 终点见证 consult 的有界投影（只认 v1 的 attest 六字段）。 */
+  private driveConsult(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    if (typeof raw['id'] !== 'string' || raw['kind'] !== 'attest') return undefined
+    if (typeof raw['question_digest'] !== 'string' || typeof raw['evidence'] !== 'string') return undefined
+    if (typeof raw['deadline_ms'] !== 'number' || !Array.isArray(raw['answer_set'])) return undefined
+    const answerSet = raw['answer_set'].filter((x): x is string => typeof x === 'string')
+    return {
+      id: clip(raw['id'], BRIDGE_EVIDENCE_CONSULT_CAPS.idMaxChars), kind: 'attest',
+      question_digest: clip(raw['question_digest'], BRIDGE_EVIDENCE_CONSULT_CAPS.questionDigestMaxChars),
+      answer_set: answerSet.slice(0, BRIDGE_EVIDENCE_CONSULT_CAPS.answerSetMaxItems),
+      deadline_ms: raw['deadline_ms'],
+      evidence: clip(raw['evidence'], BRIDGE_EVIDENCE_CONSULT_CAPS.evidenceMaxChars),
+    }
+  }
+
+  /** 声明式意图事实的有界投影（只有 status + constraints 行；无声明不出现）。 */
+  private driveIntent(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const status = raw['status']
+    if (status !== 'enforced' && status !== 'violated' && status !== 'undecidable') return undefined
+    if (!Array.isArray(raw['constraints'])) return undefined
+    const rows: Array<Record<string, unknown>> = []
+    for (const item of raw['constraints']) {
+      if (rows.length >= BRIDGE_EVIDENCE_SUMMARY_CAPS.intentMaxItems) break
+      if (!isObj(item) || typeof item['key'] !== 'string' || typeof item['status'] !== 'string') continue
+      const next = {
+        key: clip(item['key'], BRIDGE_EVIDENCE_SUMMARY_CAPS.intentKeyMaxChars),
+        status: clip(item['status'], 20),
+        requested: typeof item['requested'] === 'string' ? clip(item['requested'], BRIDGE_EVIDENCE_SUMMARY_CAPS.intentRequestedMaxChars) : '',
+        observed: typeof item['observed'] === 'string' ? clip(item['observed'], BRIDGE_EVIDENCE_SUMMARY_CAPS.intentObservedMaxChars) : null,
+        ...(typeof item['reason'] === 'string' ? { reason: clip(item['reason'], BRIDGE_EVIDENCE_SUMMARY_CAPS.intentReasonMaxChars) } : {}),
+      }
+      if (Buffer.byteLength(JSON.stringify({ status, constraints: [...rows, next] }), 'utf8') > 600) break
+      rows.push(next)
+    }
+    return { status, constraints: rows }
+  }
+
   private driveCommandSummary(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
     const out: Record<string, unknown> = {}
     if (raw['ok'] === true || raw['ok'] === false) out['ok'] = raw['ok']
     if (typeof raw['code'] === 'string') out['code'] = clip(raw['code'], 60)
     if (typeof raw['reason'] === 'string') out['reason'] = clip(raw['reason'], 300)
-    for (const k of ['resumed', 'skipped', 'closed'] as const) {
+    if (typeof raw['answer'] === 'string') out['answer'] = clip(raw['answer'], 40)
+    for (const k of ['resumed', 'skipped', 'closed', 'finished', 'signal_held'] as const) {
       if (raw[k] === true || raw[k] === false) out[k] = raw[k]
     }
+    if (typeof raw['proof'] === 'string') out['proof'] = clip(raw['proof'], 20)
     return Object.keys(out).length > 0 ? out : undefined
   }
 
@@ -1823,14 +1953,41 @@ export class SessionManager {
   private driveSummary(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
     const out: Record<string, unknown> = {}
-    for (const k of ['ok', 'pilot', 'attached', 'aborted'] as const) {
+    for (const k of ['ok', 'verified', 'pilot', 'attached', 'aborted'] as const) {
       if (raw[k] === true || raw[k] === false) out[k] = raw[k]
     }
     if (typeof raw['driver'] === 'string') out['driver'] = clip(raw['driver'], BRIDGE_EVIDENCE_SUMMARY_CAPS.driverMaxChars)
+    if (typeof raw['proof'] === 'string') out['proof'] = clip(raw['proof'], BRIDGE_EVIDENCE_SUMMARY_CAPS.proofMaxChars)
     if (typeof raw['stop_code'] === 'string') out['stop_code'] = clip(raw['stop_code'], BRIDGE_EVIDENCE_SUMMARY_CAPS.stopCodeMaxChars)
     for (const k of ['steps', 'max_steps', 'conf_floor', 'model_asks', 'rule_picks', 'model_picks',
-      'handoffs', 'fallbacks', 'failed_asks'] as const) {
+      'handoffs', 'fallbacks', 'failed_asks', 'retries', 'abstains', 'precondition_named'] as const) {
       if (typeof raw[k] === 'number') out[k] = raw[k]
+    }
+    if (typeof raw['supervision'] === 'string') {
+      out['supervision'] = clip(raw['supervision'], BRIDGE_EVIDENCE_SUMMARY_CAPS.supervisionMaxChars)
+    }
+    const degraded = this.driveDegraded(raw['degraded'])
+    if (degraded !== undefined) out['degraded'] = degraded
+    const intent = this.driveIntent(raw['intent'])
+    if (intent !== undefined) out['intent'] = intent
+    const effective = raw['effective_policy']
+    if (isObj(effective)) {
+      const risk = isObj(effective['risk']) ? effective['risk'] : {}
+      const completion = isObj(effective['completion']) ? effective['completion'] : {}
+      const drift = isObj(effective['drift']) ? effective['drift'] : {}
+      const budget = isObj(effective['budget']) ? effective['budget'] : {}
+      const escalation = isObj(effective['escalation']) ? effective['escalation'] : {}
+      const compact = {
+        risk: {
+          destructive: risk['destructive'] === 'waiver' ? 'waiver' : 'deny',
+          waiver_count: typeof risk['waiver_count'] === 'number' ? risk['waiver_count'] : 0,
+        },
+        completion: { attest: completion['attest'] === true },
+        drift: { audit_every_n: typeof drift['audit_every_n'] === 'number' ? drift['audit_every_n'] : null },
+        budget: { max_steps: typeof budget['max_steps'] === 'number' ? budget['max_steps'] : null },
+        escalation: { on_provider_down: escalation['on_provider_down'] === 'handoff' ? 'handoff' : 'stop' },
+      }
+      if (JSON.stringify(compact).length <= BRIDGE_EVIDENCE_SUMMARY_CAPS.effectivePolicyMaxChars) out['effective_policy'] = compact
     }
     const cache = raw['cache']
     if (isObj(cache)) {

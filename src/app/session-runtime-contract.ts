@@ -5,6 +5,7 @@
  * 运行时类、入口（runSession）与证据 helper 共用同一份声明；原文件 re-export，
  * 既有 importer（`src/cli/commands/session.ts` 等）零改动。
  */
+import { pilotIntentProblem } from "./pilot-intent.ts";
 import { sleepMs } from "../support/sleep.ts";
 import { SESSION_IDLE_TIMEOUT_MS } from "../support/tuning.ts";
 import type { ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
@@ -12,6 +13,7 @@ import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { RangeValue } from "../engine/range.ts";
 import type { LaunchWindowMode } from "../browser/browser-env.ts";
 import { signalProblemText, validateSignalSpec } from "../engine/signals.ts";
+import { pilotCallerPolicyProblem } from "./pilot-policy.ts";
 
 /** `act` 的 MVP 能力面（执行器里 drag/upload/clickAt 也有，但 authoring MVP 不暴露）。 */
 export const SESSION_ACT_OPS = ["click", "check", "fill", "select", "hover", "scroll", "set_range"] as const;
@@ -430,7 +432,7 @@ export async function tabTitleOf(p: AnyPage): Promise<string> {
 export const SESSION_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type SessionDriveDriver = (typeof SESSION_DRIVE_DRIVERS)[number];
 /** `driveCommand.cmd` 闭集（与 pilot 兜底指令同源，不在这里发明第二套指令）。 */
-export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort"] as const;
+export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
 export type SessionDriveCommand = (typeof SESSION_DRIVE_COMMANDS)[number];
 /** 驾驶步预算边界（与 pilot --max-steps 同口径）。 */
 export const SESSION_DRIVE_MAX_STEPS = { min: 1, max: 200 } as const;
@@ -473,6 +475,12 @@ export function driveStartProblem(req: Record<string, unknown>): string | null {
     const problems = validateSignalSpec(signal, "drive.final_signal");
     if (problems.length > 0) return signalProblemText(problems, "json");
   }
+  if (req["intent"] !== undefined) {
+    const intentProblem = pilotIntentProblem(req["intent"]);
+    if (intentProblem !== null) return `drive.intent: ${intentProblem}`;
+  }
+  const policy = pilotCallerPolicyProblem(req["policy"]);
+  if (policy !== null) return policy;
   const slots = req["slots"];
   if (slots !== undefined && slots !== null) {
     if (!isObj(slots)) return "drive.slots must be a JSON object of slot name → string value";
@@ -491,6 +499,16 @@ export function driveCommandProblem(req: Record<string, unknown>): string | null
   }
   if (req["hint"] !== undefined && !nonEmpty(req["hint"])) {
     return "driveCommand.hint must be a non-empty string when present";
+  }
+  if (cmd === "answer") {
+    if (!nonEmpty(req["consult_id"])) return "driveCommand.answer needs a non-empty consult_id";
+    if (String(req["consult_id"]).length > 200) return "driveCommand.answer.consult_id must be ≤200 chars";
+    if (req["answer"] !== "approve" && req["answer"] !== "reject") {
+      return "driveCommand.answer must be approve|reject";
+    }
+    if (req["reason"] !== undefined && (!nonEmpty(req["reason"]) || String(req["reason"]).length > 300)) {
+      return "driveCommand.answer.reason must be a non-empty string ≤300 chars when present";
+    }
   }
   // resume 字符串值的显式值袋键（对象键/字符串+target 两条文档化路径必须真可达；桥与
   // session-driver 都透传它，这里只做形状校验，语义归 pilot 兜底分派）。
@@ -516,6 +534,14 @@ export function driveCommandProblem(req: Record<string, unknown>): string | null
       return `driveCommand.note must be at most ${SESSION_DRIVE_NOTE_MAX_CHARS} characters (got ${note.length})`;
     }
   }
+  // `finish` 的 Agent 现场声明：与 `drive.final_signal` 同一校验器；不合法即 config_error，
+  // 不把坏形状带进 pilot 的 `checkSignal`。
+  const signal = req["signal"];
+  if (signal !== undefined && signal !== null) {
+    if (!isObj(signal)) return "driveCommand.signal must be a JSON object when present";
+    const problems = validateSignalSpec(signal, "driveCommand.signal");
+    if (problems.length > 0) return signalProblemText(problems, "json");
+  }
   return null;
 }
 
@@ -535,6 +561,10 @@ export function driveCommandLine(req: Record<string, unknown>): string {
     ...(nonEmpty(req["url"]) ? { url: String(req["url"]) } : {}),
     ...(req["skip"] === true ? { skip: true } : {}),
     ...(nonEmpty(req["note"]) ? { note: String(req["note"]) } : {}),
+    ...(isObj(req["signal"]) ? { signal: req["signal"] } : {}),
+    ...(nonEmpty(req["consult_id"]) ? { consult_id: String(req["consult_id"]) } : {}),
+    ...(req["answer"] === "approve" || req["answer"] === "reject" ? { answer: req["answer"] } : {}),
+    ...(nonEmpty(req["reason"]) ? { reason: String(req["reason"]) } : {}),
   });
 }
 

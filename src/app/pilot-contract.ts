@@ -13,10 +13,32 @@
  * 零新 stopCode：下表全部来自引擎既有停因（见 executor/actOnce 的返回面），
  * 只有 `final_signal_held` 是 pilot 收尾语义（正因，不是失败）。
  */
+import type { PilotIntentSpec } from "./pilot-intent.ts";
 // 会话注入 seam 的类型面走 type-only import：契约叶子不得因这一字段把执行器/决策/浏览器
 // 那一串运行期模块拖进加载图（pilot-contract 被 CLI/导出面单独加载时也要能零副作用）。
 import type { BrowserSession } from "../engine/executor.ts";
 import { DECISION_HISTORY_STEPS, drivingGoalText } from "../engine/decision-goal-text.ts";
+
+/** 降级原因闭集：决策源失败 / 只有规则面 / 本地模型装配错。 */
+export const PILOT_DEGRADED_REASONS = ["provider_degraded", "rules_only", "config_error"] as const;
+export type PilotDegradedReason = (typeof PILOT_DEGRADED_REASONS)[number];
+
+/** 驾驶面降级事实（只在非空时出现；健康 run 不出现该键）。 */
+export interface PilotDegraded {
+  reason: PilotDegradedReason;
+  /** 首次观测时**已完成**的驾驶步数（0 = 第一次动作前；不是 1 基失败步号）。 */
+  since: number;
+  scope: "run";
+}
+
+/** 监督档闭集（P3 前只有 rescue；P3 再扩 L2/L3）。 */
+export const PILOT_SUPERVISION_LEVELS = ["rescue"] as const;
+export type PilotSupervision = (typeof PILOT_SUPERVISION_LEVELS)[number];
+export const PILOT_DEFAULT_SUPERVISION: PilotSupervision = "rescue";
+
+/** 完成证据来源闭集：预声明信号 / Agent 现场声明 / 无（未完成）。 */
+export const PILOT_PROOFS = ["predeclared", "agent_declared", "none"] as const;
+export type PilotProof = (typeof PILOT_PROOFS)[number];
 
 /** 驾驶停止原因闭集（引擎既有停因码 + pilot 收尾正因）。 */
 export const PILOT_STOP_CODES = [
@@ -43,7 +65,7 @@ export type PilotStopCode = (typeof PILOT_STOP_CODES)[number];
  *   finish { signal }（或复用预声明的 --final-signal；checkSignal 验证成立才记 held）｜
  *   abort {}。
  */
-export const PILOT_AGENT_COMMANDS = ["resume", "redirect", "finish", "abort"] as const;
+export const PILOT_AGENT_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
 export type PilotAgentCommand = (typeof PILOT_AGENT_COMMANDS)[number];
 
 /**
@@ -51,6 +73,20 @@ export type PilotAgentCommand = (typeof PILOT_AGENT_COMMANDS)[number];
  * 已投影 `step_request` 候选、在等 Agent 的 `resume{hint}` 点名（零模型票）。
  */
 export const PILOT_AWAIT_PICK = "await_pick";
+/** 完成信号已成立、等待 Agent 终点见证（consult）的哨兵；不是停因。 */
+export const PILOT_AWAIT_ATTEST = "await_attest";
+
+/** 一次咨询（v1 只做终点 `attest`；形状沿用方向文档 `consult`）。 */
+export interface PilotConsult {
+  id: string;
+  kind: "attest";
+  question_digest: string;
+  answer_set: readonly string[];
+  deadline_ms: number;
+  evidence: string;
+}
+/** 完成信号已成立、等待 Agent 终点见证（consult）的哨兵；不是停因。 */
+
 
 /**
  * `low_confidence` 停因背后的三种处境（闭集，单源 = `pilot-evidence` 的 `lowConfidenceKindOf`）。
@@ -109,6 +145,45 @@ export interface PilotHandoffStopFacts {
   nav_error?: string;
   /** 走出 hosts 信封的落地 URL（仅 `host_not_allowed`）：「该加 host 还是换入口」的唯一判据。 */
   off_envelope?: string;
+  /** 策略拒绝（顶层；与 drive 行 `code:"risk_declined"` 可 join）。 */
+  policy_refused?: PilotPolicyRefused;
+  /** 引擎可命名的前置条件（顶层；`modal-blocking`/`all-forbidden`）。 */
+  precondition_named?: PilotPreconditionNamed;
+  /** 弃权原因（顶层；仅对应现场出现，与 `precondition_named` 互斥）。 */
+  abstain_reason?: PilotAbstainReason;
+  /** 结构化解锁动作（additive；`what_would_unblock` 字符串保留兼容）。 */
+  unblock_actions?: PilotUnblockAction[];
+}
+
+/** 归因：危险动作被策略拒绝（顶层键；停因仍 `stuck_inert`，不新增码）。 */
+export interface PilotPolicyRefused {
+  /** 命中的 `DESTRUCTIVE_PATTERNS` 词面（闭集来源 = 引擎规则）。 */
+  key: string;
+  /** 请求原文（`op target`，≤200）。 */
+  requested: string;
+  /** 实际处置（当前只有 `denied`）。 */
+  effective: "denied";
+}
+
+/**
+ * 弃权原因闭集（引擎侧按现场事实归类；不是模型自由文本）。
+ * `blocking-precondition` 在 v1 没有生产者：弹层/全排除由 `precondition_named` 命名，
+ * 两者互斥；保留该值给 P1 未命名阻塞前置条件。
+ */
+export const PILOT_ABSTAIN_REASONS = ["no-valid-target", "blocking-precondition", "needs-human-value"] as const;
+export type PilotAbstainReason = (typeof PILOT_ABSTAIN_REASONS)[number];
+
+/** 结构化解锁动作：`what_would_unblock` 的字符串兼容面之外的 additive 面。 */
+export interface PilotUnblockAction {
+  cmd: PilotAgentCommand;
+  args: Record<string, string>;
+}
+
+/** 归因：引擎可命名的前置条件（从 `low_confidence` 分出；一次命名即停因之外的独立事实）。 */
+export interface PilotPreconditionNamed {
+  name: "all-forbidden" | "modal-blocking";
+  /** 有界现场证据（计数或遮挡命中原文）。 */
+  evidence: string;
 }
 
 /**
@@ -203,6 +278,11 @@ export interface PilotHandoff extends PilotHandoffStopFacts {
    * 分工：`stop_code` 说停在哪，本字段说"有没有可校验的完成真值"。
    */
   final_signal?: null | string;
+  /**
+   * 完成信号来源（仅交接时**已预声明** final_signal 才出现）：`predeclared`。
+   * Agent 现场 `finish{signal}` 的来源只进 `pilot_end.proof`（交接块不透传未验证的声明）。
+   */
+  signal_source?: "predeclared";
 }
 
 /**
@@ -239,6 +319,10 @@ export interface PilotStepRecord {
     /** 票来自首轮问句还是低置信后的宽扫重问（run 4d 的 reobserve 同款）。 */
     via?: "ask" | "reobserve";
   };
+  /** 本步是 retry 的替代执行（additive；普通步不出现）。 */
+  retried?: true;
+  /** 本次动作用了哪条 waiver（additive；普通步不出现）。 */
+  waiver_used?: { pattern: string; scope: string; expires: string; destructive_key: string };
   /** 执行事实（actOnce 同口径）。 */
   action: {
     op: "click" | "check" | "fill" | "select";
@@ -247,6 +331,12 @@ export interface PilotStepRecord {
     how: string | null;
     ok: boolean;
     changed: boolean;
+    /**
+     * 观察侧的**可照抄**候选（`suggestHints` 生成、同一 `hintMatch` 自证；≤4）。
+     * 仅作导出/证据用，不参与驾驶问句，也不改变动作语义——导出器把它写进骨架**注释**，
+     * 供作者照抄进 `ctx.hint`/`ctx.command`；动作目标仍由 `target` 决定。
+     */
+    observe_hints?: string[];
     elapsed_ms: number;
     [k: string]: unknown;
   };
@@ -273,9 +363,41 @@ export interface PilotCommandRecord {
   type: "command";
   command: PilotAgentCommand;
   args: Record<string, unknown>;
+  /** 被 consult 闸门拒绝时的事实；正常执行不出现。 */
+  rejected?: "consult_open";
 }
 
 export type PilotRecordLine = PilotStepRecord | PilotHandoffRecord | PilotCommandRecord;
+
+/** 风险豁免条目（P3-2 消费；声明期授权，不挂起）。 */
+export interface PilotRiskWaiver {
+  /** 命中的 `DESTRUCTIVE_PATTERNS` 词面或 `op target` 片段。 */
+  pattern: string;
+  /** 作用域（host/leg；空/缺省一律无效）。 */
+  scope: string;
+  /** ISO 到期时间；过期不放行。 */
+  expires: string;
+  /** 最多使用次数（缺省 1；P3-2 的“计数”约束）。 */
+  max_uses?: number;
+}
+
+/** 三层策略声明（engine/app/caller 任一可缺省；每键只能收紧）。 */
+export interface PilotPolicy {
+  risk?: { destructive?: "deny" | "waiver"; waivers?: PilotRiskWaiver[] };
+  completion?: { attest?: boolean };
+  drift?: { audit_every_n?: number };
+  budget?: { max_steps?: number };
+  escalation?: { on_provider_down?: "stop" | "handoff" };
+}
+
+/** merge 后的有效策略（每键都有确定值；`null` = 该层不额外设界）。 */
+export interface PilotEffectivePolicy {
+  risk: { destructive: "deny" | "waiver"; waivers: PilotRiskWaiver[] };
+  completion: { attest: boolean };
+  drift: { audit_every_n: number | null };
+  budget: { max_steps: number | null };
+  escalation: { on_provider_down: "stop" | "handoff" };
+}
 
 /** `amber pilot` 的选项面（CLI 解析后传入；缺省值见 `PILOT_DEFAULTS`）。 */
 export interface PilotOptions {
@@ -304,12 +426,24 @@ export interface PilotOptions {
   confFloor?: number;
   /** 预声明槽位值（决策 fill/select 的值袋；缺省空）。 */
   slots?: Record<string, string>;
+  /** 声明式意图约束（W-INTENT-1a；缺省 = 不判、不出现 `intent`）。 */
+  intent?: PilotIntentSpec | null;
+  /** 调用方声明的策略（与 engine/app 单调 merge；缺省 = 不出现 effective_policy）。 */
+  policy?: PilotPolicy | null;
+  /** app/engine 授权层（内部 seam；只有这一层能授予 waiver/handoff）。 */
+  appPolicy?: PilotPolicy | null;
   /** Agent 兜底指令文件（非 TTY 剧本；对齐 session --input 先例）。 */
   inputFile?: string | null;
   /** 证据/轨迹落点（缺省 $AMBERFLOW_HOME/pilot/<runId>）。 */
   outDir?: string | null;
   /** 驾驶轨迹 JSONL 落点（给了才写；缺省 = outDir/pilot-trace.jsonl）。 */
   record?: string | null;
+  /**
+   * 内部缝：捕获每步 before/after 状态快照（`states/<step>-{before,after}.json`），
+   * 供 `session export --induce` 归纳 `done`。会话 `--record` 开时由 driver 注入；
+   * 不声明 = 不捕获（默认行为与今天一致）。
+   */
+  captureStates?: boolean;
   /** 驾驶者（缺省 model = 决策模型投票；agent = 每步等 Agent `resume{hint}` 点名，零模型票——消融对照臂）。 */
   driver?: "model" | "agent";
   /** 无人兜底时的静默上限（缺省 SESSION_IDLE_TIMEOUT_MS；0 = 不限）。 */

@@ -7,7 +7,8 @@
  *   - drive 附着在宿主会话上：page 对象身份不变、起步不重新导航（goto 计数不增）、
  *     JS 标记在未导航的驾驶后仍存活；
  *   - 停驶等兜底时 session 的 act/read/observe 照常可用（两条面共用同一 page 的互证）；
- *   - pilot 证据目录独立于会话证据目录（不写会话 --record 流）；
+ *   - pilot 证据目录独立于会话证据目录；pilot 动作**另写**会话 --record 流（同一导出器），
+ *     pilot trace 仍是完整证据（两条流各司其职）；
  *   - 响应带 `session_id` join key，events 有界（≤40 条/单条 ≤2KB）且不含池/候选/槽值；
  *   - driveClose 只收尾驾驶、不关宿主浏览器：此后 session 仍可 observe/act，直到会话 close；
  *   - 已终态再 drive 返回结构化 `drive_terminal`；坏参数都是结构化 config_error；
@@ -29,6 +30,7 @@ import {
   projectFrameExclusions, projectHandoff, projectStarted, type SessionPilotDriver,
 } from "../src/app/session-driver.ts";
 import type { PilotHandoff } from "../src/app/pilot-contract.ts";
+import { detectRecordKind, readRecord } from "../src/app/session-export.ts";
 import type { PilotRuntime } from "../src/app/pilot-runtime.ts";
 import type { AnyPage, BrowserSession } from "../src/engine/executor.ts";
 
@@ -48,6 +50,20 @@ const PAGES: Record<string, string> = {
 <label for="note">Note</label><input id="note" name="note">
 <button id="finish" onclick="location.href='/done.html'">Finish</button>
 </body></html>`,
+  "/intent.html": `<!doctype html><html><head><meta charset="utf-8"><title>intent</title></head><body>
+<div id="rating-options">4.0 4.5</div><a id="detail-link" href="/detail.html">Open detail</a>
+</body></html>`,
+  "/empty.html": `<!doctype html><html><head><meta charset="utf-8"><title>empty</title></head><body><p>no controls</p></body></html>`,
+  "/retry.html": `<!doctype html><html><head><meta charset="utf-8"><title>retry</title></head><body>
+    <a id="noop" href="#" onclick="return false">Zorb details</a>
+    <a id="real" href="/detail.html?details=1">More</a>
+  </body></html>`,
+  "/covered.html": `<!doctype html><html><head><meta charset="utf-8"><title>covered</title></head><body>
+    <div style="position:relative;width:240px;height:60px;border:1px solid #ccc">
+      <button id="covered" type="button" style="width:100%;height:100%">确认筛选</button>
+    </div>
+    <div id="scrim" style="position:absolute;top:0;left:0;width:240px;height:60px;background:rgba(0,0,0,0.02)"></div>
+  </body></html>`,
   "/done.html": `<!doctype html><html><head><meta charset="utf-8"><title>session drive done</title></head><body>
 <div id="done">done</div>
 <button id="again" onclick="document.body.dataset.clicked='1'">Again</button>
@@ -395,6 +411,264 @@ async function scenarioAttachDrive(env: NodeJS.ProcessEnv, origin: string): Prom
     if (!sessionClosed) {
       try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
     }
+  }
+}
+
+/* ------------------------------------------------------------------ 场景 7：pilot 动作进会话 --record */
+
+/**
+ * P0-1：pilot 的驾驶动作写进会话 `--record` 流（导出器只认一种格式）。
+ * agent 驾驶（零模型）点名 `#go` 执行一步 → record 里出现可被 `readRecord` 还原的动作行。
+ */
+async function scenarioPilotRecord(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-record-"));
+  const recordPath = path.join(sessionOutDir, "actions.jsonl");
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl,
+    hosts: [new URL(homeUrl).hostname],
+    outDir: sessionOutDir,
+    record: recordPath,
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, sink, `${RUN_ID}-record`);
+  let sessionClosed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const started = await request("drive", { goal: "Continue", driver: "agent", max_steps: 2 });
+    assert.equal(started["ok"], true);
+    assert.equal(started["status"], "await_pick", "agent driver waits for a named target");
+    const resumed = await request("driveCommand", { cmd: "resume", hint: "#go" });
+    assert.equal(resumed["ok"], true);
+    assert.equal(resumed["outcome"], "drive");
+    const droveClosed = await request("driveClose");
+    assert.equal(droveClosed["ok"], true);
+
+    assert.equal(detectRecordKind(recordPath), "session", "the session record keeps the session format");
+    const read = readRecord(recordPath);
+    assert.deepEqual(read.problems, [], "the session record parses cleanly after the pilot adapter");
+    assert.equal(read.entry, homeUrl, "the open row still supplies the entry page");
+    assert.equal(read.actions.length, 1, "the pilot click is one exportable action");
+    const action = read.actions[0]!;
+    assert.equal(action.op, "click");
+    assert.equal(action.ok, true);
+    assert.equal(action.changed, true);
+    assert.ok(String(action.url).includes("detail.html"), "the action carries its landing URL");
+    assert.ok(Array.isArray(action.observe_hints) && (action.observe_hints as string[]).includes("#go"),
+      "the record carries the copyable hint candidates");
+
+    const closeId = 9001;
+    assert.equal(await rt.handleLine(JSON.stringify({ id: closeId, type: "close" })), true);
+    sessionClosed = true;
+  } finally {
+    if (!sessionClosed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/** 证明分层：会话面 `driveCommand finish{signal}` 能到达 pilot，summary 记 agent_declared。 */
+async function scenarioAgentDeclaredFinish(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-finish-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl, hosts: [new URL(homeUrl).hostname], outDir: sessionOutDir,
+    quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-finish`);
+  let sessionClosed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const started = await request("drive", { goal: "Continue", driver: "agent", max_steps: 2 });
+    assert.equal(started["ok"], true);
+    assert.equal((await request("driveCommand", { cmd: "resume", hint: "#go" }))["outcome"], "drive");
+    const finished = await request("driveCommand", { cmd: "finish", signal: { css_exists: "#detail" } });
+    assert.equal(finished["ok"], true, `finish signal must reach the pilot (${JSON.stringify(finished)})`);
+    assert.equal(finished["outcome"], "close");
+    const command = finished["command"] as Record<string, unknown>;
+    assert.equal(command["ok"], true);
+    assert.equal(command["signal_held"], true, "the receipt carries the held signal fact");
+    const closed = await request("driveClose");
+    const summary = closed["summary"] as Record<string, unknown>;
+    assert.equal(summary["verified"], false, "agent-declared completion is not verified");
+    assert.equal(summary["proof"], "agent_declared", "the evidence source survives the session layer");
+    assert.equal("degraded" in summary, false, "a healthy run carries no degraded key in the close summary");
+    const status = await request("driveStatus");
+    assert.equal(status["proof"], "agent_declared", "drive_status exposes the terminal proof source");
+    assert.equal(status["verified"], false);
+    assert.equal(status["supervision"], "rescue", "status exposes the default supervision level");
+    assert.equal("degraded" in status, false, "a healthy run carries no degraded key");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9101, type: "close" })), true);
+    sessionClosed = true;
+  } finally {
+    if (!sessionClosed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/** 降级可见的正向会话链路：provider 不可达 → 停因交接 → drive_status/close 都带 degraded。 */
+async function scenarioProviderDegradedStatus(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-degraded-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl, hosts: [new URL(homeUrl).hostname], outDir: sessionOutDir,
+    quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-degraded`);
+  let sessionClosed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const started = await request("drive", {
+      goal: "zerblonix frobnicate", max_steps: 2,
+      policy: { completion: { attest: true }, budget: { max_steps: 2 } },
+    });
+    assert.equal(started["stop_code"], "no_model_runtime", "an unreachable provider stops honestly");
+    const status = await request("driveStatus");
+    const degraded = status["degraded"] as Record<string, unknown> | undefined;
+    assert.ok(degraded !== undefined, "drive_status exposes the degraded fact");
+    assert.equal(degraded!["reason"], "provider_degraded");
+    assert.equal(status["supervision"], "rescue");
+    const closed = await request("driveClose");
+    const summary = closed["summary"] as Record<string, unknown>;
+    const summaryDegraded = summary["degraded"] as Record<string, unknown> | undefined;
+    assert.equal(summaryDegraded?.["reason"], "provider_degraded", "drive_close carries the same fact");
+    assert.equal(summary["supervision"], "rescue");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9201, type: "close" })), true);
+    sessionClosed = true;
+  } finally {
+    if (!sessionClosed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/** 计数穿越会话投影：空池弃权 → driveClose.summary.abstains，retries/precondition 不出现。 */
+async function scenarioSessionAccounting(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-account-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const url = `${origin}/empty.html`;
+  const rt = new SessionRuntime({
+    url, hosts: [new URL(url).hostname], outDir: sessionOutDir, quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-account`);
+  let sessionClosed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const started = await request("drive", {
+      goal: "zerblonix frobnicate", max_steps: 2,
+      policy: { completion: { attest: true }, budget: { max_steps: 2 } },
+    });
+    assert.equal(started["ok"], true);
+    const closed = await request("driveClose");
+    const summary = closed["summary"] as Record<string, unknown>;
+    assert.equal(summary["abstains"], 1, "the abstain count survives the session projection");
+    assert.equal("retries" in summary, false);
+    assert.equal("precondition_named" in summary, false);
+    const effective = summary["effective_policy"] as Record<string, unknown>;
+    assert.equal((effective["completion"] as Record<string, unknown>)["attest"], true,
+      "the compact effective policy reaches the session summary");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9301, type: "close" })), true);
+    sessionClosed = true;
+  } finally {
+    if (!sessionClosed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/** 真实会话正例：retry 计数与 precondition 计数都穿过 driveClose.summary。 */
+async function scenarioSessionCountPositive(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  for (const [pagePath, goal, key] of [
+    ["/retry.html", "Zorb details", "retries"],
+    ["/covered.html", "确认筛选", "precondition_named"],
+  ] as const) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-count-"));
+    const responses: Array<Record<string, unknown>> = [];
+    const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+    const url = `${origin}${pagePath}`;
+    const rt = new SessionRuntime({
+      url, hosts: [new URL(url).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env,
+    }, sink, `${RUN_ID}-count-${key}`);
+    let closed = false;
+    try {
+      await rt.start();
+      const request = makeClient(rt, responses);
+      const started = await request("drive", { goal, max_steps: 4 });
+      assert.equal(started["ok"], true);
+      const summary = (await request("driveClose"))["summary"] as Record<string, unknown>;
+      assert.equal(summary[key], 1, `${key} survives the real session projection (${JSON.stringify(summary)})`);
+      assert.equal(await rt.handleLine(JSON.stringify({ id: 9401, type: "close" })), true);
+      closed = true;
+    } finally {
+      if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+    }
+  }
+}
+
+/** W-INTENT-1a：intent 事实穿过真实 session 到 drive_close.summary。 */
+async function scenarioSessionIntent(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-intent-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const rt = new SessionRuntime({ url: `${origin}/intent.html`, hosts: [new URL(origin).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env }, sink, `${RUN_ID}-intent`);
+  let closed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    await request("drive", {
+      goal: "Open detail", final_signal: { css_exists: "#detail-link" }, max_steps: 1,
+      intent: { constraints: [{ key: "rating", op: "gt", value: 4.6,
+        probe: { selector: "#rating-options", parse: "number_max" } }] },
+    });
+    const summary = (await request("driveClose"))["summary"] as Record<string, unknown>;
+    const intent = summary["intent"] as Record<string, unknown>;
+    assert.equal(intent["status"], "violated", "the intent fact reaches drive_close.summary");
+    assert.equal((intent["constraints"] as Array<Record<string, unknown>>)[0]?.["status"], "violated");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9601, type: "close" })), true);
+    closed = true;
+  } finally {
+    if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+  }
+}
+
+/** 终点见证穿过真实 session：consult → answer approve → verified。 */
+async function scenarioSessionAttest(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-attest-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const url = `${origin}/home.html`;
+  const rt = new SessionRuntime({ url, hosts: [new URL(url).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env }, sink, `${RUN_ID}-attest`);
+  let closed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const started = await request("drive", {
+      goal: "Continue", final_signal: { css_exists: "#detail" }, max_steps: 2,
+      policy: { completion: { attest: true } },
+    });
+    const consult = started["consult"] as Record<string, unknown> | undefined;
+    assert.ok(consult !== undefined, "the session surfaces the attest consult");
+    assert.equal(consult!["kind"], "attest");
+    const answered = await request("driveCommand", {
+      cmd: "answer", consult_id: String(consult!["id"]), answer: "approve",
+    });
+    assert.equal(answered["ok"], true, "answer command accepted (" + JSON.stringify(answered) + ")");
+    const summary = (await request("driveClose"))["summary"] as Record<string, unknown>;
+    assert.equal(summary["verified"], true, "approved attest is verified (" + JSON.stringify(summary) + ")");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9501, type: "close" })), true);
+    closed = true;
+  } finally {
+    if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
   }
 }
 
@@ -781,6 +1055,13 @@ async function main(): Promise<number> {
   const server = await startFixtureServer();
   try {
     await scenarioAttachDrive(env, server.origin);
+    await scenarioPilotRecord(env, server.origin);
+  await scenarioAgentDeclaredFinish(env, server.origin);
+  await scenarioProviderDegradedStatus(env, server.origin);
+  await scenarioSessionAccounting(env, server.origin);
+  await scenarioSessionCountPositive(env, server.origin);
+  await scenarioSessionIntent(env, server.origin);
+  await scenarioSessionAttest(env, server.origin);
     await scenarioHandoffPlay(env, server.origin);
     await scenarioValidationBeforeBrowser(env);
     await scenarioBudgetTerminal(env, server.origin);
@@ -790,7 +1071,7 @@ async function main(): Promise<number> {
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 六场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实十四场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

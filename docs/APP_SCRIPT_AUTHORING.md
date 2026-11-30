@@ -19,6 +19,10 @@
 ⑥ 失败取证：最小探针先区分引擎缺陷/产品事实/任务口径——A/B（单变量重跑）、对照（--provider 换源或 rules-only）、双腿取数（数据腿核产品事实）；判别不了就上报，不靠反复重跑收敛。
 ```
 
+> `session export` 的 done 归纳（W-P0-2）：`amber session export --induce --final-signal '<JSON>'` 用会话
+> `--record` 捕获的 before/after 快照归纳每步 done，并把终局信号映射成 `meta.invariants[0]`；
+> 未归纳步**缺省失败**，`--allow-unresolved` 才写 draft；无 `--final-signal` = draft（`--induce` 只归纳每步 done，不产不变量；draft 计落地率分母、不计分子）。
+
 > S2/S3 补充（不在上面的六步法正文内）：动态加载的长列表可用 `ctx.collect` 自动「滚动→抽行→去重」
 > （整体计 1 flow step，`stopReason` 诚实：stable/maxRows/budget/not_scrollable）；`meta.policy.settle`
 > 缺省开启稳定门（抽池前只在页面有 DOM 突变时等静默，等待进 `state.settleMs`）。
@@ -70,8 +74,9 @@
   交接证据会给 `frames_excluded` 与"把 origin 加入 hosts"的解锁建议）；**页面漂移**用
   `expect_url` 守卫——当前 URL 不含它即停 `off_task_page`，不继续在漂移页上烧预算。驾驶问句带
   `当前页` 与 `已执行: <label>[changed|no_change|failed]` 步史，模型能看出 no-op 点击没有推进。
-  **闭环**：会话 `--record` 轨迹 → `amber session export --record <轨迹> --id <app>` 骨架 →
-  `amber apps check` → 补 done/slot → `amber run`（export 只出骨架，done 是占位符）。协议/交接块
+  **闭环**：会话 `--record` 轨迹 → `amber session export --record <轨迹> --id <app>`（缺省骨架；
+  `--induce --final-signal <JSON>` 归纳 done 并映射 invariant）→ `amber apps check` → 补 done/slot →
+  `amber run`（未归纳步仍是占位符/draft）。协议/交接块
   契约见 `docs/AGENT_INTERFACE.md` §3.3；验收矩阵 `npm run verify:pilot`（非门禁，§3.2）。
 
 **walk 模式（A6，调试旗标，默认关）**：`amber run <id> --walk --trace` 让一个临时 flow 应用在

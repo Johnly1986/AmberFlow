@@ -25,8 +25,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PilotRuntime, type PilotSink } from "../src/app/pilot-runtime.ts";
+import { projectPilotIntent } from "../src/app/pilot-intent.ts";
 import {
-  LOW_CONFIDENCE_KINDS, PILOT_STOP_CODES, drivingGoalText, unblockHintsFor,
+  LOW_CONFIDENCE_KINDS, PILOT_AWAIT_ATTEST, PILOT_STOP_CODES, drivingGoalText, unblockHintsFor,
   type ObservationFacts, type PilotHandoff, type PilotOptions,
 } from "../src/app/pilot-contract.ts";
 import {
@@ -37,6 +38,13 @@ import { BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, identityLabelOf } from "../
 import { TREE_EXIT, validateTree, walkTree, type DecisionTree, type StateOutcome } from "../src/engine/decision-tree.ts";
 import { DEFAULT_CONF_FLOOR } from "../src/support/config-schema.ts";
 import { projectHandoff } from "../src/app/session-driver.ts";
+import { goalRelevant, verifyStepOf } from "../src/app/pilot-verify.ts";
+import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, projectEffectivePolicy, waiverFor } from "../src/app/pilot-policy.ts";
+import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
+import { PilotLedger } from "../src/app/pilot-ledger.ts";
+import {
+  abstainReasonOf, allForbiddenPrecondition, attributionFacts, modalPreconditionFromRejection, policyRefusedFor, unblockActionsOf,
+} from "../src/app/pilot-attribution.ts";
 import {
   bindValueFor, countValueTargetId, findPoolRefBySig, slotKeyFor, valueAliasKeyOf,
   valueKeyOf, valueNeedOf, valueSigOf, valueTargetIdOf,
@@ -109,11 +117,17 @@ interface Booted {
 async function boot(
   opts: Omit<PilotOptions, "env" | "outDir">,
   decisionBaseUrl: string = UNREACHABLE_PROVIDER,
+  envOverrides: Record<string, string | undefined> = {},
 ): Promise<Booted> {
   const events: SinkEvent[] = [];
   const sink: PilotSink = { respond: (obj) => { events.push(obj as SinkEvent); } };
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-pilot-out-"));
-  const rt = new PilotRuntime({ ...opts, env: laneEnv(decisionBaseUrl), outDir }, sink);
+  const env = laneEnv(decisionBaseUrl);
+  for (const [k, v] of Object.entries(envOverrides)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  const rt = new PilotRuntime({ ...opts, env, outDir }, sink);
   await rt.start();
   return { rt, events };
 }
@@ -123,6 +137,11 @@ function drivesOf(events: SinkEvent[]): SinkEvent[] {
 }
 
 /** 最后一次交接块本身（顶层字段断言的入口；交接事件是 `{type:"handoff", handoff:{...}}`）。 */
+function lastHandoffOrEmpty(events: SinkEvent[]): Record<string, unknown> {
+  const handoffs = events.filter((e) => e["type"] === "handoff");
+  return handoffs.length === 0 ? {} : handoffs[handoffs.length - 1]!["handoff"] as Record<string, unknown>;
+}
+
 function lastHandoff(events: SinkEvent[]): Record<string, unknown> {
   const handoffs = events.filter((e) => e["type"] === "handoff");
   assert.ok(handoffs.length > 0, "a handoff event exists");
@@ -187,11 +206,17 @@ async function scenarioArrival(origin: string): Promise<void> {
     const end = events.find((e) => e["type"] === "pilot_end");
     assert.ok(end !== undefined, "single terminal line exists");
     assert.equal(end!["ok"], true);
+    assert.equal(end!["verified"], true, "only a pre-declared final signal counts as verified");
+    assert.equal(end!["proof"], "predeclared", "the completion evidence source is explicit");
     assert.equal(end!["stop_code"], "final_signal_held");
     assert.equal(end!["model_asks"], 0, "no model ask on the rules path");
     assert.equal(end!["conf_floor"], DEFAULT_CONF_FLOOR,
       "the terminal summary carries the effective floor scale (single source = DEFAULT_CONF_FLOOR)");
     assert.equal("attached" in end!, false, "the non-attach summary keeps its old shape (attached only in attach mode)");
+    assert.equal("degraded" in end!, false, "a healthy run carries no degraded key");
+    assert.equal("retries" in end!, false, "a healthy run carries no retries count");
+    assert.equal("abstains" in end!, false, "a healthy run carries no abstains count");
+    assert.equal("precondition_named" in end!, false, "a healthy run carries no precondition count");
   } finally {
     await rt.closeBrowser();
   }
@@ -219,17 +244,62 @@ async function scenarioNeedsValue(origin: string): Promise<void> {
     assert.equal(typeof need["target"], "string", "and it names the target");
     assert.equal(typeof need["ref"], "string", "and carries the pool ref for evidence");
     assert.equal("resume_hint" in handoff, false, "no missed hint yet = no resume_hint key");
+    assert.equal(handoff["signal_source"], "predeclared", "a declared final signal is named as the evidence source");
+    assert.equal(handoff["abstain_reason"], "needs-human-value");
+    assert.deepEqual(handoff["unblock_actions"], [{ cmd: "resume", args: { value: "<Search term>" } }]);
+    const placeholder = await rt.handleLine('{"cmd":"resume","value":"<Search term>"}');
+    assert.equal(placeholder, "stay", "a raw placeholder is refused, not typed into the page");
+    const rejected = events.filter((e) => e["type"] === "command_result" && e["code"] === "config_error").pop();
+    assert.ok(rejected !== undefined, "the refusal is a structured config_error");
+    const objectPlaceholder = await rt.handleLine('{"cmd":"resume","value":{"Search term":"<Search term>"}}');
+    assert.equal(objectPlaceholder, "stay", "the object-shaped placeholder is refused too");
     assert.deepEqual(Object.keys(projectHandoff(handoff as unknown as PilotHandoff)), [
-      "stop_code", "needs_value", "step_id", "goal_digest", "why_stuck", "what_would_unblock", "evidence_refs", "url", "final_signal",
+      "stop_code", "needs_value", "step_id", "goal_digest", "why_stuck", "what_would_unblock", "evidence_refs", "url", "final_signal", "signal_source",
+      "abstain_reason", "unblock_actions",
     ], "the needs_value projection carries exactly its own locator key");
     const outcome = await rt.handleLine('{"cmd":"resume","hint":"#q","value":{"Search term":"amber"}}');
     assert.equal(outcome, "drive", "resume with explicit value re-enters driving");
     const stop2 = await rt.drive();
     assert.equal(stop2, "final_signal_held", "explicit value + signal check = arrival");
+    await rt.finish(null);
+    const end = events.filter((e) => e["type"] === "pilot_end").pop();
+    assert.ok(end !== undefined);
+    assert.equal(end!["verified"], true, "the pre-declared signal is verified");
+    assert.equal(end!["proof"], "predeclared");
+    assert.equal(end!["abstains"], 1, "needs_value increments the abstain count");
+    assert.equal("precondition_named" in end!, false);
     const drives = drivesOf(events);
     assert.equal(drives.length, 1, "the fill executed once");
     assert.equal(drives[0]["op"], "fill");
     assert.equal(drives[0]["ok"], true);
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/**
+ * 证明分层：没有预声明 final_signal 时，Agent 现场 `finish{signal}` 成立只算 attested
+ * （`ok:true, verified:false, proof:"agent_declared"`）——完成只认信号，但"谁声明的"必须可辨。
+ */
+async function scenarioAgentDeclaredProof(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/home.html`, goal: "Open the detail page", maxSteps: 2,
+  });
+  try {
+    const stop = await rt.drive();
+    assert.notEqual(stop, null, "the driver stops before the agent declares completion");
+    assert.notEqual(stop, "final_signal_held", "no pre-declared signal can complete the run by itself");
+    const handoff = rt.handoffOpen;
+    assert.ok(handoff !== null, "the stop opens a handoff");
+    assert.equal("signal_source" in handoff!, false, "no pre-declared signal = no signal_source key");
+    assert.equal(await rt.handleLine('{"cmd":"finish","signal":{"css_exists":"#detail"}}'), "close",
+      "the agent-declared signal holds and closes the driver");
+    await rt.finish(null);
+    const end = events.filter((e) => e["type"] === "pilot_end").pop();
+    assert.ok(end !== undefined);
+    assert.equal(end!["ok"], true, "the declared signal did hold");
+    assert.equal(end!["verified"], false, "agent-declared completion is not verified");
+    assert.equal(end!["proof"], "agent_declared", "the evidence source is explicit");
   } finally {
     await rt.closeBrowser();
   }
@@ -467,24 +537,29 @@ async function scenarioPickRejected(origin: string): Promise<void> {
     const obs = ev?.["observation"] as Record<string, unknown> | undefined;
     assert.ok(obs !== undefined, "the low-confidence handoff carries observation facts");
     assert.equal(typeof obs?.["pool_size"], "number", "pool_size is a real reading");
-    // 该场景唯一候选被拒后池已耗尽——这**不是**模型判断，分类必须落在观测档。
-    assert.ok(["observation-empty", "observation-all-forbidden"].includes(String(ev?.["low_confidence_kind"])),
-      `an exhausted pool is an observation problem, not a model judgement (got ${String(ev?.["low_confidence_kind"])})`);
+    // 被遮挡是**引擎可命名**的前置条件：顶层给 precondition_named，不再判 low_confidence。
     assert.ok(String(ledger[0]!["last_outcome"]).startsWith("unhittable"), "outcome names the cover relation");
-    // 分类是**顶层**字段：桥面只投影交接块白名单字段（evidence 整块被丢弃），档位必须自己能到 Agent。
     assert.ok(handoff !== undefined, "the low-confidence stop is reported as a handoff");
     const block = handoff["handoff"] as Record<string, unknown>;
-    const kind = String(block["low_confidence_kind"]);
-    assert.ok((LOW_CONFIDENCE_KINDS as readonly string[]).includes(kind),
-      `the classification is a top-level handoff field (got ${JSON.stringify(block["low_confidence_kind"])})`);
+    assert.equal("low_confidence_kind" in block, false,
+      "precondition_named replaces the low-confidence classification");
+    const pre = block["precondition_named"] as Record<string, unknown> | undefined;
+    assert.ok(pre !== undefined, "the modal precondition is a top-level handoff fact");
+    assert.equal(pre!["name"], "modal-blocking");
+    assert.equal("abstain_reason" in block, false, "naming a precondition suppresses abstain_reason");
+    assert.ok(String(pre!["evidence"]).startsWith("unhittable:covered"));
     assert.ok((PILOT_STOP_CODES as readonly string[]).includes(String(block["stop_code"])),
       "the stop code stays inside the frozen 12-code closed set");
     const view = projectHandoff(block as unknown as PilotHandoff);
-    assert.equal(view["low_confidence_kind"], kind, "the session projection keeps the classification (evidence is not a carrier)");
+    assert.deepEqual(view["precondition_named"], { name: "modal-blocking", evidence: pre!["evidence"] },
+      "the session projection keeps the precondition (evidence is not a carrier)");
     const summary = String((view["why_stuck"] as Record<string, unknown>)["summary"]);
     assert.ok(summary.startsWith("low_confidence @ step "), "the stop-code prefix stays parsable");
-    assert.ok(summary.includes(LOW_CONFIDENCE_DIRECTION_MARK[kind as (typeof LOW_CONFIDENCE_KINDS)[number]]),
-      `the summary points at the direction for ${kind} (got ${summary})`);
+    assert.ok(summary.includes("遮挡"), "the summary points at the modal, not the pool");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["precondition_named"], 1, "the terminal summary counts the named precondition");
+    assert.equal("abstains" in end!, false, "precondition naming suppresses abstain counting too");
   } finally {
     await rt.closeBrowser();
   }
@@ -507,6 +582,226 @@ async function scenarioToggleLoop(origin: string): Promise<void> {
     assert.equal(ledger.length, 1, "the handoff carries the single-source ledger");
     assert.equal(ledger[0]!["tries"], 1, "the ledger counts the executed attempt");
     assert.ok(String(ledger[0]!["last_outcome"]).startsWith("changed"), "the outcome records a state change (toggle)");
+    const top = (handoff?.["handoff"] ?? {}) as Record<string, unknown>;
+    const pre = top["precondition_named"] as Record<string, unknown> | undefined;
+    assert.equal(pre?.["name"], "all-forbidden", "an exhausted pool is an engine-nameable precondition");
+    assert.equal("low_confidence_kind" in top, false, "naming the precondition suppresses the low-confidence kind");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["precondition_named"], 1, "all-forbidden also increments the named-precondition count");
+    assert.equal("abstains" in end!, false, "precondition naming suppresses abstain counting");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 纠正回环：第一次无变化 → retry 选同族替代 → 第二次 changed；本 leg 再 inert 即停。 */
+async function scenarioRetryEdge(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/retry.html`, goal: "Zorb details", maxSteps: 8 });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "low_confidence", `retry is consumed; rules-only has no further candidate (got ${String(stop)}, drives=${drivesOf(events).map((d) => `${String(d["target"])}:${String(d["changed"])}`).join(",")}, retries=${rt.ledger.retryCount()})`);
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 2, "retry itself is not an action; the alternative is the second click");
+    assert.equal(drives[0]!["changed"], false, "the first candidate is inert");
+    assert.equal(drives[1]!["changed"], true, "retry selects the same-family alternative and changes");
+    assert.equal(rt.stepCount, 2, "the budget counts only invoked actions");
+    assert.equal(rt.ledger.retryCount(), 1, "the ledger records exactly one retry");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["retries"], 1, "the terminal summary counts the retry");
+    const endFile = JSON.parse(fs.readFileSync(path.join(rt.outDir, "pilot-end.json"), "utf-8")) as Record<string, unknown>;
+    assert.equal(endFile["retries"], 1, "the summary artifact feeds pilot-stats");
+    const traceLines = fs.readFileSync(path.join(rt.outDir, "pilot-trace.jsonl"), "utf-8")
+      .trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    const retriedRows = traceLines.filter((r) => r["type"] === "drive" && r["retried"] === true);
+    assert.equal(retriedRows.length, 1, "the trace carries an additive retried marker");
+    assert.equal(retriedRows.length, end!["retries"], "the retry count matches trace rows");
+    const handoff = events.filter((e) => e["type"] === "handoff").pop() as Record<string, unknown> | undefined;
+    const evidence = ((handoff?.["handoff"] as Record<string, unknown> | undefined)
+      ?.["why_stuck"] as Record<string, unknown> | undefined)?.["evidence"] as Record<string, unknown> | undefined;
+    const ledger = (evidence?.["ledger"] ?? []) as Array<Record<string, unknown>>;
+    assert.ok(ledger.some((row) => row["last_outcome"] === "no_change"), "the retried target is marked no-change");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** retry 后替代仍无变化：真场景立即 stuck_inert（不是整 leg 后续都停）。 */
+async function scenarioRetryInert(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/retry-inert.html`, goal: "Zorb details", maxSteps: 8 });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "stuck_inert", `the retry return that is still inert stops immediately (got ${String(stop)}, drives=${drivesOf(events).map((d) => `${String(d["target"])}:${String(d["changed"])}`).join(",")}, retries=${rt.ledger.retryCount()})`);
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 2, "retry itself is not an action");
+    assert.equal(drives[0]!["changed"], false);
+    assert.equal(drives[1]!["changed"], false);
+    assert.equal(rt.ledger.retryCount(), 1);
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["retries"], 1);
+    const traceLines = fs.readFileSync(path.join(rt.outDir, "pilot-trace.jsonl"), "utf-8")
+      .trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(traceLines.filter((r) => r["type"] === "drive" && r["retried"] === true).length, 1);
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** retry 的替代被动作前拒绝：不 commit、不写 retried，后续普通动作不背幽灵计数。 */
+async function scenarioRetryCovered(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/retry-covered.html`, goal: "Zorb details", maxSteps: 6 });
+  try {
+    const stop = await rt.drive();
+    assert.notEqual(stop, null, "the covered retry return stops on the normal path");
+    assert.equal(rt.ledger.retryCount(), 0, "a rejected retry alternative is not counted");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end")!;
+    assert.equal("retries" in end, false, "the terminal summary has no ghost retry");
+    const traceFile = path.join(rt.outDir, "pilot-trace.jsonl");
+    for (let i = 0; i < 20 && !fs.existsSync(traceFile); i += 1) await new Promise((r) => setTimeout(r, 25));
+    const trace = fs.readFileSync(traceFile, "utf-8")
+      .trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.equal(trace.filter((r) => r["retried"] === true).length, 0, "no drive row is marked retried");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 有效策略只在调用方声明时进摘要；缺省 run 不出现该键。 */
+async function scenarioPolicySummary(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/empty.html`, goal: "zerblonix frobnicate", maxSteps: 2,
+    policy: { completion: { attest: true }, drift: { audit_every_n: 2 }, budget: { max_steps: 2 } },
+  });
+  try {
+    await rt.drive();
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end")!;
+    const eff = end["effective_policy"] as Record<string, unknown>;
+    assert.equal((eff["completion"] as Record<string, unknown>)["attest"], true);
+    assert.equal((eff["drift"] as Record<string, unknown>)["audit_every_n"], 2);
+    assert.equal(end["max_steps"], 2, "effective budget.max_steps actually tightens the run budget");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 终点见证：信号成立后停在 consult；reject 不终态，approve 才落 verified。 */
+async function scenarioAttestConsult(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/home.html`, goal: "Open detail", maxSteps: 1, hosts: [new URL(origin).hostname],
+    finalSignal: { css_exists: "#detail-link" }, policy: { completion: { attest: true } },
+  });
+  try {
+    assert.equal(await rt.drive(), PILOT_AWAIT_ATTEST, "signal held waits for attest, not terminal");
+    assert.equal(rt.stopCode, null, "consult does not write a stop code");
+    const consult = rt.attestConsult!;
+    assert.ok(consult !== null && consult.kind === "attest");
+    const page = await rt.page();
+    await page.goto(`http://localhost:${new URL(origin).port}/home.html`);
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "approve" })), "stay", "off-envelope approve outcome");
+    assert.equal(rt.stopCode, null, "an off-envelope page cannot be approved");
+    await page.goto(`${origin}/home.html`);
+    const before = rt.stepCount;
+    assert.equal(await rt.drive(), PILOT_AWAIT_ATTEST, "re-entering drive during consult does not keep driving");
+    assert.equal(rt.stepCount, before, "consult re-entry does not consume a step");
+    consult.deadline_ms = Date.now() - 1;
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "approve" })), "stay");
+    assert.equal(rt.stopCode, null, "an expired consult does not become verified");
+    consult.deadline_ms = Date.now() + 30_000;
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "finish" })), "stay", "finish cannot bypass the open consult");
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "resume" })), "stay", "resume cannot bypass the open consult");
+    const signal = rt.opts.finalSignal;
+    rt.opts.finalSignal = { css_exists: "#not-there" };
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "approve" })), "stay");
+    assert.equal(rt.stopCode, null, "a stale signal does not become verified");
+    rt.opts.finalSignal = signal;
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "reject" })), "stay");
+    assert.equal(rt.stopCode, null, "reject leaves the run open, not verified");
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "approve" })), "stay");
+    assert.equal(rt.stopCode, null, "reject cannot be flipped by a later approve");
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "redirect", goal: "Open detail" })), "drive");
+    assert.equal(await rt.drive(), PILOT_AWAIT_ATTEST, "redirect starts a fresh consult");
+    const second = rt.attestConsult!;
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: second.id, answer: "approve" })), "close");
+    assert.equal(rt.stopCode, "final_signal_held");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end")!;
+    assert.equal(end["verified"], true, "approve keeps the predeclared proof and finishes verified");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 声明式意图：4.6 只有 4.5 = violated；缺 currency = undecidable；无声明不出现键。 */
+async function scenarioIntentFacts(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/intent.html`, goal: "Open detail", maxSteps: 1,
+    finalSignal: { css_exists: "#detail-link" },
+    intent: { constraints: [
+      { key: "rating", op: "gt", value: 4.6, probe: { selector: "#rating-options", parse: "number_max" } },
+      { key: "price", op: "lte", value: 200, currency: "CNY",
+        probe: { selector: "#price-options", parse: "number_max", currency: "SGD" } },
+      { key: "missing", op: "gt", value: 1, probe: { selector: "#not-there" } },
+      { key: "price_sgd", op: "lte", value: 200, currency: "SGD",
+        probe: { selector: "#price-options", parse: "number_max", currency: "SGD" } },
+      { key: "text_op", op: "gt", value: 1, probe: { selector: "#price-options", parse: "text" } },
+    ] },
+  });
+  try {
+    await rt.drive();
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end")!;
+    const intent = end["intent"] as Record<string, unknown>;
+    assert.equal(intent["status"], "violated");
+    const rows = intent["constraints"] as Array<Record<string, unknown>>;
+    assert.equal(rows.find((r) => r["key"] === "rating")?.["status"], "violated");
+    assert.equal(rows.find((r) => r["key"] === "price")?.["status"], "undecidable");
+    assert.equal(rows.find((r) => r["key"] === "missing")?.["status"], "undecidable");
+    assert.equal(rows.find((r) => r["key"] === "price_sgd")?.["status"], "enforced",
+      "a no-space range 1-100 parses as 100, not -100");
+    assert.equal(rows.find((r) => r["key"] === "text_op")?.["status"], "undecidable",
+      "unsupported op/parse is undecidable, not violated");
+  } finally {
+    await rt.closeBrowser();
+  }
+  const plain = await boot({ url: `${origin}/intent.html`, goal: "Open detail", maxSteps: 1,
+    finalSignal: { css_exists: "#detail-link" } });
+  try {
+    await plain.rt.drive();
+    await plain.rt.finish(null);
+    assert.equal("intent" in plain.events.find((e) => e["type"] === "pilot_end")!, false,
+      "no declaration = no intent key");
+    const worst = projectPilotIntent({ status: "violated", constraints: Array.from({ length: 8 }, (_, i) => ({
+      key: `键${i}`, status: "violated", requested: "请".repeat(500), observed: "答".repeat(500),
+    })) })!;
+    assert.ok(Buffer.byteLength(JSON.stringify(worst), "utf8") <= 600,
+      "intent projection has a UTF-8 byte budget (CJK worst case)");
+  } finally {
+    await plain.rt.closeBrowser();
+  }
+}
+
+/** 池空 = 引擎可核对的 no-valid-target；precondition_named 不出现。 */
+async function scenarioAbstainNoTarget(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/empty.html`, goal: "zerblonix frobnicate", maxSteps: 2 });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "low_confidence", "an empty pool stops honestly");
+    const block = lastHandoff(events);
+    assert.equal(block["abstain_reason"], "no-valid-target");
+    assert.equal(block["low_confidence_kind"], "observation-empty",
+      "the low-confidence context and the engine abstain reason coexist");
+    assert.equal("precondition_named" in block, false, "no precondition is named when the pool is empty");
+    const view = projectHandoff(block as unknown as PilotHandoff);
+    assert.equal(view["abstain_reason"], "no-valid-target", "the session projection keeps the abstain reason");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["abstains"], 1, "the terminal summary counts the abstain");
+    assert.equal("retries" in end!, false, "no retry happened");
+    assert.equal("effective_policy" in end!, false, "no policy declaration leaves the old summary shape");
   } finally {
     await rt.closeBrowser();
   }
@@ -577,6 +872,8 @@ async function scenarioBudget(origin: string): Promise<void> {
     assert.ok(end !== undefined);
     assert.equal(end!["stop_code"], "budget_exceeded", "terminal summary keeps the stop cause");
     assert.equal(end!["ok"], false);
+    assert.equal(end!["verified"], false, "a budget stop is never verified");
+    assert.equal(end!["proof"], "none", "no completion evidence at the budget boundary");
   } finally {
     await rt.closeBrowser();
   }
@@ -602,6 +899,77 @@ async function scenarioDangerous(origin: string): Promise<void> {
     assert.equal(outcome, "stay", "no confirm command exists in the closed set");
     const rejected = events.filter((e) => e["type"] === "error");
     assert.ok(rejected.length >= 1, "the unknown command got a structured rejection");
+    const block = lastHandoff(events);
+    const refused = block["policy_refused"] as Record<string, unknown> | undefined;
+    assert.ok(refused !== undefined, "a denied destructive action is named at the handoff top level");
+    assert.equal(refused!["effective"], "denied");
+    assert.ok(String(refused!["requested"]).includes("删除"), "the requested action is the real drive target");
+    assert.ok(String(refused!["key"]).length > 0, "the matched policy key is recorded");
+    await rt.finish(null);
+    const traceRows = fs.readFileSync(path.join(rt.outDir, "pilot-trace.jsonl"), "utf-8")
+      .trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    const deniedRow = traceRows.find((r) => {
+      const action = r["action"] as Record<string, unknown> | undefined;
+      return r["type"] === "drive" && action?.["code"] === "risk_declined";
+    });
+    assert.ok(deniedRow !== undefined, "the drive row carries code:risk_declined (joinable with policy_refused)");
+    const recorded = deniedRow!["action"] as Record<string, unknown>;
+    assert.equal(refused!["requested"], `${recorded["op"]} ${recorded["target"]}`,
+      "policy_refused.requested joins the drive row exactly on short labels");
+    const resumed = await rt.handleLine('{"cmd":"resume","hint":"#dead"}');
+    assert.equal(resumed, "drive", "the denied handoff can be resumed");
+    await rt.drive();
+    assert.equal("policy_refused" in lastHandoff(events), false,
+      "a later stop does not reuse the previous segment's policy refusal");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** app 层 waiver 放行一次危险动作，trace 带 waiver_used，policy_refused 不出现。 */
+async function scenarioDangerousWaiver(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/home.html`, goal: "删除全部数据", maxSteps: 2,
+    appPolicy: {
+      risk: {
+        destructive: "waiver",
+        waivers: [{ pattern: "删除", scope: "127.0.0.1", expires: "2099-01-01T00:00:00Z", max_uses: 1 }],
+      },
+    },
+  });
+  try {
+    await rt.drive();
+    const drives = drivesOf(events);
+    const allowed = drives.find((d) => d["waiver_used"] !== undefined);
+    assert.ok(allowed !== undefined, "the waiver-approved action ran and carried waiver_used");
+    assert.equal(allowed!["ok"], true, "the action was not refused by default-deny");
+    const used = allowed!["waiver_used"] as Record<string, unknown>;
+    assert.equal(used["expires"], "2099-01-01T00:00:00Z");
+    assert.equal(used["destructive_key"], "删除");
+    assert.equal(used["scope"], "127.0.0.1");
+    assert.equal("policy_refused" in lastHandoffOrEmpty(events), false,
+      "a waived action does not produce policy_refused");
+    await rt.finish(null);
+    const trace = fs.readFileSync(path.join(rt.outDir, "pilot-trace.jsonl"), "utf-8");
+    assert.ok(trace.includes('"waiver_used"'), "the trace carries the waiver evidence");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 未预期异常不再是无语义的 stuck_inert：原文进交接 evidence 的 internal_error。 */
+async function scenarioInternalError(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/home.html`, goal: "Dead end", maxSteps: 2 });
+  try {
+    (rt as unknown as { driveOnce: () => Promise<unknown> }).driveOnce = async () => {
+      throw new Error("lane internal boom");
+    };
+    const stop = await rt.drive();
+    assert.equal(stop, "stuck_inert", "an unexpected exception still stops inert");
+    const block = lastHandoff(events);
+    const evidence = (block["why_stuck"] as Record<string, unknown>)["evidence"] as Record<string, unknown>;
+    assert.equal(evidence["internal_error"], "lane internal boom", "the original error is preserved in handoff evidence");
+    assert.equal("internal_error" in block, false, "the raw error stays evidence-only, not a top-level fact");
   } finally {
     await rt.closeBrowser();
   }
@@ -747,6 +1115,16 @@ async function scenarioProviderDownStopsOnce(origin: string): Promise<void> {
     assert.ok(handoff !== undefined, "the stop is reported as a handoff");
     const code = (handoff!["handoff"] as Record<string, unknown>)["stop_code"];
     assert.equal(code, "no_model_runtime", "the handoff carries the typed stop code");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.ok(end !== undefined);
+    const degraded = end!["degraded"] as Record<string, unknown> | undefined;
+    assert.ok(degraded !== undefined, "403 is visible as a degraded run");
+    assert.equal(degraded!["reason"], "provider_degraded");
+    assert.equal(degraded!["scope"], "run");
+    assert.equal(typeof degraded!["since"], "number");
+    assert.equal("low_confidence_kind" in (handoff!["handoff"] as Record<string, unknown>), false,
+      "a 403 is not relabeled as low confidence");
   } finally {
     await rt.closeBrowser();
   }
@@ -758,6 +1136,57 @@ async function scenarioProviderDownStopsOnce(origin: string): Promise<void> {
     assert.equal(stop, "no_model_runtime", "an unreachable provider also stops as no_model_runtime");
   } finally {
     await unreachable.rt.closeBrowser();
+  }
+}
+
+/** 决策服务装配失败 → rules_only 降级（装配失败后必须清空上一轮全局 provider）。 */
+async function scenarioRulesOnlyDegraded(origin: string): Promise<void> {
+  const prevKey = process.env.AMBERFLOW_DECISION_API_KEY;
+  const { rt, events } = await boot(
+    { url: `${origin}/home.html`, goal: "zerblonix frobnicate", maxSteps: 2 },
+    "https://x.test",
+    { AMBERFLOW_DECISION_API_KEY: undefined },
+  );
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "no_model_runtime", "assembly failure stops as no-model, not low-confidence");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.ok(end !== undefined);
+    const degraded = end!["degraded"] as Record<string, unknown> | undefined;
+    assert.equal(degraded?.["reason"], "rules_only");
+    assert.equal(end!["model_asks"], 0, "no provider was available");
+  } finally {
+    if (prevKey !== undefined) process.env.AMBERFLOW_DECISION_API_KEY = prevKey;
+    process.env.AMBERFLOW_DECISION_BASE_URL = UNREACHABLE_PROVIDER;
+    await rt.closeBrowser();
+  }
+}
+
+/**
+ * 本地模型工件缺失 = config_error 降级，不是"模型没把握"。停在 no_model_runtime；
+ * degraded.reason 明确为 config_error，low_confidence_kind 不出现。
+ */
+async function scenarioConfigErrorDegraded(origin: string): Promise<void> {
+  const prev = process.env.LAYA_ONNX_MODEL;
+  process.env.LAYA_ONNX_MODEL = "/nonexistent/af-verify-pilot-laya.onnx";
+  const { rt, events } = await boot({ url: `${origin}/home.html`, goal: "zerblonix frobnicate", maxSteps: 2 }, "");
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "no_model_runtime", "a broken local model artifact stops as no-model, not low-confidence");
+    const handoff = lastHandoff(events);
+    assert.equal("low_confidence_kind" in handoff, false, "config error is not relabeled as low confidence");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.ok(end !== undefined);
+    const degraded = end!["degraded"] as Record<string, unknown> | undefined;
+    assert.ok(degraded !== undefined, "config error is visible as degraded");
+    assert.equal(degraded!["reason"], "config_error");
+  } finally {
+    if (prev === undefined) delete process.env.LAYA_ONNX_MODEL;
+    else process.env.LAYA_ONNX_MODEL = prev;
+    process.env.AMBERFLOW_DECISION_BASE_URL = UNREACHABLE_PROVIDER;
+    await rt.closeBrowser();
   }
 }
 
@@ -884,6 +1313,155 @@ async function scenarioTreeContract(_origin: string): Promise<void> {
  * ③ 文本项有界；④ 整数项只带固定键（多出的键不进投影，桥不补键）。
  */
 async function scenarioStopFactsPure(_origin: string): Promise<void> {
+  const widened = mergePolicy(
+    { completion: { attest: false } },
+    { completion: { attest: true } },
+    { risk: { destructive: "waiver", waivers: [{ pattern: "pay", scope: "checkout", expires: "2099-01-01" }] } },
+  );
+  assert.equal(widened.completion.attest, true, "attest can only be tightened");
+  const denied = mergePolicy(
+    null,
+    { risk: { destructive: "waiver", waivers: [{ pattern: "pay", scope: "checkout", expires: "2099-01-01" }] } },
+    { risk: { destructive: "deny" } },
+  );
+  assert.equal(denied.risk.destructive, "deny", "caller deny overrides app waiver");
+  assert.equal(denied.risk.waivers.length, 0, "deny clears waivers (no deny + waiver coexistence)");
+  const waiverNone = mergePolicy({ risk: { waivers: [{ pattern: "pay", scope: "checkout", expires: "2099-01-01" }] } });
+  assert.equal(waiverNone.risk.destructive, "deny", "waivers without an explicit waiver mode stay deny");
+  const waiverMode = mergePolicy({ risk: { destructive: "waiver", waivers: [{ pattern: "pay", scope: "checkout", expires: "2099-01-01" }] } });
+  assert.equal(waiverMode.risk.destructive, "waiver", "explicit waiver mode is reachable");
+  assert.equal(waiverMode.risk.waivers.length, 1);
+  assert.equal(mergePolicy({ escalation: { on_provider_down: "handoff" } }).escalation.on_provider_down, "handoff",
+    "handoff is reachable when no source demands stop");
+  const callerWiden = mergePolicy(null, null, {
+    risk: { destructive: "waiver", waivers: [{ pattern: "pay", scope: "checkout", expires: "2099-01-01" }] },
+    escalation: { on_provider_down: "handoff" },
+  });
+  assert.equal(callerWiden.risk.destructive, "deny", "caller cannot self-grant a waiver");
+  assert.equal(callerWiden.risk.waivers.length, 0);
+  assert.equal(callerWiden.escalation.on_provider_down, "stop", "caller cannot widen escalation");
+  const compact = projectEffectivePolicy({
+    risk: { destructive: "waiver", waivers: Array.from({ length: 8 }, () => ({ pattern: "p", scope: "s", expires: "2099-01-01" })) },
+    completion: { attest: true },
+  });
+  assert.ok(compact !== null);
+  assert.equal(compact.risk.waiver_count, 8, "summary keeps waiver count, not 8 unbounded entries");
+  assert.ok(JSON.stringify(compact).length < 500, "compact policy stays below the event budget");
+  const waivers = mergePolicy(null, {
+    risk: { destructive: "waiver", waivers: [{ pattern: "删除", scope: "fixture.local", expires: "2099-01-01T00:00:00Z", max_uses: 2 }] },
+  });
+  const used = new Map<string, number>();
+  assert.ok(waiverFor(waivers, "click", "删除全部数据", "fixture.local", used, "删除") !== null);
+  const first = waiverFor(waivers, "click", "删除全部数据", "fixture.local", used, "删除")!;
+  used.set(first.key, 1);
+  assert.ok(waiverFor(waivers, "click", "删除全部数据", "fixture.local", used, "删除") !== null,
+    "max_uses=2 still allows the second use");
+  used.set(first.key, 2);
+  assert.equal(waiverFor(waivers, "click", "删除全部数据", "fixture.local", used, "删除"), null,
+    "max_uses is enforced at the declared count");
+  assert.equal(waiverFor(waivers, "click", "删除全部数据", "other.local", new Map(), "删除"), null,
+    "scope must match the current page host");
+  assert.equal(waiverFor(waivers, "click", "删除全部数据", "evil-fixture.local", new Map(), "删除"), null,
+    "suffix lookalike hosts do not match");
+  assert.equal(waiverFor(waivers, "click", "删除全部数据", "fixture.local", new Map(), "pay"), null,
+    "waiver must cover the matched destructive key");
+  const expired = mergePolicy(null, {
+    risk: { destructive: "waiver", waivers: [{ pattern: "删除", scope: "fixture.local", expires: "2000-01-01T00:00:00Z" }] },
+  });
+  assert.equal(waiverFor(expired, "click", "删除全部数据", "fixture.local", new Map(), "删除"), null,
+    "expired waivers never match");
+  assert.equal(mergePolicy({ drift: { audit_every_n: 4 } }, { drift: { audit_every_n: 2 } }).drift.audit_every_n, 2);
+  assert.equal(mergePolicy({ budget: { max_steps: 9 } }, { budget: { max_steps: 4 } }).budget.max_steps, 4);
+  assert.ok(pilotPolicyProblem({ risk: { destructive: "waiver" } }) !== null,
+    "a waiver without scope/expires is rejected (app cannot widen by omission)");
+  assert.ok(pilotPolicyProblem({ risk: { destructive: "waiver", waivers: [{ pattern: "pay", scope: "com", expires: "2099-01-01T00:00:00Z" }] } }) !== null,
+    "a TLD-only scope is not a valid waiver scope");
+  assert.ok(pilotPolicyProblem({ completion: { attest: "yes" } }) !== null);
+  assert.ok(pilotPolicyProblem({ bogus: true }) !== null);
+  assert.equal(pilotPolicyProblem({ completion: { attest: true } }), null);
+  assert.ok(pilotCallerPolicyProblem({ risk: { destructive: "waiver" } }) !== null,
+    "caller cannot self-grant a waiver (shape or authority)");
+  assert.ok(driveStartProblem({ goal: "g", policy: { risk: { destructive: "waiver" } } }) !== null,
+    "session drive rejects caller-granted waiver before browsing");
+  assert.equal(driveStartProblem({ goal: "g", policy: { completion: { attest: true } } }), null);
+  assert.equal(goalRelevant({ tag: "a", label: "menu", href: "https://example.com/menu" } as Elem,
+    "open https://example.com/details"), false, "raw absolute href origin/path does not make an unrelated link relevant");
+  assert.equal(goalRelevant({ tag: "a", label: "menu", href: "example.com/menu" } as Elem,
+    "open https://example.com/details"), false, "the pool's display projection (host/path) is stripped too");
+  assert.equal(goalRelevant({ tag: "a", label: "menu", href_full: "https://example.com/menu" } as Elem,
+    "open https://example.com/details"), false, "href_full is the production raw absolute shape");
+  assert.equal(goalRelevant({ tag: "a", label: "menu", href_full: "//example.com/menu" } as Elem,
+    "open https://example.com/details"), false, "protocol-relative href host is stripped");
+  assert.equal(goalRelevant({ tag: "a", label: "products", href_full: "products/details.html" } as Elem,
+    "open products"), true, "relative directory segment is not mistaken for a host");
+  assert.equal(goalRelevant({ tag: "a", label: "More", href: "/details.html" } as Elem,
+    "open details"), true, "relative href path carries the goal token");
+  assert.equal(goalRelevant({ tag: "button", label: "打开菜单" } as Elem, "打开 详情"), false,
+    "CJK uses contiguous token semantics, not arbitrary substring");
+  assert.equal(goalRelevant({ tag: "button", label: "详情" } as Elem, "打开 详情"), true);
+  assert.equal(goalRelevant({ tag: "button", label: "详情" } as Elem, "打开详情页"), true,
+    "no-space CJK goal can contain a shorter label");
+  assert.equal(goalRelevant({ tag: "button", label: "打开菜单" } as Elem, "打开详情页"), false);
+  const el = { tag: "button", label: "Retry me" } as Elem;
+  const retryState = await verifyStepOf({
+    page: {} as never, urlAfter: "http://fixture.local/", hosts: null,
+    step: { ok: true, changed: false } as never, pickRef: "r1", pickedEl: el, target: "Retry me",
+    pool: { r1: el, r2: { tag: "button", label: "Quux" } as Elem },
+    forbidden: new Set(), ledger: new PilotLedger(), inertRun: 1, retryUsed: true, retryPending: true,
+    goal: "Retry me",
+  });
+  assert.deepEqual(retryState.outcome, { result: "inert" }, "a second inert after retry stops");
+  assert.equal(retryState.stopCode, "stuck_inert");
+  assert.equal(retryState.retrySig, null, "no second retry is scheduled");
+  const afterRetry = await verifyStepOf({
+    page: {} as never, urlAfter: "http://fixture.local/", hosts: null,
+    step: { ok: true, changed: false } as never, pickRef: "r1", pickedEl: el, target: "Retry me",
+    pool: { r1: el, r2: { tag: "button", label: "Quux" } as Elem },
+    forbidden: new Set(), ledger: new PilotLedger(), inertRun: 1, retryUsed: true, retryPending: false,
+    goal: "Retry me",
+  });
+  assert.deepEqual(afterRetry.outcome, { result: "as-expected" },
+    "after a successful retry, a later inertial step uses the continuous threshold");
+  // 归因纯函数：策略拒绝词面/弹层前置条件/全排除三键都从现场事实派生，不猜。
+  const refused = policyRefusedFor("click", "删除全部数据");
+  assert.equal(refused?.["effective"], "denied");
+  assert.ok(String(refused?.["key"]).length > 0);
+  assert.ok(String(refused?.["requested"]).includes("删除全部数据"));
+  assert.equal(policyRefusedFor("click", "Open the detail page"), null, "non-destructive text is not refused");
+  assert.deepEqual(modalPreconditionFromRejection("unhittable:covered"),
+    { name: "modal-blocking", evidence: "unhittable:covered" });
+  assert.equal(modalPreconditionFromRejection("stale_ref"), null);
+  assert.deepEqual(allForbiddenPrecondition({ pool_size: 3, forbidden: 3, empty_labels: 0 }),
+    { name: "all-forbidden", evidence: "3/3 candidates forbidden" });
+  assert.equal(allForbiddenPrecondition({ pool_size: 3, forbidden: 2, empty_labels: 0 }), null);
+  assert.deepEqual(attributionFacts({
+    policy: null, observation: undefined, modal: null, stop: "stuck_inert", modelAbstained: false, valueKey: null,
+  }), {}, "no facts = no attribution keys (old handoff shape unchanged)");
+  assert.deepEqual(attributionFacts({
+    policy: null, observation: { pool_size: 1, forbidden: 1, empty_labels: 0 }, modal: null,
+    stop: "low_confidence", modelAbstained: false, valueKey: null,
+  }), { precondition_named: { name: "all-forbidden", evidence: "1/1 candidates forbidden" } });
+  assert.equal(abstainReasonOf({
+    stop: "low_confidence", observation: { pool_size: 0, forbidden: 0, empty_labels: 0 },
+    modelAbstained: false, hasPrecondition: false,
+  }), "no-valid-target");
+  assert.equal(abstainReasonOf({
+    stop: "needs_value", observation: undefined, modelAbstained: false, hasPrecondition: false,
+  }), "needs-human-value");
+  assert.equal(abstainReasonOf({
+    stop: "low_confidence", observation: { pool_size: 1, forbidden: 1, empty_labels: 0 },
+    modelAbstained: false, hasPrecondition: true,
+  }), null, "precondition and abstain_reason are mutually exclusive");
+  assert.equal(abstainReasonOf({
+    stop: "low_confidence", observation: { pool_size: 3, forbidden: 0, empty_labels: 0 },
+    modelAbstained: true, hasPrecondition: false,
+  }), "no-valid-target", "model abstention is an engine-verifiable no-valid-target");
+  assert.equal(abstainReasonOf({
+    stop: "stuck_inert", observation: undefined, modelAbstained: false, hasPrecondition: false,
+  }), null, "non-abstain stops carry no abstain_reason");
+  assert.deepEqual(unblockActionsOf({ stop: "needs_value", valueKey: "Search term" }),
+    [{ cmd: "resume", args: { value: "<Search term>" } }]);
+  assert.deepEqual(unblockActionsOf({ stop: "stuck_inert", valueKey: null }), []);
   const pool = {
     "@e1": { tag: "input", label: "" } as Elem,
     "@e2": { tag: "button", label: "Go" } as Elem,
@@ -1741,6 +2319,7 @@ async function scenarioEvidenceKeysPriority(_origin: string): Promise<void> {
 
 const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["arrival(rules 零模型到达)", scenarioArrival],
+  ["proof：agent 现场 finish 只算 attested", scenarioAgentDeclaredProof],
   ["needs_value→resume 值+点名", scenarioNeedsValue],
   ["needs_value→裸字符串值绑定目标键", scenarioNeedsValueString],
   ["needs_value→hint+值跟随 hint 目标", scenarioNeedsValueHintTarget],
@@ -1757,12 +2336,23 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["族推导：fill 族不被永久拒", scenarioFillFamily],
   ["budget_exceeded 终态保停因", scenarioBudget],
   ["危险 default-deny 不可越过", scenarioDangerous],
+  ["app waiver 放行危险动作（声明期+计数）", scenarioDangerousWaiver],
+  ["未知异常 → handoff evidence.internal_error", scenarioInternalError],
+  ["池空 → abstain_reason:no-valid-target", scenarioAbstainNoTarget],
+  ["纠正回环：无变化→retry→同族替代", scenarioRetryEdge],
+  ["纠正回环：retry 回程仍无变化→立即停", scenarioRetryInert],
+  ["纠正回环：替代被拒→不记幽灵 retry", scenarioRetryCovered],
+  ["策略 merge：effective_policy 进摘要", scenarioPolicySummary],
+  ["终点见证：consult/reject/approve", scenarioAttestConsult],
+  ["声明式意图：三态事实", scenarioIntentFacts],
   ["决策源不可达 no_model_runtime", scenarioNoModel],
   ["驾驶上文：已执行+outcome/当前页/期望页", scenarioContextText],
   ["结束态可见性：weak_picks 筛选 + conf_floor", scenarioWeakPicksPure],
   ["决策树契约：加载期校验 + walker 按数据路由", scenarioTreeContract],
   ["空标签身份兜底：只补空标签且不制造新分配", scenarioAskIdentityFallback],
   ["决策源降级一次就停（403/不可达都不伪装成低置信）", scenarioProviderDownStopsOnce],
+  ["本地模型工件缺失 → config_error 降级", scenarioConfigErrorDegraded],
+  ["决策服务装配失败 → rules_only 降级", scenarioRulesOnlyDegraded],
   ["观测体检：low_confidence 三义分离", scenarioObservationHealth],
   ["停因专属事实纯函数：只在对应停因出现（顶层/证据/投影三层）", scenarioStopFactsPure],
   ["现场定位键纯函数：只在对应情形出现（顶层/投影/证据三层）", scenarioLocatorFactsPure],

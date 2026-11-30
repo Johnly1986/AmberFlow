@@ -52,8 +52,10 @@ apps list → app_show（路径 + 当前源码）→ 编辑 app.mjs
 - 走查（写应用前把流程走通）：四种走查面见 `docs/APP_SCRIPT_AUTHORING.md` §0.5——探针链 /
   plan 面草稿 / `amber run --walk` / `amber session` 的 drive 系列 op（模型驾驶 + Agent 兜底；
   协议与交接块见 §3.3；桥面走查入口已收敛到 `amberflow_session`）。pilot 产物带 `pilot:true`，
-  **走查通过 ≠ 应用通过**；走通后用 `amber session export`（会话 `--record` 轨迹）出 app.mjs 骨架，再补 done/slot 走正式
-  `amber run`。
+  **走查通过 ≠ 应用通过**；走通后用 `amber session export`（会话 `--record` 轨迹）导出 app.mjs：
+  缺省只出骨架（done 是占位符）；`--induce` 用会话捕获的 before/after 快照归纳 done，
+  `--final-signal` 映射成 `meta.invariants[0]`；未归纳步缺省失败（`--allow-unresolved` 才写 draft）；
+  缺 `final_signal` 直接是 draft（不需要该旗标）。
 - **learn 录制 hint vs inspect 候选**：learn 的 `hint` 是六形状闭集（可带 `within:#id` / `frame:<origin>` / `in-row:<token>` / `row-index:N` 尾缀，同一 `parseHint`）、属性白名单只认 `test`（→data-test）/`type`/`aria-label`；inspect 的 `hint_candidates` 是引擎经同一个 `hintMatch` 自证过的可照抄结果（输出的就是六形状之一；跨帧同名时可能是 `<label> frame:<origin>` / ≤4 段链，同名组可能是 `<label> within:#id`，同文案重复组可能是 `<label> in-row:<token>`，内容不可分网格可能是 `<label> row-index:N`）。inspect 候选可直接抄进 act/learn；自己挑的属性先过白名单。
 - `run --max-steps N` 是**执行预算**，不是“从第 N 步开始”：脚本按自己的控制流执行，
   用满预算时以 `budget_exceeded` 停下，结果带已执行步骤与 trace。
@@ -226,7 +228,7 @@ amber apps remove <id> [--yes] [--force]
 | `amberflow_apps` | `amber apps list --json` | 列出可运行应用 |
 | `amberflow_app_show` | `amber apps show --json --code` | 路径、元数据、当前源码、版本锚点 |
 | `amberflow_app_check` | `amber apps check --json` | 加载 + dry 调用序列校验 |
-| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`act` 缺省歧义零动作；`drive` 系列在**同一 page** 上跑 pilot 驾驶（`pilot:true`/`attached:true`，见下） |
+| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`act` 缺省歧义零动作；`drive` 系列在**同一 page** 上跑 pilot 驾驶；`drive` 可带 `policy`（只能收紧，`completion.attest` 开终点 consult；caller 不能授 waiver/handoff）（`pilot:true`/`attached:true`，见下） |
 | `amberflow_app_create` | `amber apps new … --json` | 生成 flow 骨架 |
 | `amberflow_run` | `app-runner`（与 `amber run` 同一运行器） | 运行；**桥用部署配置**决策三件套；`max_steps` 是执行预算，`timeout_sec` 是本次墙钟上限；决策通道故障时结果带恢复指引 |
 | `amberflow_learn` | `tools/learn.ts --json --yes`（`npm run learn` 同入口） | 一次录制 → 归纳信号 → 生成 `app.mjs` flow（回放门通过才落盘） |
@@ -534,7 +536,8 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   构造附着式 pilot（`ownsSession:false`、`skipStartNavigation:true`、hosts=会话信封、独立 pilot 证据
   目录）并跑一轮驾驶；停在停因交接处返回。`driver:"agent"` = 每步等
   `drive_command{cmd:"resume",hint}` 点名（零模型票），便于本地零模型验收。
-- `{"op":"drive_command","cmd":"resume"|"redirect"|"finish"|"abort","hint?","value?","target?","skip?","goal?","url?","note?"}`：
+- `{"op":"drive_command","cmd":"resume"|"redirect"|"finish"|"abort"|"answer","signal?":{…},"hint?","value?","target?","skip?","goal?","url?","note?","consult_id?","answer?","reason?"}`：
+  `answer` 只应答 `consult`（`{id,kind,question_digest,answer_set,deadline_ms,evidence}`）；`deadline_ms` 是绝对 epoch；consult 打开期间只放行 `answer`/`redirect`/`abort`，`finish`/`resume` 返回 `consult_open`；approve 前会重验信封与信号，越界回 `consult_off_envelope`、信号不成立回 `consult_stale`；reject 成功回 `{ok:true,answer:"rejected"}`，同一 consult 再 approve 回 `consult_rejected`；`answer` 值必须在 `answer_set` 内，`consult_id` 必须匹配；拒绝/超时不伪造 `verified`。
   兜底指令闭集（与引擎 pilot 驾驶协议的兜底指令同一套语义）；`resume`/`redirect` 会继续驾驶并返回
   下一步结果；单行失败 = 结构化回执（顶层带 `reason`）、会话与驾驶面继续。
   `note?` = 指令备注（非空字符串、≤300 字符）：只随该指令记入 pilot 自身 trace/record
@@ -547,19 +550,26 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `resume 带 value：{"<key>":"<值>"}` 形状：基础建议按停因查表顺序给（value 形状是基础建议的
   第一条），**存在被排除 frame 时** frame 建议固定插在最前，value 形状随之为第二条——按形状找
   那一条，不要死认 `[0]`（生成规则唯一出处 = `unblockHintsFor`，总条数 ≤3）。
+- `{"op":"drive", "goal": "...", "intent"?: {...}, "policy"?: {...}}`：`intent.constraints[]` 是声明式事实（enforced/violated/undecidable），引擎只判声明值、不改动作；`policy` 只允许收紧；`completion.attest` 开启终点 consult，caller 不能授 waiver/handoff；非法 policy 在构造 pilot 前 `config_error`。
 - `{"op":"drive_status"}`：只读回显（`status,url,steps,model_asks,out_dir,pilot:true,
-  attached:true,active,terminal,stop_code?,handoff_open?`）。已开交接
+  attached:true,active,terminal,supervision,stop_code?,verified?,proof?,degraded?,handoff_open?,consult?`）。已开交接
   的回显走 `handoff_open`（与下面「交接不是终态」同一键名），`handoff` 只表示**本次新开**的交接。
 - `{"op":"drive_close"}`：收尾驾驶面（结束 pilot、保留证据；**不关闭宿主浏览器**，session 仍可
   `act/observe/close`）。
 - 响应（有界投影）：`{ok, op, session_id, status?, stop_code?, steps?, model_asks?, out_dir?, cmd?,
-  outcome?, pilot?, attached?, terminal?, active?, closed?, already?, note?, reused?, goal_ignored?, next?≤3,
+  outcome?, pilot?, attached?, terminal?, active?, closed?, already?, note?, reused?, goal_ignored?,
+  supervision?, degraded?{reason,since,scope}, next?≤3,
   url?, started?{ok,attached?,url?,out_dir?,expect_url?,frames_excluded?,code?,reason?},
   handoff?{step_id,stop_code,low_confidence_kind?,observation?,model_abstain?,nav_error?,off_envelope?,
   expect_url?,needs_value?{target,key,ref},resume_hint?{hint,missed},frames_excluded?≤8,goal_digest?,
-  summary,url,what_would_unblock≤3,evidence_refs,final_signal?,weak_picks?≤6}, handoff_open?{…同上},
-  command?{ok,code?,reason?,resumed?,skipped?,closed?}, summary?{ok?,pilot?,attached?,driver?,stop_code?,
+  policy_refused?{key,requested,effective},precondition_named?{name,evidence},
+  abstain_reason?,unblock_actions?≤3,summary,url,what_would_unblock≤3,evidence_refs,final_signal?,signal_source?,weak_picks?≤6}, handoff_open?{…同上},
+  command?{ok,code?,reason?,resumed?,skipped?,closed?,finished?,signal_held?,proof?,answer?},
+  intent?{status,constraints?≤8[{key,status,requested,observed,reason?}]},
+  consult?{id,kind,question_digest,answer_set,deadline_ms,evidence}, summary?{ok?,verified?,proof?,degraded?,supervision?,pilot?,attached?,driver?,stop_code?,
   aborted?,url?,out_dir?,expect_url?,steps?,max_steps?,conf_floor?,model_asks?,rule_picks?,model_picks?,
+  retries?:number,abstains?:number,precondition_named?:number,
+  effective_policy?:{risk:{destructive,waiver_count},completion:{attest},drift,budget,escalation},
   handoffs?,fallbacks?,failed_asks?,cache?{hits,misses},code?,reason?,last_error?},
   events?≤20（每行 type,step?,stop_code?,op?,target?,ok?,changed?,url?,conf?,attached?,out_dir?,expect_url?,
   frames_excluded?,handoff?{…同上}）}`；
@@ -575,6 +585,17 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   桥面视角只记三条：可选字段**一律只在对应情形出现**（其它停因的顶层键集与投影结果逐字节不变）；
   桥面整体丢弃 `why_stuck.evidence`，所以停因判据（低置信三义 / 观测计数 / 模型弃权 / 导航原文 /
   越界落地 URL / 期望页 / 值需求 / 落空点名 / 被排除 frame）必须在**顶层**才到得了 Agent；
+  `drive_close.summary.degraded` 只在决策源降级时出现（`{reason:"provider_degraded"|"rules_only"|
+  "config_error", since, scope:"run"}`；`since` = 首次观测时**已完成**的驾驶步数，0 = 第一次
+  动作前）；健康 run **没有**该键。`supervision` 当前恒为 `"rescue"`
+  （P3 前；`pilot_end` 与 `drive_status` 都带）。
+  `drive_close.summary.ok` 只表示**停在终点**（`final_signal_held` 且未 abort）；`verified` 才是
+  「预声明信号成立」的验收面（Agent 现场 `finish{signal}` 记 `proof:"agent_declared"`、
+  `verified:false`）。`drive_status` 在有 `stop_code` 时（含未决交接）同样带 `verified`/`proof`。
+  预算用尽是**硬边界**：最后一步用满 `max_steps` 后不再补判完成（既有 `ok` 语义不变），
+  此时 `pilot_end.proof` 为 `none`。**`ok:false` 不得解读为“目标失败”**：它只说明没有停在已成立的
+  机器信号上；目标是否达到看 run 目录可选 `goal-result.json`（独立评估者写，工具只读），
+  不在 `pilot_end` 里。`verified:false` 也只表示没有预声明信号证明，不是失败。
   `drive_close.summary.conf_floor` 是本次驾驶的**有效闸门刻度**（CLI > provider 自报 > 全局缺省），
   用来解释 `weak_picks` 的阈值事实。
 - **交接不是终态**（`handoff_open`）：停在交接处返回后，再次 `op:"drive"` **不会静默续驾驶**——
@@ -840,7 +861,8 @@ stdin 兜底指令闭集（每行一个 JSON 对象；单行失败纪律与 sess
 |---|---|---|
 | `resume` | `{hint?, value?, target?, skip?}` | `value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
 | `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot） |
-| `finish` | `{signal}` | 声明最终信号（或复用预声明的 `--final-signal`）；引擎 `checkSignal` 验证成立才记 `final_signal_held`；不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开 |
+| `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（v1 只终点见证）。`approve` 仅把已成立的预声明信号落成终态；`reject`/超时保持 consult、不 `verified`；无 consult 或 id 不匹配 = `config_error` |
+| `finish` | `{signal?}` | 声明最终信号（或复用预声明的 `--final-signal`）；`checkSignal` 验证成立才记 `final_signal_held`。**预声明成立优先**（记 `proof:"predeclared"`、`verified:true`）；预声明不成立而 Agent 信号成立 → `proof:"agent_declared"`；都不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开。`signal` 走 `drive_command` 白名单（`validateSignalSpec` 同一校验器） |
 | `abort` | `{}` | 终止，落已走轨迹（exit 3） |
 
 `--driver agent`（消融对照臂）：每步投影 `step_request`（有界候选：`ref`/`tag`/`label`/
@@ -864,7 +886,7 @@ lane 直接驱动）。交互式常驻驾驶（跨调用同现场、逐交接喂
 | 字段 | 口径 | 说明 |
 |---|---|---|
 | `stop_code` | 闭集 12 码 | `final_signal_held` / `budget_exceeded` / `off_task_page` / `host_not_allowed` / `unreachable` / `config_error` / `low_confidence` / `target_ambiguous` / `needs_value` / `stuck_inert` / `no_model_runtime` / `browser_dead` |
-| `low_confidence_kind` | 可选，仅 `low_confidence` | 三义分类闭集 `observation-empty` / `observation-all-forbidden` / `model-unsure`：池里没候选 / 抽到但全被排除 / 有可用候选但模型没把握。同一码的三种处置方向相反；`summary` 里带同档位的人话方向（"先查抽取/等渲染，不要调题面" / "先查为什么都被排除" / "这才该调题面或换问法"）。其它停因**键不出现**（旧形状不变）；必须放顶层（桥面丢 `why_stuck.evidence`） |
+| `low_confidence_kind` | 可选，仅 `low_confidence` 且未被 `precondition_named` 命名 | 三义分类闭集 `observation-empty` / `observation-all-forbidden` / `model-unsure`：池里没候选 / 抽到但全被排除 / 有可用候选但模型没把握。同一码的三种处置方向相反；`summary` 里带同档位的人话方向（"先查抽取/等渲染，不要调题面" / "先查为什么都被排除" / "这才该调题面或换问法"）。其它停因**键不出现**（旧形状不变）；必须放顶层（桥面丢 `why_stuck.evidence`） |
 | `observation` | 可选，仅 `low_confidence` | `{pool_size,forbidden,empty_labels}`（三个整数，取自当场池与禁选集）：档位说处境，计数说"是不是真的"——两者必须一起读。必须放顶层（理由同 `low_confidence_kind`） |
 | `model_abstain` | 可选，仅 `low_confidence` 且模型显式弃权 | `{pool_size,asks}`：区分「模型看了 N 个候选说都不行」与「引擎根本没拿到选择」——两者同落一个码，没有它摘要可能对第二种说"该调题面"。`pool_size` 与 `observation.pool_size` 同一份读数，`asks` 与 `drive_close.summary.model_asks` 同口径 |
 | `nav_error` | 可选，仅 `unreachable` / `config_error`，≤300 字符 | 落在 Chrome 错误页时还原的浏览器原文（`net::ERR_*`）。错误页事后读不到正文，这是唯一原文来源；`what_would_unblock` 的对应两条直接指向它 |
@@ -881,6 +903,11 @@ lane 直接驱动）。交互式常驻驾驶（跨调用同现场、逐交接喂
 | `url` | — | 停驶页现场锚点 |
 | `weak_picks` | 可选，≤6 | 低置信模型票票面事实 `[{step,target,conf,picked_by}]`：只收 **model** 票且 `conf < DEFAULT_CONF_FLOOR`（全局默认刻度）；无则键不出现。**evidence-only**：不判错、不阻断、不新增停因；桥只投影顶层字段（`why_stuck.evidence` 被整体丢弃），故它必须是交接顶层字段 |
 | `final_signal` | 可选 | `null` = 无完成信号声明（本 run 的结束态**未被验证**）；有声明 = 有界摘要。结束态真值仍只认 `stop_code:"final_signal_held"`（引擎 `checkSignal`）或调用方信号声明 |
+| `policy_refused` | 可选，仅策略拒绝过危险动作 | `{key,requested,effective:"denied"}`：`key` = 命中的 `DESTRUCTIVE_PATTERNS` 词面，`requested` = `op target`（≤200），可与会话 record/pilot trace 里 `action.code:"risk_declined"` 的 drive 行 join。停因仍是 `stuck_inert`，不新增码 |
+| `precondition_named` | 可选，仅引擎可命名的前置条件 | `{name,evidence}`：`name` 闭集 `all-forbidden`（池里候选全被排除）/`modal-blocking`（动作前闸门读到遮挡）。**一旦命名，顶层就不再输出 `low_confidence_kind`，也不输出 `abstain_reason`**（precondition 与后两者互斥）；停因码不变，`evidence` 有界 |
+| `abstain_reason` | 可选，仅放弃继续驾驶时 | 闭集 `no-valid-target`（池空/模型显式弃权）/`blocking-precondition`（保留给未命名的阻塞前置条件）/`needs-human-value`（`needs_value`）。与 `precondition_named` 互斥；**可与 `low_confidence_kind` 并存**（后者说池/模型处境，前者说引擎为何不再前进）。由引擎按池计数/排除集/缺值事实归类，不是模型自由文本 |
+| `unblock_actions` | 可选，≤3 | `[{cmd,args}]`：`what_would_unblock` 字符串的 additive 结构化面。`needs_value` 先给 `{cmd:"resume",args:{value:"<键名>"}}`（值位置只放键名占位，引擎不发明值；**这是占位，不可直接转发**——原样发回会被 `config_error` 拒绝） |
+| `signal_source` | 可选，仅交接时已预声明 `final_signal` | `predeclared`：本 run 有预声明完成信号（是否成立仍看 `stop_code`）。Agent 现场 `finish{signal}` 的来源只在 `pilot_end.proof`，不在交接块（未验证的声明不透传） |
 
 ---
 

@@ -73,6 +73,8 @@ export function handoffWhyEvidence(a: {
   missedHint: string | null;
   /** 停因专属事实（`stopFactsOf` 装配；证据块与交接顶层同源）。 */
   stopFacts?: PilotHandoffStopFacts;
+  /** 未预期异常原文（仅 `stuck_inert`；从日志提升为交接证据）。 */
+  internalError?: string | null;
 }): Record<string, unknown> {
   const facts = a.stopFacts ?? {};
   return {
@@ -83,6 +85,8 @@ export function handoffWhyEvidence(a: {
     ...(a.expectUrl === null ? {} : { expect_url: a.expectUrl }),
     ...(a.valueNeed === null ? {} : { needs_value: a.valueNeed }),
     ...(a.missedHint === null ? {} : { resume_hint: { hint: a.missedHint, missed: true } }),
+    ...(a.internalError === null || a.internalError === undefined ? {}
+      : { internal_error: clipText(a.internalError, HANDOFF_FACT_TEXT_MAX) }),
     // 越界落地页：给"是哪一步走出信封的"事实，人才能判断是加 host 还是换入口。
     ...(facts.off_envelope === undefined ? {} : { off_envelope: facts.off_envelope }),
     // 导航失败原文：落在 Chrome 错误页时唯一的原文来源（事后读页面拿不到），带码的判据。
@@ -243,13 +247,17 @@ export function whyStuckSummary(a: {
   url: string;
   /** 观测事实（只有 `low_confidence` 停因给）；null = 本停因不分类。 */
   observation: ObservationFacts | null;
+  /** 已命名的前置条件：modal 的方向是"关遮罩"，不是"调题面"。 */
+  precondition?: "all-forbidden" | "modal-blocking" | null;
   /** 账本里的死目标事实（连续驱动同一目标而信号未成立）；null = 无。 */
   loopTrip: { desc: string; tries: number } | null;
 }): string {
   const where = `${a.stop} @ step ${a.step}${a.url === "" ? "" : ` (${clipText(a.url, 120)})`}`;
-  const direction = a.observation === null
-    ? ""
-    : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKindOf(a.observation)](a.observation)}`;
+  const direction = a.precondition === "modal-blocking"
+    ? "：动作被弹层/遮罩遮挡——先关闭遮罩或换入口，不要调题面"
+    : a.observation === null
+      ? ""
+      : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKindOf(a.observation)](a.observation)}`;
   const trip = a.loopTrip === null ? "" : ` — dead target: "${clipText(a.loopTrip.desc, 40)}"`
     + ` driven ${String(a.loopTrip.tries)} time(s) without the signal holding`;
   return `${where}${direction}${trip}`;
