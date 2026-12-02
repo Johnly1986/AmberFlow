@@ -33,6 +33,7 @@ import {
   type BridgeScrollTarget, type BridgeTabAction, type BridgeWindowMode } from './session-contract.generated.ts'
 import {
   BRIDGE_EVIDENCE_MISS_SHAPEPROBLEMKINDS,
+  BRIDGE_EVIDENCE_AFTER_CAPS,
   BRIDGE_EVIDENCE_AMBIGUITY_CAPS,
   BRIDGE_EVIDENCE_MISS_CAPS,
   BRIDGE_EVIDENCE_WIDE_CAPS,
@@ -185,6 +186,12 @@ export interface SessionToolArgs {
   on_ambiguous?: BridgeAmbiguousMode
   /** F72：act 的 rehydrate 重扫 opt-in（true 才透传；缺省不传 = 引擎缺省关）。 */
   rehydrate_rescan?: boolean
+  /**
+   * act 的可选后置回读（缺省 false）：true = `after` 追加执行器稳定门 `settled`（仅
+   * click/check）、`region_text`（主 frame）与 `admitted`（≤5 条可照抄 {label,hint}），
+   * `title` 截断到 200。缺省 = 旧 `after` 形状与旧值逐字节不变。
+   */
+  post?: boolean
   /**
    * act `fill`/`select`（string）/ `set_range`（`{value:number}` 或 `{percent:0..100}`，二选一）
    * / drive_command `resume`。原样透传，桥不猜值。
@@ -1032,6 +1039,15 @@ export class SessionManager {
       }
       body['rehydrateRescan'] = true
     }
+    // 后置回读 opt-in（缺省不传 = 引擎缺省 false）。形状先校验：非 boolean 在**发出动作前**
+    // 拒绝，绝不让"先点再报错"发生（引擎侧还有同一份校验，这里是桥面早停）。
+    const post: unknown = args.post
+    if (post !== undefined) {
+      if (typeof post !== 'boolean') {
+        throw new SessionToolError('config_error', `post must be a boolean (got ${JSON.stringify(post)})`)
+      }
+      body['post'] = post
+    }
     const response = await this.request(state, body)
     const base = { op: 'act', session_id: state.id, act_op: actOp, target: args.target ?? null }
     // task-36：歧义诊断**原样透传**（引擎有这些键才出现）——交互试错第一诉求是"为什么点错/
@@ -1061,6 +1077,9 @@ export class SessionManager {
         ...base,
       }
     }
+    // 后置回读块（引擎给才有）：缺省 post 时只逐键复制旧四键，形状与旧值逐字节不变；
+    // post:true 才对新键（settled/region_text/admitted）与 title 做桥面有界化。
+    const after = this.afterEvidence(response['after'], post === true)
     return {
       ok: true,
       ...base,
@@ -1073,9 +1092,55 @@ export class SessionManager {
       url: response['url'] ?? state.url,
       ...scroll,
       ...range,
-      ...(isObj(response['after']) ? { after: response['after'] } : {}),
+      ...(after === undefined ? {} : { after }),
       ...ambiguity,
     }
+  }
+
+  /**
+   * `after` 块的**有界透传**（白名单与 cap 的唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after`
+   * 的生成物）。
+   *
+   * 缺键不补：引擎没给 = 桥不发明；`post` 缺省时 title 与旧值逐字节一致（cap 只服务
+   * post:true 的新形状，不改旧回执）；`admitted` 的 hint 是可照抄的候选，`ref` 永不作动作地址。
+   */
+  private afterEvidence(raw: unknown, post: boolean): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const out: Record<string, unknown> = {}
+    if (typeof raw['url'] === 'string') out['url'] = raw['url']
+    if (isObj(raw['counts'])) out['counts'] = raw['counts']
+    if (typeof raw['truncated'] === 'boolean') out['truncated'] = raw['truncated']
+    if (typeof raw['title'] === 'string') {
+      out['title'] = post ? clip(raw['title'], BRIDGE_EVIDENCE_AFTER_CAPS.titleMaxChars) : raw['title']
+    }
+    const settled = raw['settled']
+    if (post && isObj(settled) && typeof settled['settled'] === 'boolean') {
+      const waited = Number(settled['waited_ms'])
+      const mutations = Number(settled['mutations'])
+      if (Number.isFinite(waited) && Number.isFinite(mutations)) {
+        out['settled'] = {
+          settled: settled['settled'],
+          waited_ms: Math.max(0, Math.round(waited)),
+          mutations: Math.max(0, Math.round(mutations)),
+        }
+      }
+    }
+    if (post && typeof raw['region_text'] === 'string') {
+      out['region_text'] = clip(raw['region_text'], BRIDGE_EVIDENCE_AFTER_CAPS.regionTextMaxChars)
+    }
+    if (post && Array.isArray(raw['admitted'])) {
+      const rows: Array<Record<string, unknown>> = []
+      for (const entry of raw['admitted']) {
+        if (rows.length >= BRIDGE_EVIDENCE_AFTER_CAPS.admittedMaxItems) break
+        if (!isObj(entry) || typeof entry['label'] !== 'string' || typeof entry['hint'] !== 'string') continue
+        rows.push({
+          label: clip(entry['label'], BRIDGE_EVIDENCE_AFTER_CAPS.admittedLabelMaxChars),
+          hint: clip(entry['hint'], BRIDGE_EVIDENCE_AFTER_CAPS.admittedHintMaxChars),
+        })
+      }
+      if (rows.length > 0) out['admitted'] = rows
+    }
+    return out
   }
 
   /**

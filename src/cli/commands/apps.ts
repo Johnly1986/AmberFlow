@@ -98,7 +98,7 @@ function printList(ctx: CliContext, apps: AppInfo[]): void {
 function flowScriptTemplate(id: string, goal: string, hosts: string[], startUrl: string, placeholder: boolean): string {
   const host = hosts[0] ?? "example.com";
   // 规划引导（唯一出处 planning-playbook.ts）：骨架注释是 Agent 建应用的第一眼——
-  // 工具结果直接带源码，这里的六步法（v2.1，走查先行）在"要写应用的那个瞬间"被读到。
+  // 工具结果直接带源码，这里的六步法（v2.1，决策驾驶优先）在"要写应用的那个瞬间"被读到。
   const playbook = PLAN_PLAYBOOK_TEXT.split("*/").join("* /").split("\n").map((l) => (l ? ` * ${l}` : " *")).join("\n");
   return `/**
  * ${id} —— flow 应用：流程优先由决策语句组成（ctx.step(goal, { done })）。
@@ -131,7 +131,7 @@ ${playbook}
  * inspect 是**独立一次性会话**（新开浏览器、不 attach 运行会话），适合入口页/任意 URL
  * 的离线侦察；**会话内实时看当前页**用 ctx.observe()（见上面速查）。
  * inspect 只列“可行动”元素；h1/文本类 done 信号另需实证（原始 HTML 或运行 trace）。
- * 扫描面（B2）含 div[role=menuitem/menuitemradio/menuitemcheckbox/option/tab]（click 族）：
+ * 扫描面还含 div[role=menuitem/menuitemradio/menuitemcheckbox/option/tab]（click 族）：
  * 弹层菜单项/下拉选项/页签自绘控件可直接 act；候选构成因此可能变化、同名候选可能变多
  * （如 tab 与按钮同 label），hint 按 label 匹配不受影响。
  * 任何选择器——包括文档与上游示例给的——落笔前都要对目标页核实一次。
@@ -151,13 +151,13 @@ ${playbook}
  *   act/ctx.hint 是【六形状闭集 + 池 label 匹配】（裸词按 label 四档匹配；
  *   a[aria-label~x] 是 label 别名——DOM 的 aria-label 提取期已并进 label，可正常命中）。
  *
- * ctx 只有这些面（没有 pageUrl()：入口页角色写在 meta.site.pages，用 openPage 取）：
+ * ctx 常用面（完整契约见 amber schema ctx；没有 pageUrl()：入口页角色写在 meta.site.pages，用 openPage 取）：
  *   openPage(role) / open(url) / arrive(url, {done}) / step(desc, {id, act, done, url, slots, when, timeoutMs})
  *   / tabs() / switchTab({index|urlContains|titleContains})
  *   / observe({max?, selector?, includeHidden?, includeFrames?})
  *     —— 免费只读看当前页元素（label/class/bbox/visible + admitted/why_not_admitted + 自证 hint_candidates），
  *       不改页面、不占预算、不进模型面；dry/replay 的 elements 恒 []（只有 counts），别据此做分支。
- *   / manual(desc, {done}) / url() / read.text|value|count|attr / extract / collect / holds / waitFor
+ *   / manual(desc, {done}) / url() / read.text|value|count|attr / extract / collect / holds / waitFor / scrollList / expand / setRange / waitForTarget
  *   / source（数据腿注册表，不是读槽位的口）/ run / done() / fail(code, reason) / hint / hints / command
  *   / slots（冻结 Record：脚本层读槽位值写 ctx.slots["键"]，键须在 meta.slots 声明）
  *   / runtime（只读投影：outDir/runId/today/epoch/dry；epoch 是状态游标，dry 恒 0；dry 是两面判据——dry/replay true、真跑 false。epoch 不再作 dry 判据）
@@ -168,7 +168,7 @@ ${playbook}
  *   judge.existsText(sel, "Traffic") = 存在文本含 Traffic 的元素；judge.exists(sel, {visible:true})
  *   = 存在且可见（池/离线面判不出可见性，诱导期不据此下结论）。
  *
- * 执行韧性（S4，force/staleRetry 是步级 opt-in，缺省不写 = 行为不变）：
+ * 执行韧性（force/staleRetry 是步级 opt-in，缺省不写 = 行为不变）：
  *   force:true       动作走 Playwright force 语义（跳过 actionability，仍要求可定位）；
  *                    只用于作者已确认的瞬态弹层/动画控件——可能点到被遮挡目标（坐标上的顶层元素收事件）。
  *   staleRetry:true  动作失败且疑似 stale（stale_ref / action_failed / not-actionable 且节点已卸载）时，
@@ -186,7 +186,7 @@ ${playbook}
  *     在元素相对坐标上点击（canvas 这类只能点中心的自绘控件）；值是声明绑定的字符串 "x,y"
  *     （非负整数/有限小数，元素 padding box 左上角为原点）；只对 click 族成立，坏格式/越界=config_error。
  *     证据 executed_actions 记 {op:"clickAt", position:{x,y}}；dry 只校声明形状，不解析坐标。
- *   新标签页（A5，不会自动跟随）：window.open/target=_blank 动作后引擎仍停在原页——先 ctx.tabs()
+ *   新标签页（不会自动跟随）：window.open/target=_blank 动作后引擎仍停在原页——先 ctx.tabs()
  *     （免费只读：列出当前 context 未关闭的页，返回 [{index,url,title,active}]，index 0-based）
  *     再 ctx.switchTab({index|urlContains|titleContains})（子串大小写不敏感、多条件 AND）。
  *     必须恰好匹配 1 个：0/多 = 结构化 config_error（reason 列出当前 tabs，不回退随便选）；
@@ -216,16 +216,16 @@ ${playbook}
  *   step 内的 command 闭集不单独计步：一个 step 的动作循环上限 8（子目标动作预算）
  *   用满：budget_exceeded（status=partial、verified=false、exit 0）
  *
- * 稳定门（S2）：meta.policy.settle 缺省开启（{quiet_ms:400, timeout_ms:5000}）——引擎每次抽池前
+ * 稳定门：meta.policy.settle 缺省开启（{quiet_ms:400, timeout_ms:5000}）——引擎每次抽池前
  *   只在页面有 DOM 突变时等到静默（已静默 0 等待），等待进 step_traces[i].state.settleMs；
  *   写 "off" 关闭。
  *
- * 运行节奏（B1）：meta.pace.between_steps_ms 是**最小步间距**（start-to-start ≥ gap）——
+ * 运行节奏：meta.pace.between_steps_ms 是**最小步间距**（start-to-start ≥ gap）——
  *   相邻两次引擎单元开始时刻至少隔 gap 毫秒，上一步耗时长则本步不补等，首个单元之前不等；
  *   between_actions_ms 是同一子目标内两次动作之间的等待。优先级 explicit > meta.pace > env
  *   （AMBERFLOW_STEP_DELAY_MS / AMBERFLOW_ACTION_DELAY_MS）> 0；非默认时结果带 pace.sources。
  *
- * 决策状态（S5，实验档，两项缺省都 off = 行为不变）：
+ * 决策状态（实验档，两项缺省都 off = 行为不变）：
  *   meta.policy.decision_state: { gate: "stable_only", context: "delta" }
  *   - gate="stable_only"：模型 ask 之前先等页面静默；池指纹（ask 池结构 hash）与该池结构下
  *     上一次真 ask 相同时不再敲模型——题面一字不差直接复用答复；仅结构相同则上次选择仍可行动
@@ -266,21 +266,21 @@ export async function flow(ctx) {
   // });
   // if (!r.ok) ctx.fail(r.stopCode ?? "step_failed", r.reason);
 
-  // 完成信号按可见文本断言（innerText-only 的按钮/面板，r8 Traffic 场景）：
+  // 完成信号按可见文本断言（innerText-only 的按钮/面板，实测 Traffic 场景）：
   // const t = await ctx.step("打开 Traffic 视图", {
   //   act: ctx.hint("Traffic"),
   //   done: ctx.judge.existsText("#traffic-panel", "Traffic"),   // 存在文本含 Traffic 的元素
   // });
   // if (!t.ok) ctx.fail(t.stopCode ?? "step_failed", t.reason);
 
-  // hover 原语（S4）：只把指针移到目标上，展开 :hover 菜单/图层面板（不点击、不导航）。
+  // hover 原语：只把指针移到目标上，展开 :hover 菜单/图层面板（不点击、不导航）。
   // const layer = await ctx.step("展开图层面板", {
   //   act: [ctx.command("hover", "[data-test=layers]")],
   //   done: ctx.judge.exists("#layer-panel", { visible: true }),   // 动作后才可见的证据
   // });
   // if (!layer.ok) ctx.fail(layer.stopCode ?? "step_failed", layer.reason);
   //
-  // 瞬态弹层/SPA 重渲染（S4，opt-in）：staleRetry 在点前节点被替换时重抽池→重解析同一目标→重试（≤2 次）；
+  // 瞬态弹层/SPA 重渲染（opt-in）：staleRetry 在点前节点被替换时重抽池→重解析同一目标→重试（≤2 次）；
   // force 跳过 actionability（只用于已确认的动画/瞬态遮挡，可能点到被遮挡目标）。
   // 重水合 SPA（缺省自动）：act hint 落空 + 页面未静默（settle 超时）时延迟重扫一次（等 2s 重抽池）；
   // 首选仍是 act 前 ctx.waitForTarget("input[name=q]", { timeoutMs: 8000 }) 正锚。
@@ -298,7 +298,7 @@ export async function flow(ctx) {
   //   done: ctx.judge.url("search"),  // ← 换成动作后才会成立的信号
   // });
 
-  // 产出守卫（task-21/D-2·硬要求）：数据类任务**必须**声明产出下限——产出不足 =
+  // 产出守卫（硬要求）：数据类任务**必须**声明产出下限——产出不足 =
   // 结构化失败（ctx.fail），绝不以「ok:true 但 0 条数据」交差（审核报告 D-2：PASSED+0
   // 数据是最危险的假绿形态）。dry 面 extract 恒 []，守卫只在真跑生效——apps check 不受影响。
   // const dry = ctx.runtime.dry;
@@ -392,7 +392,7 @@ async function appsNew(args: string[], ctx: CliContext): Promise<number> {
     say(ctx, `✓ 已生成 ${file}（flow 脚本）`);
     say(ctx, "  这是**可跑**的骨架（把入口页/目标/完成条件换成你的真实页面），先验证再改：");
     for (const n of next) say(ctx, `    ${n}`);
-    say(ctx, "  改流程就是改这个 app.mjs；没有 JSON 步骤文件，也没有 set-step。");
+    say(ctx, "  改流程就是改这个 app.mjs；没有 JSON 步骤文件，也没有 set-step。走查结果用 amber session export --record <轨迹> --id <本 id> --force 覆盖它。");
   }
   return 0;
 }

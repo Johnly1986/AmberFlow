@@ -12,14 +12,14 @@
 > 三层提示词系统（概述/工具/提示层）的设计出处见 `docs/PROMPT_SYSTEM.md`。
 
 ```text
-AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。
-什么时候用：在真实网站上跑可验证的流程（采集、提交、巡检、回归），并要求每步有结构化证据与完成裁决。
+AmberFlow 是决策引擎主驾的可验证流程引擎：你给目标与值，引擎选元素、执行、核对信号，卡住停驶交接；你把走查落成可重放的 app.mjs，完成只认信号。
+什么时候用：真实网站上要证据与完成裁决的流程（采集、提交、巡检、回归）。
 从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。
 ```
 
 ## 仓库是什么
 
-冻结计划的浏览器自动化中间件（TypeScript，Node ≥ 22.6）。计划由人给出，执行器逐步选元素、动作、检查可验证信号；模型只做选择/风险/完成票，不生成动作。应用只有一种格式：`$AMBERFLOW_HOME/apps/<id>/app.mjs` 的 `meta` + `flow(ctx)` 脚本。仓库不包含单元测试（唯一例外：DSH 桥 fake-engine 透传 harness，`integrations/dsh-bridge/test/`，`npm run bridge:test`，进程内 stdio 桩、不启浏览器/不联网）、复刻站、内置应用或真实站点冻结证据；离线夹具仅用于非门禁本地等价验证（`fixtures/engine/`：`verify:offline` 抽取面 + `verify:runtime:offline` 运行期 lane），不进 `npm run check`；验证由 `online/` 真实站点套件承担。
+决策引擎主驾的可验证浏览器流程引擎（TypeScript，Node ≥ 22.6）：计划由人给出，引擎逐步选元素、执行、核对信号；模型只做选择/风险/完成票，不生成动作。应用只有一种格式：`$AMBERFLOW_HOME/apps/<id>/app.mjs` 的 `meta` + `flow(ctx)` 脚本。仓库不包含单元测试（唯一例外：DSH 桥 fake-engine 透传 harness，`integrations/dsh-bridge/test/`，`npm run bridge:test`，进程内 stdio 桩、不启浏览器/不联网）、复刻站、内置应用或真实站点冻结证据；离线夹具仅用于非门禁本地等价验证（`fixtures/engine/`：`verify:offline` 抽取面 + `verify:runtime:offline` 运行期 lane），不进 `npm run check`；验证由 `online/` 真实站点套件承担。
 
 ## 命令
 
@@ -39,8 +39,8 @@ npm run test -- --tier deep          # 长流程
 npm run test -- --tier probe         # 风控/可达性探针，非门禁
 npm run test -- --case <id> --headful
 npm start -- --goal "..." --url ...    # 一次性目标：演示 → 计划 → 执行
-# ⚠ 在 checkout 目录里 `npx amber …` 会**挂住不返回**：本包的 bin 没链进 node_modules/.bin，
-# npx 会去解析远端同名包。就地可用的等价形式（下面每条 npx 行都适用）：
+# ⚠ 在 checkout 目录里 `npx amber …` 会**解析到远端同名包**（npm 上的 amber 是无关实现，表现为挂住/跑错程序）：
+# 本包的 bin 没链进 node_modules/.bin。就地可用的等价形式（下面每条 npx 行都适用）：
 #   node --experimental-strip-types src/cli/main.ts <命令> …     或全局 `npm link` 后用 `amber …`
 npx amber inspect --url <URL> --json   # 只读观察；写 done/act 之前先看这一页真的长什么样
 npx amber apps new <id> --url <URL>    # 生成 flow 骨架（$AMBERFLOW_HOME/apps/<id>/app.mjs）

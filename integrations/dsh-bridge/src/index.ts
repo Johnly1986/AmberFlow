@@ -459,7 +459,8 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_run`,
     description:
-      'Run one flow app end to end; declared end-state invariants decide pass/fail. Returns `status`, '
+      'Proof only: run one flow app end to end; declared end-state invariants decide pass/fail, a drive '
+      + 'that looked right is not a verdict. Returns `status`, '
       + '`verified`, failed steps and report paths. `max_steps` is a budget, not a step index; used up = '
       + '`budget_exceeded` (status=partial, verified=false). `dry` dry-runs without a browser; '
       + '`ablate`/`provider` are experiment-only overrides. A killed call writes `run-killed.json`; raise '
@@ -792,7 +793,8 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_app_check`,
     description:
-      'Validate a flow app offline: load `app.mjs` and dry-run its `flow(ctx)` call sequence. Checks '
+      'Offline gate before spending a run: validate a flow app — load `app.mjs`, dry-run its `flow(ctx)` '
+        + 'call sequence. Checks '
         + 'targets, signals, slots and commands without a browser; returns per-app problems with the script '
         + 'line when available. An empty list means the script loads and its call sequence is legal, not '
         + 'that page state will hold.',
@@ -842,8 +844,8 @@ export function apply(ctx: Context, config: Config): void {
   const inspectTool = defineTool({
     name: `${toolPrefix}_inspect`,
     description:
-      'Observe a live page read-only before writing a target hint: title, URL and verified hint '
-        + 'candidates. Returns elements with `hint_candidates`, AX-tree evidence and engine advisories. '
+      'Read-only probe before delegating: title, URL and verified hint candidates on a live page. '
+        + 'Returns elements with `hint_candidates`, AX-tree evidence and engine advisories. '
         + 'Element rows use the same ElementView contract as `*_session` `op:"observe"`; `ref` is a display '
         + 'anchor, not an act address, and the `hint_candidates` are the strings to copy: never invent CSS. '
         + '`structure_path` is diagnostic only, not a target. Starts its own one-shot session; use '
@@ -988,9 +990,10 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_app_create`,
     description:
-      'Create a flow app skeleton under the user scope via `amber apps new`; you then edit the '
-        + 'generated `app.mjs`. Returns the app id, path and current source. The skeleton is guidance only: '
-        + 'no step table, no JSON app format. '
+      'Create a blank flow app skeleton under the user scope via `amber apps new`; it does not import '
+        + 'a drive — export a session record with `amber session export` and edit that `app.mjs`. Returns '
+        + 'the app id, path and current source. The skeleton is guidance only: no step table, no JSON '
+        + 'app format. '
         + PLAN_PLAYBOOK_SHORT,
     parameters: {
       id: { type: 'string', required: true, description: 'Lowercase id; also the directory name.' },
@@ -1099,7 +1102,7 @@ export function apply(ctx: Context, config: Config): void {
     },
   }))
 
-  // ---------- `amberflow_session`（task-35 / Phase 3）：交互式试错 authoring 面 ----------
+  // ---------- `amberflow_session`（task-35 / Phase 3）：决策驾驶 + 停驶接管面 ----------
   // 纯增量：不改任何既有工具的参数/返回/描述；缺省不创建子进程（只有 open 才 spawn 一个
   // 常驻引擎子进程）。工具失败语义：引擎结构化失败原样透传且会话继续；只有会话不可用/桥故障
   // 才是 {ok:false, code} 的工具级错误（见 iterations/interactive-session/phase3-design.md §5）。
@@ -1113,15 +1116,15 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'State-preserving authoring session on one page. `open` returns `session_id`; then '
-        + '`observe`/`act`/`goto`/`read`/`extract`/`signal`/`wait_for`/`snapshot`/`tab`; `close` ends. '
-        + 'Calls do not re-navigate, so SPA state survives. Use it to try a step or debug one; '
-        + '`*_run` is completion truth, this tool never judges completion. `observe` returns verified '
-        + 'hint candidates; `act` needs explicit `value`. Errors return `{ok:false,code,reason}` and '
-        + 'keep it alive; sessions expire after idle TTL. `drive` runs the pilot in this page (same '
-        + 'browser, no re-navigation); evidence carries `pilot:true`/`attached:true`, never a verdict. '
-        + '`drive` with an open handoff returns `code:"handoff_open"`, `reused:true`, `handoff_open`, '
-        + '`goal_ignored?` — use `drive_command` or a new session.',
+      'Decision plane drives; `drive` is the default walkthrough (one-line goal, handoff on stop). '
+        + '`observe`/`act` take over after a handoff (or with no decision source) — never hand-drive the flow. '
+        + '`open` returns `session_id`; then `drive`/`drive_command`/`observe`/`act`/`goto`/`read`/'
+        + '`extract`/`signal`/`wait_for`/`snapshot`/`tab`; `close` ends. No re-navigation; SPA state '
+        + 'survives. `*_run` is completion truth; this tool never judges completion. `observe` '
+        + 'returns verified hint candidates; `act` needs explicit `value`. Errors return '
+        + '`{ok:false,code,reason}`; idle sessions expire. `drive` evidence carries `pilot:true`/'
+        + '`attached:true`, never a verdict. `drive` with an open handoff returns `code:"handoff_open"`, '
+        + '`reused:true`, `handoff_open`, `goal_ignored?` — use `drive_command` or a new session.',
     parameters: {
       op: {
         type: 'string', required: true,
@@ -1174,6 +1177,13 @@ export function apply(ctx: Context, config: Config): void {
           + 'settled, wait 2 s, re-extract and re-resolve the same hint at most once, with no model vote. '
           + 'Reports `resolved_via:"rehydrate-rescan"` on hit; otherwise keeps the original stop code. Prefer '
           + '`wait_for` anchoring when authoring.',
+      },
+      post: {
+        type: 'boolean',
+        description: 'act: opt-in post-action readback inside `after` (default false = the legacy `after` shape '
+          + 'unchanged). True adds `settled` (click/check only), `region_text` (main frame, ≤450 chars) and up to '
+          + '5 `admitted` rows `{label, hint}` (hint is copyable; `ref` never is), and caps `title` at 200 chars. '
+          + 'A non-boolean value is `config_error` before the action runs.',
       },
       value: {
         oneOf: [

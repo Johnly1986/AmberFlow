@@ -51,7 +51,7 @@ import { takeHintMatchOthers } from "../engine/rules.ts";
 import { DEFAULT_SETTLE } from "../engine/settle.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormalization } from "../engine/host-envelope.ts";
 
-import { actAmbiguity, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
+import { actAmbiguity, actPostProblem, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
 import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
@@ -382,7 +382,7 @@ export class SessionRuntime {
       case "open": return this.doOpen(req);
       case "goto": return this.doGoto(req);
       case "observe": return this.doObserve(req);
-      case "act": return this.doAct(req);
+      case "act": return actPostProblem(req) ?? this.doAct(req);
       case "read": return doRead(this.ctx(), req);
       case "extract": return this.doExtract(req);
       case "waitFor": return doWaitFor(this.ctx(), (l) => this.log(l), req);
@@ -732,7 +732,7 @@ export class SessionRuntime {
       // E1-c：`#id` 直查兜底命中的解析通道证据（additive；其余路径键集不变）。
       ...(out.resolved_via === undefined ? {} : { resolved_via: out.resolved_via }),
       ...missDiagnosticsResponse(out.diagnostics), ...amb,
-      ...(await observeAfter(this.ctx(), req)),
+      ...(await observeAfter(this.ctx(), req, { clickSettled: out.click_settled, page: () => this.page() })),
     };
   }
 

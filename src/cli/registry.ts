@@ -25,7 +25,7 @@ export interface CommandSpec {
   related: string[];
 }
 
-export const GLOBAL_USAGE = `AmberFlow — 冻结计划的浏览器自动化
+export const GLOBAL_USAGE = `AmberFlow — 决策引擎主驾的可验证流程引擎
 
 ${OVERVIEW_TEXT}
 
@@ -40,7 +40,7 @@ ${OVERVIEW_TEXT}
   plan      创建 / 编辑 / 校验计划${whenFor("plan")}
   apps      列出 / 查看 / 校验应用${whenFor("apps")}
   inspect   只读观察页面元素与候选 hint${whenFor("inspect")}
-  session   交互式试错会话：操作一步→立即回读${whenFor("session")}
+  session   决策驾驶 / 停驶接管会话${whenFor("session")}
   doctor    环境、配置、决策源体检${whenFor("doctor")}
   config    查看 / 修改机器配置${whenFor("config")}
   model     本地决策模型状态与安装${whenFor("model")}
@@ -259,13 +259,13 @@ amber apps remove <应用> [--yes] [--force]`,
   },
   {
     name: "session",
-    summary: "交互式试错会话：操作一步→立即回读（authoring 面，不判完成）",
+    summary: "决策驾驶 + 停驶接管会话（drive / observe / act，不判完成）",
     when: whenOf("session"),
     flow: [
-      "amber session --url <入口页> 起会话；stdin 逐行发 JSON 请求（Windows 用 --input 文件）",
-      "先 observe 拿 hint_candidates（跨帧同名时含 `frame:` 候选），再 act；act 后用 read/extract/signal 回读事实",
+      "amber session --url <入口页> --record <轨迹文件> 起会话（要导出骨架就必须开 --record）；stdin 逐行发 JSON 请求（Windows 用 --input 文件）",
+      "先发 {\"type\":\"drive\",\"goal\":\"<一句话>\",\"max_steps\":N} 让决策引擎驾驶；停驶交接后按 handoff 建议 observe/act 补步，再 driveCommand resume（换题面 redirect，收尾 finish/abort）",
       "open 响应若带 code:\"navigation_flapping\" = 客户端 URL flap（healed 标自愈结果；建议改用编码标题 URL 直开，见 docs「导航 flap」节）",
-      "试通后 --record 存动作轨迹；export 生成 app.mjs 骨架后再进 apps check → run",
+      "走通后 amber session export --record <轨迹文件> --id <appId> 生成 app.mjs 骨架（只出骨架，不归纳 done；--force 覆盖同名），再进 apps check → run",
     ],
     usage: `amber session [--url <入口页>] [--host HOST]... [--hosts h1,h2]
               [--headful] [--window maximized|fullscreen] [--input <请求文件>] [--out <目录>]
@@ -303,7 +303,7 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
       "--allow-unresolved         归纳不出 done 时仍写 draft（缺省失败，避免 TODO 骨架静默流进落地率）",
       "--final-signal <JSON>      走查声明的终局信号，映射成 meta.invariants[0]；缺省 = draft",
       "--states-dir <目录>        --induce 的快照目录（缺省 <record 所在目录>/states）",
-      "协议：stdin 每行 {\"type\":\"open|observe|act|read|extract|waitFor|signal|snapshot|mark|close\",...}；stdout 每行一个 JSON 响应",
+      "协议：stdin 每行 {\"type\":\"open|drive|driveCommand|observe|act|read|extract|waitFor|signal|snapshot|mark|close\",...}；stdout 每行一个 JSON 响应",
     ],
     related: ["inspect", "apps", "run"],
   },

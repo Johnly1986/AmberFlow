@@ -11,8 +11,13 @@ import { signalProblemText, validateSignalSpec } from "../engine/signals.ts";
 import { takeHintMatchOthers } from "../engine/rules.ts";
 import { HINT_CLOSED_SET_TEXT } from "../engine/grammar-prompt.ts";
 import { countAnyFrame, rowStatsAnyFrame, type PageLike } from "../engine/extraction.ts";
+import { pageText } from "../engine/state-text.ts";
+import { clipText } from "../support/text.ts";
+import { SESSION_EVIDENCE_CAP_TABLE } from "../support/session-contract.ts";
 import { sleepMs } from "../support/sleep.ts";
 import type { ActionabilityDetail, ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
+import type { ClickSettleEvidence } from "../engine/executor-actionability.ts";
+import type { ObserveElement } from "../engine/observe.ts";
 import type { HintShapeProblem } from "../engine/hint.ts";
 import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { Ctx } from "./ctx.ts";
@@ -174,17 +179,104 @@ export async function failureScreenshot(outDir: string, log: (line: string) => v
   }
 }
 
+/**
+ * act 请求的可选后置回读开关（`post`，缺省 false）。
+ *
+ * 非法值（非 boolean）= 结构化 `config_error`，与 `onAmbiguous` 同一纪律：不静默取缺省。
+ * 调用方必须在**动作执行前**调用它——回执阶段才发现参数错会变成"先点再报错"。
+ */
+export function actPostProblem(req: Record<string, unknown>): Record<string, unknown> | null {
+  const raw = req["post"];
+  if (raw === undefined || typeof raw === "boolean") return null;
+  return { ok: false, code: "config_error", reason: `act.post must be a boolean (got ${JSON.stringify(raw)})` };
+}
+
+/** `after` 块的 cap 与形状（唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after`）。 */
+const AFTER_CAPS = SESSION_EVIDENCE_CAP_TABLE.after;
+/** region_text 取文上限：证据不能把一行回执拖挂（与会话标题读取同口径）。 */
+const REGION_TEXT_READ_MS = 2_000;
+
+/** `settled` 只回执行器已算出的三键事实；没有该事实 = 缺键（不补默认值）。 */
+function settledFact(settled: ClickSettleEvidence | undefined): Record<string, unknown> | undefined {
+  return settled === undefined
+    ? undefined
+    : { settled: settled.settled === true, waited_ms: settled.waited_ms, mutations: settled.mutations };
+}
+
+/**
+ * 主 frame 正文（`region_text`）：复用决策面的 `pageText` 取文。
+ *
+ * `head=295 + "\n...\n"(5) + tail=150` = 450，恰是 cap；长页保留头尾两端而不是只切头。
+ * 读不到/超时 = 缺键：这是 additive 证据，绝不改动作事实。
+ */
+async function regionTextOf(page: (() => Promise<PageLike>) | undefined): Promise<string | undefined> {
+  if (page === undefined) return undefined;
+  try {
+    const text = String(await Promise.race([
+      pageText(await page(), 295, 150),
+      new Promise<string>((resolve) => setTimeout(() => resolve(""), REGION_TEXT_READ_MS)),
+    ])).trim();
+    return text === "" ? undefined : clipText(text, AFTER_CAPS.regionTextMaxChars);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 本次回读的元素投影 → `admitted`（≤5 条 `{label, hint}`）。
+ *
+ * `hint` 取该行**已自证唯一命中**的 hint 候选（`suggestHints` 的同一份），不在候选里的行
+ * 不入选——宁可少给一条，也不给一个照抄会落空的地址。`ref` 永不作动作地址，故不出现。
+ */
+function admittedFacts(elements: readonly ObserveElement[]): Array<{ label: string; hint: string }> | undefined {
+  const rows: Array<{ label: string; hint: string }> = [];
+  for (const e of elements) {
+    if (rows.length >= AFTER_CAPS.admittedMaxItems) break;
+    if (e.admitted !== true) continue;
+    const hint = (e.hint_candidates ?? []).find((h) => typeof h === "string" && h.trim() !== "");
+    if (hint === undefined) continue;
+    const label = String(e.label ?? e.text ?? "").trim();
+    if (label === "") continue;
+    rows.push({
+      label: clipText(label, AFTER_CAPS.admittedLabelMaxChars),
+      hint: clipText(hint, AFTER_CAPS.admittedHintMaxChars),
+    });
+  }
+  return rows.length === 0 ? undefined : rows;
+}
+
+/** `observeAfter` 的引擎侧可选事实（缺省 = 只回既有四键，形状逐字节不变）。 */
+export interface AfterEvidenceOptions {
+  /** 执行器已算出的点击后稳定门（仅 click/check 有）；没有 = `settled` 缺键。 */
+  clickSettled?: ClickSettleEvidence;
+  /** 主 frame 取文（`region_text`）；缺省 = 不取该键。 */
+  page?: () => Promise<PageLike>;
+}
+
 /** 动作后的有界回读（缺省开）：只给 counts/url/title，不返回元素明细（明细请显式 observe）。 */
-export async function observeAfter(ctx: Ctx, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+export async function observeAfter(
+  ctx: Ctx, req: Record<string, unknown>, opts: AfterEvidenceOptions = {},
+): Promise<Record<string, unknown>> {
   if (req["observeAfter"] === false) return {};
+  // post 缺省/false：旧键集与旧值逐字节不变（title 的 cap 也只在 post:true 生效）。
+  const post = req["post"] === true;
   try {
     const result = await ctx.observe({ max: 40 });
+    const title = post && result.title !== undefined
+      ? clipText(result.title, AFTER_CAPS.titleMaxChars)
+      : result.title;
+    const settled = post ? settledFact(opts.clickSettled) : undefined;
+    const regionText = post ? await regionTextOf(opts.page) : undefined;
+    const admitted = post && Array.isArray(result.elements) ? admittedFacts(result.elements) : undefined;
     return {
       after: {
         url: result.url,
         counts: result.counts,
         truncated: result.truncated,
-        ...(result.title === undefined ? {} : { title: result.title }),
+        ...(title === undefined ? {} : { title }),
+        ...(settled === undefined ? {} : { settled }),
+        ...(regionText === undefined ? {} : { region_text: regionText }),
+        ...(admitted === undefined ? {} : { admitted }),
       },
     };
   } catch {

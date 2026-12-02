@@ -56,9 +56,9 @@ export function detectCliInvocation(env: NodeJS.ProcessEnv = process.env): CliIn
 
 /** 没 link 时现在就能用的写法（顺序 = 推荐顺序）。`…` 是参数占位。 */
 export const INVOKE_FALLBACKS: readonly string[] = [
-  "npx amber …",
-  "npm run amber -- …",
+  "node --experimental-strip-types src/cli/main.ts …",
   "npm run cli -- …",
+  "npm run amber -- …",
 ];
 
 /** 一行可抄的补救：`npm link`（只需一次，之后裸 `amber` 就能用）。 */

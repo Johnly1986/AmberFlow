@@ -306,8 +306,8 @@ async function home(ctx: CliContext): Promise<number> {
   }
   if (apps.length > shown.length) say(ctx, `  … 还有 ${apps.length - shown.length} 个，运行 amber apps list 查看。`);
   say(ctx, "");
-  say(ctx, "规划新流程（高效规划六步法 v2.1 全文见 apps new 骨架注释）：");
-  say(ctx, "  ① amber inspect 先看再写 → ② 全流程走查（探针链 / plan check --probe）→ ③ 规划应用（slots + done 清单）");
+  say(ctx, "规划新流程（高效规划六步法 v2.2 全文见 apps new 骨架注释）：");
+  say(ctx, "  ① amber inspect 先看 → ② amber session --record <轨迹> + drive 委托驾驶（停驶接管）→ ③ export 还原骨架 + slots/done 清单");
   say(ctx, "  ④ amber apps check <id> --slot k=v 离线分支校验 + 信号 lint → ⑤ amber run <id> --trace 真跑留证 → ⑥ 失败取证判别");
   say(ctx, "");
   say(ctx, "下一步：");

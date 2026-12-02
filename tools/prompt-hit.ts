@@ -306,7 +306,7 @@ if (docText.includes("title、href 等不在池字段模型里")) {
 // 引擎引导的六步法/失败速查同样逐字进文档——「引擎告诉 Agent 怎么规划」的文案不许手抄。
 
 if (!docText.includes(PLAN_PLAYBOOK_TEXT)) {
-  problems.push("doc: docs/APP_SCRIPT_AUTHORING.md 未包含高效规划六步法 v2.1（PLAN_PLAYBOOK_TEXT）——从 planning-playbook.ts 逐字复制");
+  problems.push("doc: docs/APP_SCRIPT_AUTHORING.md 未包含高效规划六步法 v2.2（PLAN_PLAYBOOK_TEXT）——从 planning-playbook.ts 逐字复制");
 }
 if (!docText.includes(FAILURE_SIGNS_TEXT)) {
   problems.push("doc: docs/APP_SCRIPT_AUTHORING.md 未包含失败特征速查（FAILURE_SIGNS_TEXT）——从 planning-playbook.ts 逐字复制");
@@ -994,9 +994,9 @@ const BRIDGE_DESC_MAX_CHARS = 800;
     }
     }
   });
-  // 基线 102 条（桥面盘点值）：数量漂移只 warn——桥面新增工具描述是正常演进，重审长度预算后
-  // 同步本基线（P3-3 四个参数描述 + W-INTENT-1a 的 drive.intent + drive.row_facts；全部 < 800）。
-  const BRIDGE_DESC_BASELINE = 102;
+  // 基线 104 条（桥面盘点值）：数量漂移只 warn——桥面新增工具描述是正常演进，重审长度预算后
+  // 同步本基线（P3-3 四个参数描述 + W-INTENT-1a 的 drive.intent + drive.row_facts + 会话 act 的 post；全部 < 800）。
+  const BRIDGE_DESC_BASELINE = 104;
   if (descriptions.length !== BRIDGE_DESC_BASELINE) {
     bridgeWarnings.push(`bridge_desc: description 数量 ${descriptions.length}/${BRIDGE_DESC_BASELINE} 与基线不同——新增/删除桥面描述需重审长度预算`);
   }

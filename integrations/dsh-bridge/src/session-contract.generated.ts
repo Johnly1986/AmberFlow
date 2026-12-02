@@ -155,6 +155,21 @@ export const BRIDGE_HANDOFF_CAPS = {
   weakPickPickedByMaxChars: 20,
 } as const;
 
+/** after 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_AFTER_FIELDS = ["url", "counts", "truncated", "title", "settled", "region_text", "admitted"] as const;
+
+/** after 证据块 settledFields 的闭集。 */
+export const BRIDGE_EVIDENCE_AFTER_SETTLEDFIELDS = ["settled", "waited_ms", "mutations"] as const;
+
+/** after 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_AFTER_FIELDS）。 */
+export const BRIDGE_EVIDENCE_AFTER_CAPS = {
+  titleMaxChars: 200,
+  regionTextMaxChars: 450,
+  admittedMaxItems: 5,
+  admittedLabelMaxChars: 40,
+  admittedHintMaxChars: 200,
+} as const;
+
 /** consult 证据块白名单（引擎给了才出现）。 */
 export const BRIDGE_EVIDENCE_CONSULT_FIELDS = ["id", "kind", "question_digest", "answer_set", "deadline_ms", "evidence"] as const;
 

@@ -11,10 +11,10 @@
  *   ⑥ 文档快速路径（docs/APP_SCRIPT_AUTHORING.md 逐字嵌入，prompt-hit 第 6 层校验）。
  *
  * 蒸馏自双代理实测（93 min 任务分解：纯执行 4%、取证 26%、迭代改版 16%——
- * 本 playbook 压的就是那 42% 的规划期信息获取成本）。v2.1（六步、走查先行）并入 12 轮
+ * 本 playbook 压的就是那 42% 的规划期信息获取成本）。v2.2（六步、决策驾驶优先）并入 12 轮
  * 真站实测的结论：骨架正确但覆盖不全，最贵的返工全部发生在「静态看页面 → 直接写正式
- * 应用」的缺口里——②走查先行就是补这个缺口（走查工具与产出物详见
- * docs/APP_SCRIPT_AUTHORING.md「走查先行」节）。
+ * 应用」的缺口里——②委托驾驶就是补这个缺口（走查工具与产出物详见
+ * docs/APP_SCRIPT_AUTHORING.md「决策驾驶优先」节）。
  *
  * 数字单源 = `src/support/tuning.ts`：③ 的候选窗口容量从 `POOL_CAP_ELEMENTS` /
  * `WIDE_SCAN_POOL_ELEMENTS` 渲染（同一纪律见 `grammar-prompt.ts` 的 `CANDIDATE_WINDOW_TEXT`）。
@@ -23,24 +23,28 @@
 
 import { POOL_CAP_ELEMENTS, WIDE_SCAN_POOL_ELEMENTS } from "../support/tuning.ts";
 
-/** 六步法 v2.1 全文（文档逐字嵌入 + apps new 骨架注释逐字插入，prompt-hit 校验）。 */
-export const PLAN_PLAYBOOK_TEXT = `高效规划六步法 v2.1（走查先行）
-目标：先用引擎按真实步序走通一遍，再写正式应用；禁止先写完整应用再反复修。
-① inspect 先看：\`amber inspect --url <页> --json\`。hint_candidates 有候选就照抄；核对目标 op 在 \`amber schema ctx --topic commands\` 能力面内，且词面真的在池里（probe/DOM 命中 ≠ hint 可命中）。
-② 全流程走查：四选一——探针链（每步 1 步微型应用 arrive+read，30 秒判定可达/登录/风控/数据在 DOM）、plan 面草稿（plan new → plan add --signal → plan check --probe → plan run）、walk 模式（\`amber run <id> --walk\`：同页不重导航、SPA 状态跨步保持，跨页仍导航）。模型驾驶走查（\`amber session\` 的 drive 系列 op：决策模型逐步投票驾驶 + 停因交接 Agent 兜底，规则档先行零模型）；走通后 \`amber session export --record\` 还原 app.mjs 骨架，只出骨架不归纳 done。必须带出五样：能力墙（哪步走不通、停因是什么）、产品事实（真实文案/控件/URL 规律）、提槽清单（随任务变化的值 → meta.slots）、done 素材（动作前后页面形态）、绕行决策（换入口/来源/控件族；不绕反爬，早停）。
-③ 规划应用：done 四形态——正向锚（url_*/css_*）、否定配 exists（裸 not 在空池或重渲染瞬间会空洞成立，必须配 exists）、多动作后判（第一击是中间态，不算完成）、状态前进自检（信号随页面真前进，不是恒真）。值只认 slot（缺值如实 needs_value，不猜）；虚拟列表按视口采样，长流程分块，多源双腿互核。候选窗口有界：每步 ${POOL_CAP_ELEMENTS}（宽扫 ${WIDE_SCAN_POOL_ELEMENTS}），按当前视口分桶；要穷举用 ctx.scrollList/ctx.expand 分块（各计 1 步，expand 内点击不占预算；范围控件用 ctx.setRange），引擎不自动滚动；hint 用完整 label（≤200）匹配，aria-label 是 label 别名；回退主内容优先排序在 meta.policy 写 candidate_priority:"main-first"。
-④ 落地应用：单段/单城 + slots，1 步 flow；早停守卫（凭据/验证不可得，或命中反爬风控 → ctx.fail("blocked:…")）+ meta.policy.done_timeout_ms；\`amber apps check <id> --slot k=v\` 离线验分支，改掉两条信号 lint（裸 not / any 含 not(exists)）再进 ⑤。
-⑤ 真跑留证：\`amber run <id> --trace\`。失败先看 stopCode/reason（reason 自带池快照判别与决策源降级原因）；再看 executed/changed、skipped_actions、done_preheld——done=true 但零执行时先查跳过原因，别把「信号本来就成立」当成动作推进；被 kill 时看 run-killed.json 部分证据。
-⑥ 失败取证：最小探针先区分引擎缺陷/产品事实/任务口径——A/B（单变量重跑）、对照（--provider 换源或 rules-only）、双腿取数（数据腿核产品事实）；判别不了就上报，不靠反复重跑收敛。`;
+/** 六步法 v2.2 全文（文档逐字嵌入 + apps new 骨架注释逐字插入，prompt-hit 校验）。 */
+export const PLAN_PLAYBOOK_TEXT = `高效规划六步法 v2.2（决策驾驶优先）
+前提：驾驶权在引擎，证明权在信号，产出是 app.mjs。
+① inspect 先看：\`amber inspect --url <页> --json\`；hint_candidates 有候选就照抄，核对 op 能力面与词面在池（probe/DOM 命中 ≠ hint 可命中）。
+② 委托驾驶（三步）：
+a) 起会话并记轨迹：\`amber session --url <入口页> --record <轨迹文件>\`（要导出骨架就必须在 open 时加 --record）。
+b) 驾驶：stdin 发 \`{"type":"drive","goal":"<一句话>","max_steps":N}\`（桥：\`amberflow_session\` 的 \`op:"drive"\`）；决策源可用性看 \`amberflow_status\` 的 decision/ask probe，CLI 看 \`amber doctor\` 的决策源行。停驶按 handoff 解锁：先 observe/act 补步 → 再 resume 带 hint/value；换题面用 redirect，收尾 finish/abort；只有决策源不可用或必须真人验证才降级纯手工。
+c) 落资产：\`amber session export --record <轨迹文件> --id <appId>\`（只出骨架，不归纳 done；--force 覆盖 apps new 的同名骨架），再进 ③。
+探针链/plan/walk 仅作单步取证或决策源不可用时的替代走查。带出五样：能力墙（卡在哪）、产品事实、提槽清单（值→slots）、done 素材、绕行决策（换入口/来源）。
+③ 规划应用：done 四形态——正向锚、否定配 exists、多动作后判、状态前进自检；值只认 slot（缺值如实 needs_value）；候选窗口每步 ${POOL_CAP_ELEMENTS}（宽扫 ${WIDE_SCAN_POOL_ELEMENTS}）；长列表用 ctx.scrollList/ctx.expand（各计 1 步），范围控件用 ctx.setRange；hint 用完整 label（≤200）。
+④ 落地应用：单段/单城 + slots，1 步 flow；早停守卫（ctx.fail("blocked:…")）+ meta.policy.done_timeout_ms；\`amber apps check <id> --slot k=v\`，改掉裸 not / any 含 not(exists)。
+⑤ 真跑留证：\`amber run <id> --trace\`；失败先看 stopCode/reason，再看 executed/changed、skipped_actions、done_preheld。
+⑥ 失败取证：探针先分引擎缺陷/产品事实/任务口径（A/B、对照、双腿）；判别不了就上报。`;
 
 /** 压缩版（桥 `_app_create` 工具描述用；生成物逐字分发，工具描述不能太长）。 */
-export const PLAN_PLAYBOOK_SHORT = `高效规划六步法 v2.1（走查先行）。
-① inspect 先看：\`amber inspect --url <页> --json\`，hint_candidates 有候选就照抄，并核对 op 能力面与词面在池。
-② 全流程走查：按真实步序走通，带出能力墙/产品事实/提槽清单/done 素材/绕行决策。
-③ 规划应用：slots + done 正向锚、否定配 exists、多动作后判、状态前进自检。
-④ \`amber apps check <id> --slot k=v\` 离线验分支，改掉裸 not / any 含 not(exists) 两条 lint。
+export const PLAN_PLAYBOOK_SHORT = `高效规划六步法 v2.2（决策驾驶优先）。
+① inspect 先看：hint_candidates 照抄，核对 op 与词面在池。
+② 委托驾驶：开会话加 --record → 发 \`drive\` 驾驶 → 停驶 observe/act 补步再 resume → \`session export --record <轨迹> --id <app>\` 还原骨架（只出骨架）；决策源不可用才纯手工。
+③ 规划应用：done 正向锚、否定配 exists、多动作后判、状态前进自检；值只认 slot。
+④ \`amber apps check <id> --slot k=v\` 离线验分支，改掉裸 not / any 含 not(exists)。
 ⑤ \`amber run <id> --trace\` 真跑，失败先看 stopCode/reason。
-⑥ 失败取证：分清引擎缺陷/产品事实/任务口径（A/B、对照、双腿），判别不了就上报。`;
+⑥ 失败取证：分引擎缺陷/产品事实/任务口径，判别不了就上报。`;
 
 /**
  * 失败特征速查（**通用风控判定，只判不绕反爬风控**：判定 + 早停，不含任何绕反爬手段；验证环节可代过）。
@@ -64,11 +68,15 @@ export function poolNearEmpty(poolCount: number, interactiveOnPage: number): boo
  */
 export function nextForInspect(poolCount: number, interactiveOnPage: number, url: string): string[] {
   if (!poolNearEmpty(poolCount, interactiveOnPage)) {
-    return [`amber run --goal "<目标>" --url ${url}`, "amber doctor"];
+    return [
+      `amber run --goal "<目标>" --url ${url}   # 单次执行`,
+      "走查先用 amber session --record + drive，export 还原骨架（六步法②）",
+      "amber doctor",
+    ];
   }
   return [
     `amber inspect --url ${url} --wide --pool   # 宽扫：含启发式伪按钮的真实 label（heuristic 标记可辨）`,
-    "走查先行（六步法②）：1 步探针（arrive + read）验证可达/登录与验证可处理/无风控拦截/数据在 DOM，按真实步序走通再写正式应用",
+    "六步法②（委托驾驶）：决策源可用先用 drive，停驶按 handoff 解锁；不可用才用单步探针（arrive + read）验证可达/登录与验证可处理/无风控拦截/数据在 DOM",
     "probe/DOM 命中 ≠ hint 可命中；反爬风控/登录墙等失败特征与早停/代过配方见 docs/APP_SCRIPT_AUTHORING.md 快速路径",
   ];
 }
@@ -80,8 +88,8 @@ export function nextForInspect(poolCount: number, interactiveOnPage: number, url
  * （prompt-hit coverage 组断言）——新增停因要么给 next，要么显式豁免。
  */
 export const STOP_NEXT: Readonly<Record<string, string>> = {
-  max_steps: "预算用尽：先看 trace 各步的 stopCode/reason 找第一个失败；多数是目标不可分辨或页面未变——按六步法② 用单步探针把该步走通",
-  budget_exceeded: "ctx.step 预算用满（status=partial、verified=false）：调高 --max-steps，或按六步法② 走查收窄流程（分块/找等价路径）",
+  max_steps: "预算用尽：先看 trace 各步的 stopCode/reason 找第一个失败；多数是目标不可分辨或页面未变——按六步法② 先用 drive 把该步走通，不可用再单步探针",
+  budget_exceeded: "ctx.step 预算用满（status=partial、verified=false）：调高 --max-steps，或按六步法② 用 drive 走查收窄流程（分块/找等价路径）",
   arrive_signal_not_held: "导航完成但 done 信号未成立：确认「动作前不成立、动作后成立」；重 JS SPA 先 inspect --wide --pool 或运行时取证",
   done_not_held: "命令闭集已走完但 done 未成立：检查 done 信号是否真的会在动作后成立",
   low_confidence: "决策低置信：看 trace.decisions 与候选 label；有稳定句柄（id / data-test / 唯一 label）就写 act hint 收窄（六形状见 docs/APP_SCRIPT_AUTHORING.md）",

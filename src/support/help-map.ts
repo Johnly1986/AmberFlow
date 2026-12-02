@@ -14,8 +14,8 @@
  */
 
 /** 概述全文（≤400 字符；三段式：引擎是什么 / 什么时候用 / 从哪开始）。 */
-export const OVERVIEW_TEXT = `AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。
-什么时候用：在真实网站上跑可验证的流程（采集、提交、巡检、回归），并要求每步有结构化证据与完成裁决。
+export const OVERVIEW_TEXT = `AmberFlow 是决策引擎主驾的可验证流程引擎：你给目标与值，引擎选元素、执行、核对信号，卡住停驶交接；你把走查落成可重放的 app.mjs，完成只认信号。
+什么时候用：真实网站上要证据与完成裁决的流程（采集、提交、巡检、回归）。
 从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。`;
 
 /** 概述层与工具层的桥梁：每个 CLI 命令一行"何时用"（每条 ≤40 字符）。 */
@@ -30,7 +30,7 @@ export const WHEN_TO_USE: readonly WhenToUse[] = [
   { cmd: "plan", when: "想把计划写成文件再执行（一次性目标除外）" },
   { cmd: "apps", when: "创建、查看、离线校验一个应用" },
   { cmd: "inspect", when: "写流程前先只读看一眼真实页面" },
-  { cmd: "session", when: "要边点边看、一步一读地试错时" },
+  { cmd: "session", when: "想先让决策引擎走通时；停驶后接管，不可用再降级" },
   { cmd: "schema", when: "无源码时查引擎语义契约" },
   { cmd: "doctor", when: "环境、浏览器、决策源有问题先体检" },
   { cmd: "config", when: "查看或修改机器/项目配置" },
@@ -48,6 +48,7 @@ export interface HomeNext {
 export const HOME_NEXT: readonly HomeNext[] = [
   { cmd: "test", args: "--tier smoke", why: "跑一轮真实站点可达性" },
   { cmd: "run", args: '--goal "把条目加入清单" --url <页面>', why: "直接跑一条一次性目标" },
+  { cmd: "session", args: "--url <页面>", why: "起决策驾驶走查（停驶后接管）" },
   { cmd: "record", args: "https://shop.example.com", why: "录一条自己的流程" },
   { cmd: "doctor", why: "环境有问题时先体检" },
 ];

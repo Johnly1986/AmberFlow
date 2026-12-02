@@ -16,7 +16,7 @@ Agent 在三个时机拿到同一出处的提示词——**索引命中时知道
 |---|---|---|
 | `src/cli/registry.ts` | 命令表（name/summary/usage/flags） | `amber --help` / `amber help <cmd>` |
 | `src/engine/grammar-prompt.ts` | hint 六形状（+ `within:` / `frame:` 尾缀）、信号算子、属性匹配模型 | executor 停因、plan promptText、桥生成物、文档 |
-| `src/engine/planning-playbook.ts` | 六步法 v2.1、失败特征速查、STOP_NEXT 停因→下一步 | apps new 骨架、inspect next、run 失败 next、桥、文档 |
+| `src/engine/planning-playbook.ts` | 六步法 v2.2、失败特征速查、STOP_NEXT 停因→下一步 | apps new 骨架、inspect next、run 失败 next、桥、文档 |
 | `src/cli/schema-gen.ts` | 引擎语义契约（facts/signals/…/stopcodes 九节） | `amber schema ctx`（快照 + `--check` 防漂移） |
 | `tools/prompt-hit.ts` | 分组离线闸门（组清单见 §5） | `npm run check` |
 | `AGENTS.md` | 跨 harness 的 Agent 指令枢纽 | Claude Code（经 CLAUDE.md 薄壳）等 |
@@ -68,21 +68,17 @@ Agent 在三个时机拿到同一出处的提示词——**索引命中时知道
 新增 `src/support/help-map.ts`（叶子模块，零引擎依赖），内容：
 
 ```ts
-export const OVERVIEW_TEXT = `AmberFlow 是冻结计划的浏览器自动化引擎：
-计划由人给出（app.mjs 的 flow(ctx) 脚本），引擎逐步选元素、执行动作、
-验证完成信号；模型只做选择/风险/完成票（完成票仅 advisory），不生成动作，完成只认 DOM/工具信号。
-什么时候用：要在真实网站上自动化一条可验证的流程（采集、下单、巡检、回归），
-且希望每一步有结构化证据与完成裁决时。
-从哪开始：已安装 → amber doctor 体检；checkout 内 → node --experimental-strip-types
-src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。`;
+export const OVERVIEW_TEXT = `AmberFlow 是决策引擎主驾的可验证流程引擎：你给目标与值，引擎选元素、执行、核对信号，卡住停驶交接；你把走查落成可重放的 app.mjs，完成只认信号。
+什么时候用：真实网站上要证据与完成裁决的流程（采集、提交、巡检、回归）。
+从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。`;
 
 export interface WhenToUse { readonly cmd: string; readonly when: string; }
 export const WHEN_TO_USE: readonly WhenToUse[] = [ /* 每命令一行 */ ];
 ```
 
 **长度预算（进校验，超限即红）**：概述全文 ≤ 400 字符；每命令 `when` ≤ 40 字符。
-概述必须含三件事：① 一句话本质（含"模型只做选择票、完成只认信号"两条差异
-声明，纠正"直接写 Playwright"的错误心智）；② 何时用；③ 按调用环境分叉的
+概述必须含三件事：① 一句话本质（决策引擎主驾、完成只认信号；
+纠正"直接写 Playwright"的错误心智）；② 何时用；③ 按调用环境分叉的
 "从哪开始"（已安装走 `amber doctor`，checkout 内走 `node --experimental-strip-types
 src/cli/main.ts doctor`——与首页 `INVOKE_FALLBACKS` 同一口径）。"从哪开始"
 必须是可执行命令，不是文档链接——索引命中时 Agent 手里只有命令行。

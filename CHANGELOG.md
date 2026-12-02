@@ -4,6 +4,52 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 会话 `act` 的可选后置回读（`post`）
+
+> 点完再看一眼：`act` 缺省的 `after` 只回 `url/counts/truncated/title`，作者常要再发一条
+> `observe`/`read`。`post:true` 把本次动作后**已经算出**的事实追加进同一个 `after`，不新增
+> 第二个事实源，也不改外部 `observe`/`read`/`extract` 的语义。
+
+### 变更
+
+- `act` 新增请求参数 `post?:boolean`（缺省 `false`）；非 boolean = `config_error`，且在动作
+  执行前拒绝。
+- `post:true` 时 `after` 追加：`settled?:{settled,waited_ms,mutations}`（仅 `click`/`check`，
+  来自执行器已算出的 `click_settled`）、`region_text?:string`（主 frame，≤450，复用
+  `pageText`）、`admitted?:Array<{label,hint}>`（≤5；hint 为可照抄候选，ref 不作动作地址）；
+  既有 `title` 截断到 200 字符。观察失败/超时只缺省对应键，不改 `ok`/`changed`/`executed`。
+- `post` 缺省/false 时 `after` 的键集与值逐字节不变；`observe`/`read`/`extract` 入参与语义不变。
+- 契约：`SESSION_EVIDENCE_CAP_TABLE` 登记 `after` 块（title 200 / region_text 450 /
+  admitted ≤5 / settled 三键形状）；桥 `session.ts` 的 `afterEvidence` 做有界透传（缺键不补），
+  桥工具暴露 `post` 参数。
+
+### 验证
+
+- `npm run prompt-hit`、`npm run typecheck`、`npm run session-contract:check`、
+  `npm run maintain:check`、`npm run bridge:test`、`npm run schema:check` 全绿。
+
+## [Unreleased] — 提示词改为决策驾驶优先（六步法 v2.2）
+
+> 产品定位落到提示词：**决策引擎主驾、Agent 副驾**。`drive` 是默认走查形态，`observe`/`act`
+> 只在停驶后接管；六步法 ② 从“四选一”改为“委托驾驶”，全文压到 1205 字符（原 ~1.9k）。
+
+### 变更
+
+- 概述层 `OVERVIEW_TEXT` 改为“决策引擎主驾的可验证流程引擎：你给目标与值，引擎执行、核对信号、
+  停驶交接；你把走查落成可重放的 app.mjs”。
+- 六步法 v2.2：② 委托驾驶拆成三步（开会话 `--record` → 发 `drive` 驾驶 → `session export --record <轨迹> --id <app>` 还原骨架），停驶按 handoff 先补步再 resume；不可用才纯手工。
+  ③④⑤⑥ 各压到一两句，候选窗口数字仍由 tuning 常量渲染。
+- 停因 next、CLI 首屏（`--help` 首行/home 流程/`session` 协议行与流程/`HOME_NEXT`）同步决策驾驶口径；`_app_create` 澄清不导入 drive 轨迹；骨架补 `scrollList/expand/setRange/waitForTarget` 常用面。
+- 用户面去批次号：骨架注释里的 `B2/S4/A5/S2/S1/S5/task-21/r8` 换白话；文档示例改 `npm run cli --`，并删掉会解析到远端同名包的 `npx amber` 建议（doctor/home 的 fallback 同步）。
+- 桥工具描述：`_session` 首句改为“Decision plane drives; drive is the default walkthrough”，
+  `_run` 补“drive that looked right is not a verdict”，`_app_create` 补“replayable asset”。
+- CLI `session` 摘要从“交互式试错”改为“决策驾驶 / 停驶接管”。
+
+### 验证
+
+- `npm run prompt-hit` 十三组全绿（playbook 403/1205 ≤500/2200）；`npm run typecheck`；
+  `npm run maintain:check`；`npm run schema:check`。
+
 ## [Unreleased] — 预算段可续 + 超时只表示真故障
 
 > 把「这一预算段的步数用完了」和「这个 run 结束了」解耦：预算用满仍是停因，但不再是终态——

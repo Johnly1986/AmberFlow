@@ -909,6 +909,70 @@ test('act scroll：container + scroll_target/source/ambiguous_candidates 到达�
   })
 })
 
+test('act after：post:true 追加有界后置回读；缺省时旧形状逐字节不变', async () => {
+  const legacyAfter = {
+    url: 'http://fixture.local/next',
+    counts: { elements: 7, admitted: 5, omitted: 2 },
+    truncated: false,
+    title: 'legacy-title',
+  }
+  await withHarness({
+    routes: [
+      {
+        // 请求行必须真的带上 post:true 才命中——证明桥把 opt-in 透传到了引擎。
+        type: 'act', targetIncludes: 'poston', lineIncludes: '"post":true',
+        respond: {
+          ok: true, op: 'click', target: 'poston-target', executed: true, ref: 'e1', how: 'clicked',
+          changed: true, url: 'http://fixture.local/next',
+          after: {
+            ...legacyAfter,
+            title: `t${'i'.repeat(400)}`,
+            settled: { settled: true, waited_ms: 120, mutations: 3 },
+            region_text: 'r'.repeat(500),
+            admitted: [
+              { label: 'L'.repeat(60), hint: 'h'.repeat(300) },
+              ...Array.from({ length: 5 }, (_, i) => ({ label: `row-${i}`, hint: `hint-${i}` })),
+            ],
+          },
+        },
+      },
+      {
+        type: 'act', targetIncludes: 'postoff',
+        respond: {
+          ok: true, op: 'click', target: 'postoff-target', executed: true, ref: 'e2', how: 'clicked',
+          changed: false, url: 'http://fixture.local/page', after: legacyAfter,
+        },
+      },
+    ],
+  }, async (h) => {
+    const on = await h.call({ op: 'act', act_op: 'click', target: 'poston-target', post: true })
+    assert.equal(on.ok, true)
+    const after = on.after as Record<string, unknown>
+    assert.equal(String(after.title).length, 200, 'title is capped at 200 when post is on')
+    assert.deepEqual(after.settled, { settled: true, waited_ms: 120, mutations: 3 })
+    assert.equal(String(after.region_text).length, 450, 'region_text is capped at 450')
+    const rows = after.admitted as Array<Record<string, unknown>>
+    assert.equal(rows.length, 5, 'admitted is capped at 5 rows')
+    assert.equal(String(rows[0].label).length, 40, 'admitted label is clipped to 40')
+    assert.equal(String(rows[0].hint).length, 200, 'admitted hint is clipped to 200')
+    assert.equal('ref' in (rows[0] as Record<string, unknown>), false, 'ref never becomes an action address')
+
+    const off = await h.call({ op: 'act', act_op: 'click', target: 'postoff-target' })
+    assert.equal(off.ok, true)
+    assert.deepEqual(off.after, legacyAfter, 'default post keeps the legacy after byte for byte')
+    assert.deepEqual(Object.keys(off.after as Record<string, unknown>).sort(), ['counts', 'title', 'truncated', 'url'])
+  })
+})
+
+test('act post：非法值 = config_error（动作前拒绝）', async () => {
+  await withHarness({ routes: [] }, async (h) => {
+    const r = await h.call({ op: 'act', act_op: 'click', target: 'never-runs', post: 'yes' as unknown as boolean })
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'config_error')
+    assert.match(String(r.reason), /post must be a boolean/)
+  })
+})
+
 test('drive_close：note（未起驾驶）与 already（重复关闭）到达桥面', async () => {
   const note = `no pilot driver was started in this session ${'n'.repeat(400)}`
   await withHarness({

@@ -2,21 +2,26 @@
 
 > 面向“要接入/修改一条业务流程”的人，也面向替你写脚本的 Agent。
 > Agent 与 DSH 桥的稳定契约见 [AGENT_INTERFACE.md](AGENT_INTERFACE.md)；本篇讲作者面。
+> 命令示例统一用 `npm run cli -- <命令>`；checkout 内不要用 `npx amber`（会解析到远端同名包）。
 
 ## 0. 30 秒快速路径（引擎引导，唯一出处 `src/engine/planning-playbook.ts`）
 
 > 本节两段文字由引擎模块生成，`npm run prompt-hit` 第 6 层逐字校验——改文案先改模块再跑工具，勿手抄改写。
-> 同一份六步法（v2.1）也写在 `apps new` 骨架注释头部与桥 `_app_create` 工具描述里（同一出处，多面分发）。
+> 同一份六步法（v2.2）也写在 `apps new` 骨架注释头部与桥 `_app_create` 工具描述里（同一出处，多面分发）。
 
 ```text
-高效规划六步法 v2.1（走查先行）
-目标：先用引擎按真实步序走通一遍，再写正式应用；禁止先写完整应用再反复修。
-① inspect 先看：`amber inspect --url <页> --json`。hint_candidates 有候选就照抄；核对目标 op 在 `amber schema ctx --topic commands` 能力面内，且词面真的在池里（probe/DOM 命中 ≠ hint 可命中）。
-② 全流程走查：四选一——探针链（每步 1 步微型应用 arrive+read，30 秒判定可达/登录/风控/数据在 DOM）、plan 面草稿（plan new → plan add --signal → plan check --probe → plan run）、walk 模式（`amber run <id> --walk`：同页不重导航、SPA 状态跨步保持，跨页仍导航）。模型驾驶走查（`amber session` 的 drive 系列 op：决策模型逐步投票驾驶 + 停因交接 Agent 兜底，规则档先行零模型）；走通后 `amber session export --record` 还原 app.mjs 骨架，只出骨架不归纳 done。必须带出五样：能力墙（哪步走不通、停因是什么）、产品事实（真实文案/控件/URL 规律）、提槽清单（随任务变化的值 → meta.slots）、done 素材（动作前后页面形态）、绕行决策（换入口/来源/控件族；不绕反爬，早停）。
-③ 规划应用：done 四形态——正向锚（url_*/css_*）、否定配 exists（裸 not 在空池或重渲染瞬间会空洞成立，必须配 exists）、多动作后判（第一击是中间态，不算完成）、状态前进自检（信号随页面真前进，不是恒真）。值只认 slot（缺值如实 needs_value，不猜）；虚拟列表按视口采样，长流程分块，多源双腿互核。候选窗口有界：每步 64（宽扫 128），按当前视口分桶；要穷举用 ctx.scrollList/ctx.expand 分块（各计 1 步，expand 内点击不占预算；范围控件用 ctx.setRange），引擎不自动滚动；hint 用完整 label（≤200）匹配，aria-label 是 label 别名；回退主内容优先排序在 meta.policy 写 candidate_priority:"main-first"。
-④ 落地应用：单段/单城 + slots，1 步 flow；早停守卫（凭据/验证不可得，或命中反爬风控 → ctx.fail("blocked:…")）+ meta.policy.done_timeout_ms；`amber apps check <id> --slot k=v` 离线验分支，改掉两条信号 lint（裸 not / any 含 not(exists)）再进 ⑤。
-⑤ 真跑留证：`amber run <id> --trace`。失败先看 stopCode/reason（reason 自带池快照判别与决策源降级原因）；再看 executed/changed、skipped_actions、done_preheld——done=true 但零执行时先查跳过原因，别把「信号本来就成立」当成动作推进；被 kill 时看 run-killed.json 部分证据。
-⑥ 失败取证：最小探针先区分引擎缺陷/产品事实/任务口径——A/B（单变量重跑）、对照（--provider 换源或 rules-only）、双腿取数（数据腿核产品事实）；判别不了就上报，不靠反复重跑收敛。
+高效规划六步法 v2.2（决策驾驶优先）
+前提：驾驶权在引擎，证明权在信号，产出是 app.mjs。
+① inspect 先看：`amber inspect --url <页> --json`；hint_candidates 有候选就照抄，核对 op 能力面与词面在池（probe/DOM 命中 ≠ hint 可命中）。
+② 委托驾驶（三步）：
+a) 起会话并记轨迹：`amber session --url <入口页> --record <轨迹文件>`（要导出骨架就必须在 open 时加 --record）。
+b) 驾驶：stdin 发 `{"type":"drive","goal":"<一句话>","max_steps":N}`（桥：`amberflow_session` 的 `op:"drive"`）；决策源可用性看 `amberflow_status` 的 decision/ask probe，CLI 看 `amber doctor` 的决策源行。停驶按 handoff 解锁：先 observe/act 补步 → 再 resume 带 hint/value；换题面用 redirect，收尾 finish/abort；只有决策源不可用或必须真人验证才降级纯手工。
+c) 落资产：`amber session export --record <轨迹文件> --id <appId>`（只出骨架，不归纳 done；--force 覆盖 apps new 的同名骨架），再进 ③。
+探针链/plan/walk 仅作单步取证或决策源不可用时的替代走查。带出五样：能力墙（卡在哪）、产品事实、提槽清单（值→slots）、done 素材、绕行决策（换入口/来源）。
+③ 规划应用：done 四形态——正向锚、否定配 exists、多动作后判、状态前进自检；值只认 slot（缺值如实 needs_value）；候选窗口每步 64（宽扫 128）；长列表用 ctx.scrollList/ctx.expand（各计 1 步），范围控件用 ctx.setRange；hint 用完整 label（≤200）。
+④ 落地应用：单段/单城 + slots，1 步 flow；早停守卫（ctx.fail("blocked:…")）+ meta.policy.done_timeout_ms；`amber apps check <id> --slot k=v`，改掉裸 not / any 含 not(exists)。
+⑤ 真跑留证：`amber run <id> --trace`；失败先看 stopCode/reason，再看 executed/changed、skipped_actions、done_preheld。
+⑥ 失败取证：探针先分引擎缺陷/产品事实/任务口径（A/B、对照、双腿）；判别不了就上报。
 ```
 
 > `session export` 的 done 归纳（W-P0-2）：`amber session export --induce --final-signal '<JSON>'` 用会话
@@ -35,7 +40,10 @@
 - 「依次点击图标 / 滑动拼图」= 验证码：用户授权后可用人工步或处理器代过；站点同时以风控/限流拦截（反爬）→ 不绕，立即早停。
 ```
 
-## 0.5 走查先行（六步法 ②）：先走通，再写应用
+## 0.5 决策驾驶优先（六步法 ②）：先走通，再写应用
+
+决策源可用时，② 的默认形态是模型驾驶走查（`amber session` 的 `drive`），Agent 只在停驶后接管；
+探针链、plan 草稿、walk 与手工 session 只在单步取证或决策源不可用时使用。
 
 12 轮真站实测的结论：最贵的返工集中在「静态看页面 → 直接写正式应用」的缺口——页面看得懂
 不等于流程走得通。写正式应用之前，先用引擎命令行**按真实步序把流程走通一遍**，五样产出物
@@ -49,16 +57,9 @@
 | done 素材 | 每步「动作前不成立、动作后成立」的具体信号 | 各步 `done`（拿不准先 `amber inspect --probe "<selector>"` 实证） |
 | 绕行决策 | 走不通的步骤选哪条等价路径 | 换入口页（`meta.site.pages` + `openPage`）/ 换来源（多源双腿）/ 换控件族；**反爬风控不绕，早停** |
 
-走查工具（按流程形态选用，也可混用；walk 与 pilot 见下）：
+走查工具（默认模型驾驶；其余按形态选用，可混用；walk 与 pilot 见下）：
 
-- **探针链**：每步一个 1 步微型 flow 应用——`apps new <id>-probe<N>` → `arrive + read` 或单个
-  `ctx.step` → `amber run <id>-probe<N> --trace`。适合交互步为主、必须真实动作才能看到下一态的
-  流程；一枚探针 30 秒判死刑，好过全流程应用跑 5 轮。
-- **plan 面草稿**：`plan new → plan add --signal … → plan check --probe → plan run`。适合线性流程
-  快速串步：`plan check --probe` 是只读预检（实况核对 hint 解析与验证步信号，不执行动作），
-  `plan run` 才真执行。
-
-- **模型驾驶走查（`amber session` 的 drive 系列 op，第四种）**：
+- **模型驾驶走查（`amber session` 的 drive 系列 op，默认）**：
   `amber session --url <入口页> --input <requests.jsonl>`，请求
   `{"type":"drive","goal":"<一句话>","final_signal":…,"max_steps":N,"expect_url":"…","driver":"model"|"agent"}`
   起飞——决策模型逐步投票驾驶（规则档先行零模型、低置信先宽扫重问，与 run 同序），停因时
@@ -79,6 +80,13 @@
   `amber run`（未归纳步仍是占位符/draft）。协议/交接块
   契约见 `docs/AGENT_INTERFACE.md` §3.3；验收矩阵 `npm run verify:pilot`（非门禁，§3.2）。
 
+- **探针链（单步取证）**：每步一个 1 步微型 flow 应用——`apps new <id>-probe<N>` → `arrive + read` 或单个
+  `ctx.step` → `amber run <id>-probe<N> --trace`。适合交互步为主、必须真实动作才能看到下一态的
+  流程；一枚探针 30 秒判死刑，好过全流程应用跑 5 轮。
+- **plan 面草稿**：`plan new → plan add --signal … → plan check --probe → plan run`。适合线性流程
+  快速串步：`plan check --probe` 是只读预检（实况核对 hint 解析与验证步信号，不执行动作），
+  `plan run` 才真执行。
+
 **walk 模式（A6，调试旗标，默认关）**：`amber run <id> --walk --trace` 让一个临时 flow 应用在
 **一次 run 内**按真实步序 act→read→act→read 串完整流程，用于本节的走查与失败取证。与默认模式的
 差异只有一处：**`ctx.step` 的「起点 URL=当前页」重锚不再重载页面**——步声明的 `url` 与当前页同页
@@ -98,11 +106,11 @@ learn 的落盘门（生成脚本的零前向回放）也走这条 walk 语义�
 最小走查示例（3 步流程「开列表 → 进详情 → 读标题」；URL / 信号均为示意占位，落笔前对目标页实证）：
 
 ```bash
-npx amber plan new "读列表第一条的详情标题" --url https://example.org/list --save-plan ./.amberflow/plan.json
-npx amber plan add "点进第一条详情" --signal url_contains=detail --target "a~detail"
-npx amber plan add "读到标题" --signal css_text_equals=h1|Example
-npx amber plan check --probe        # 只读预检：hint 解析与验证步信号实况核对
-npx amber plan run                  # 真执行；卡住的那步就是能力墙清单要记的那步
+npm run cli -- plan new "读列表第一条的详情标题" --url https://example.org/list --save-plan ./.amberflow/plan.json
+npm run cli -- plan add "点进第一条详情" --signal url_contains=detail --target "a~detail"
+npm run cli -- plan add "读到标题" --signal css_text_equals=h1|Example
+npm run cli -- plan check --probe   # 只读预检：hint 解析与验证步信号实况核对
+npm run cli -- plan run             # 真执行；卡住的那步就是能力墙清单要记的那步
 ```
 
 同一流程的探针链形态（第 1 枚探针示意）：
@@ -123,7 +131,7 @@ export async function flow(ctx) {
 走查走通后按六步法 ③④⑤⑥ 规划、落地、验证；写 `done` 之前回看 §0 的失败特征速查与 §6
 的信号语言，别凭走查时的印象凭空写信号。
 
-### 0.6 卡点 → 能力速查（eval3 曝光面；骨架同款 cookbook）
+### 0.6 卡点 → 能力速查（骨架同款 cookbook）
 
 每行一个反复踩的卡点和它的既有能力——停因 reason 也会当场点名（见 §10）：
 
@@ -572,7 +580,7 @@ done 是不是动作前就已成立"变成结构化证据（全部**可选字段
   导航后第一次抽池最多付一次 `quiet_ms`（observer 安装时刻视为“刚脏”），同一页面稳态零等待。
   未知子键/越界值（`quiet_ms` 0..5000、`timeout_ms` 0..30000）在 `apps check` 就红。
 - `ctx.runtime.epoch`：执行器状态游标只读投影（每次抽池/观察 +1，每个 `step` 重置；dry=0）。**两面判据是 `ctx.runtime.dry`**（dry/replay `true`、真跑 `false`）：`epoch===0` 不再作 dry 判据（真跑首个观察前同样是 0）。
-- **警告一等公民（eval3）**：result 顶层 `warnings_count: n`（= `warnings` 数组长度，**仅 n>0 时出现**——与 `steps_failed` 同口径：clean run 键集不变）；report.md 摘要行同步带「**警告 n**」（仅 n>0）。警告（`false_done` guard / `frames_excluded` / `pool_empty` / `suspected_async`…）是执行期诚实性证据，**不是完成判死**——有警告时先读 `warnings[]` 里的修法再决定要不要改脚本。
+- **警告一等公民**：result 顶层 `warnings_count: n`（= `warnings` 数组长度，**仅 n>0 时出现**——与 `steps_failed` 同口径：clean run 键集不变）；report.md 摘要行同步带「**警告 n**」（仅 n>0）。警告（`false_done` guard / `frames_excluded` / `pool_empty` / `suspected_async`…）是执行期诚实性证据，**不是完成判死**——有警告时先读 `warnings[]` 里的修法再决定要不要改脚本。
 - `result.warnings[]` 汇总跨步 flags（`done_preheld`/`no_state_progress`/`pool_empty`）与既有
   `suspected_async`；这些是**证据**，不改 done 语言、不影响完成真值。（W1 验收移除了一个
   控制流上不可达的串扰 flag——r8 跨城串扰签名由 `done_preheld` + `no_state_progress` 覆盖。）
@@ -1122,7 +1130,7 @@ export async function flow(ctx) {
   done: ctx.judge.all(not(ctx.judge.loginWall()), ctx.judge.exists("#orders", { visible: true }))
   // all/any 是变参不收数组；not 单参；<正向锚> 必须是动作后才成立的事实
   ```
-  步级 `false_done` guard（`meta.policy.done_guard`，缺省 `"warn"`）的 warning 会原样给这个构造器（eval3 曝光面）。
+  步级 `false_done` guard（`meta.policy.done_guard`，缺省 `"warn"`）的 warning 会原样给这个构造器。
 - **可用的 done = 「动作前不成立、动作后成立」**（判据，05/06 轮案例实证）：动作前已成立的信号（如任何页都真的 `exists("h1")`）在验证面**零贡献**——这一步的绿完全外包给 goal 语义与模型恰好点对，落点再意外也判绿（r06 `wide-done-sample` 实录）。守卫/到达/翻页步尤其警惕；用位置类选择器（`nth-child`/`nth-of-type`）前先实证**动作前命中数为 0**——站点数据可能自带"第 11 条"（r05 实证 `div.quote:nth-of-type(11)` 未滚动已真）。翻页类 done 优先用 URL 参数片段或**下一页独有内容锚**，别用两页共有的 h1/容器。
 
 
@@ -1302,7 +1310,7 @@ amber run my-app --replay /tmp/run.trace.json       # 不重新决策；脚本�
 | `trace_mismatch` | 重放时脚本与轨迹的调用序列/版本/输入不一致——重新跑，不要重放 |
 | 其它（如 `low_confidence`、`max_steps`、`blocked`） | 执行器结构化停因，原样透出 |
 
-**停因自带能力提示（eval3 曝光面改造；仅追加一行 reason、成功路径零改动）**——对应能力已经存在，停因当场点名修法，不用再去翻文档：
+**停因自带能力提示（仅追加一行 reason、成功路径零改动）**——对应能力已经存在，停因当场点名修法，不用再去翻文档：
 
 - `target_not_found`（声明目标池+ADMIT+FW8 全落空且 DRF 关闭——仅显式 `target_resolution:"off"`）→ 提示恢复缺省 `declared`（DRF：attr/文本精确匹配+唯一可见+hit-test）；
 - `no_progress`（本步动作没改当前页 URL 但 **context 标签数增加了**）→ 提示用 step opts `newTab:{urlContains}` 自动采用并去重（消 `_blank` 重复点击）；

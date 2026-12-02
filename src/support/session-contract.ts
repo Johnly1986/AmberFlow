@@ -236,9 +236,9 @@ export const SESSION_HANDOFF_CAP_TABLE = [
 ] as const;
 
 /**
- * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的七个投影：滚动 / 范围 / 歧义
- * 诊断 / 落空判别 / 宽扫 / 驾驶 started / pilot_end 摘要）。每块的 `fields` 是白名单
- * （引擎给了才出现，桥不补键），数值项是各块字段的上限。
+ * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的八个投影：滚动 / 范围 / 歧义
+ * 诊断 / 落空判别 / 宽扫 / 驾驶 started / pilot_end 摘要 / act 后置回读）。每块的 `fields`
+ * 是白名单（引擎给了才出现，桥不补键），数值项是各块字段的上限。
  *
  * 每个块的 `fields` 与桥投影方法发的键**双向**相等（`tools/session-contract-gen.ts` 按
  * 源码扫描交叉校验：桥发而未登记、或登记而桥不发，都判红）——白名单漏登记会让事实
@@ -248,6 +248,18 @@ export const SESSION_HANDOFF_CAP_TABLE = [
  * 短标识，对齐引擎界属可见变化，需单独成批。
  */
 export const SESSION_EVIDENCE_CAP_TABLE = {
+  after: {
+    bridgeKey: "after",
+    fields: ["url", "counts", "truncated", "title", "settled", "region_text", "admitted"],
+    titleMaxChars: 200,
+    regionTextMaxChars: 450,
+    admittedMaxItems: 5,
+    admittedLabelMaxChars: 40,
+    admittedHintMaxChars: 200,
+    /** `settled` 的形状（键数固定）：`{settled, waited_ms, mutations}`。 */
+    settledFields: ["settled", "waited_ms", "mutations"],
+    note: "act 后的有界回读：url/counts/truncated 与既有形状逐字节一致；post:true 才追加 settled（仅 click/check，执行器稳定门实测）、region_text（主 frame，≤450）与 admitted（≤5 条 {label,hint}；hint 可照抄，ref 永不作动作地址），title 也只在 post:true 截断到 200——缺省 post 的形状与旧值不变",
+  },
   consult: {
     bridgeKey: "consult",
     fields: ["id", "kind", "question_digest", "answer_set", "deadline_ms", "evidence"],

@@ -607,6 +607,7 @@ function checkEvidenceCaps(): string[] {
  * 断言空转，同样判红（源码形状变了必须回来改这里，而不是让门禁静默通过）。
  */
 const EVIDENCE_PROJECTIONS = [
+  ["after", "afterEvidence"],
   ["scroll", "scrollDiagnostics"],
   ["range", "rangeDiagnostics"],
   ["ambiguity", "ambiguityDiagnostics"],
@@ -1025,7 +1026,7 @@ function handoffCapsSource(): string {
   );
 }
 
-/** 证据块白名单与 cap 的桥侧投影（七个投影各自一块）。 */
+/** 证据块白名单与 cap 的桥侧投影（每个投影一块）。 */
 function evidenceCapsSource(): string {
   const blocks: string[] = [];
   for (const [name, block] of Object.entries(SESSION_EVIDENCE_CAP_TABLE)) {

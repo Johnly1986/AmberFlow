@@ -313,6 +313,21 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 （多 frame 同名时优先用 `<label> frame:<origin>` / 完整链候选），或显式 `on_ambiguous:"act"`
 重放——都是人的决定；桥不据此猜测，也不自动重试。
 
+`amberflow_session` 的 `act` 后置回读（`post`，缺省 `false`）：
+
+`act` 的 `after` 缺省只回 `url/counts/truncated/title`。`post:true` 让引擎把**本次动作后已经
+算出的**事实追加进同一个 `after`（不新增第二个事实源，也不新增 `post_state`）：
+
+- `settled?:{settled,waited_ms,mutations}`：仅 `click`/`check`；来自执行器动作后的稳定门
+  `click_settled`（执行器没给该事实 = 键不出现，会话层不重算）。
+- `region_text?:string`：主 frame 正文，≤450 字符（复用决策面 `pageText`，长页保留头尾）。
+- `admitted?:Array<{label,hint}>`：≤5 条，来自本次回读的元素投影；`hint` 是同一份
+  `hint_candidates` 里可照抄的候选，`ref` 永不作动作地址。
+- `title` 只在 `post:true` 时截断到 200 字符（`…` 收尾）。
+- 观察失败/超时只让对应键缺省，不改 `ok`/`changed`/`executed`，也不新增停因。
+- `post` 非 boolean = `config_error`，且在**动作执行前**拒绝。`post` 缺省/false 时 `after`
+  的键集与值与之前逐字节一致。
+
 `amberflow_session` 的 `act` 失败现场（B1）：
 
 - `click`/`check` 的被遮挡证据由动作本身给出（探针即点击，无双点）：被覆盖约 0.8s 返回
@@ -530,7 +545,8 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - 定位：`amber session` 子进程是**唯一 host**（一个 browser/page）；`drive` 在该 page 上跑 pilot
   驾驶（`pilot:true`/`attached:true`），与 `act/observe` 共用同一现场——**切换互证**：`drive` 停在
   交接处返回 → Agent 用 `act/observe` 人工补一步 → `drive_command{cmd:"resume",hint?/value?/target?/skip?}`
-  继续。不新开浏览器、不重新导航；跨工具调用由 session 子进程保状态。这是 **agent 侧唯一走查入口**；原 `amberflow_pilot` one-shot 工具已移除（独立会话无登录态，易撞登录墙）。
+  继续。`drive` 内部的抽池/取证**不替代**会话的 `observe`/`read`/`extract`：三者语义与缺省不变，
+  需要完整元素明细或自定义字段时继续用它们。不新开浏览器、不重新导航；跨工具调用由 session 子进程保状态。这是 **agent 侧唯一走查入口**；原 `amberflow_pilot` one-shot 工具已移除（独立会话无登录态，易撞登录墙）。
 - `{"op":"drive","session_id":"s-…","goal":"…","max_steps?":1..200,"final_signal?":{…},
   "conf_floor?":0..1,"expect_url?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
   构造附着式 pilot（`ownsSession:false`、`skipStartNavigation:true`、hosts=会话信封、独立 pilot 证据

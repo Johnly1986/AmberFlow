@@ -182,7 +182,7 @@ async function scrollViaContainer(args: ContainerScrollArgs): Promise<Record<str
     ...(scroll === undefined ? {} : { scroll }),
     ...surface,
     url: urlOf(page), elapsed_ms: Date.now() - started,
-    ...(await observeAfter(deps.ctx(), req)),
+    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page })),
   };
 }
 
@@ -414,7 +414,7 @@ export async function doActScroll(
     ...surface,
     url: urlOf(page), elapsed_ms: Date.now() - started,
     ...scrollAmb,
-    ...(await observeAfter(deps.ctx(), req)),
+    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page })),
   };
 }
 
