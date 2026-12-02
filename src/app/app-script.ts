@@ -192,7 +192,7 @@ export function scriptDisplayPath(scriptPath: string): string {
  * 只读 `SignalSpec` 的数据形状，不改 `checkSignal` 的运行时语义（11 轮真站实测的行为依据）：
  *   (i)  done/when 顶层是**否定式且无正向锚**（`isWeakNegativeSignal`，signals.ts 单一口径）：
  *        否定之下的事实不是锚（成立时断言的是缺席）——R11 的
- *        `not(existsText(body,"8240家昆明酒店"))` 误入 passport 登录页照样成立（假绿 + 0 卡）。
+ *        `not(existsText(body,"页眉文案"))` 误入 passport 登录页照样成立（假绿 + 0 卡）。
  *        `all_of(not(...), 正向锚)`（否定+锚）不算弱，不告警；
  *   (ii) done 是 any(...) 且分支里有 not(exists(...))、同时该步声明了 ≥2 个命令：多动作闭集的
  *        中间态（第一击点开菜单）即可让 not(exists) 分支成立（菜单类两连击假绿）。

@@ -43,8 +43,10 @@ async function startStub(): Promise<{ origin: string; seen: Received[]; close():
       }
       seen.push({ headers, body });
       res.setHeader("content-type", "application/json");
-      // 空 probs + null choice：客户端解得出形状即可，本 lane 只关心请求头。
-      res.end(JSON.stringify({ choice: null, probs: {}, passthrough: true, confidence: 0 }));
+      // 服务端按"模型选了弃权"回答：客户端必须把它映射成 abstained（而不是一个 ref）。
+      res.end(JSON.stringify({
+        answers: { act: { type: "choice", choice: "<none>", confidence: 0.9, probabilities: { "<none>": 0.9 } } },
+      }));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -108,6 +110,38 @@ async function main(): Promise<number> {
       assert.equal(stub.seen.length, before + 1, "请求照发");
       const got = stub.seen.at(-1)!;
       assert.equal(got.headers["x-opencode-session"], undefined, "没有配置就不该有该头");
+    });
+
+    // ④ 弃权槽位：criteria 带一条保留行，答复 `<none>` 映射成 abstained（不是池内 ref）。
+    await check("弃权槽位：criteria 带保留行，<none> 映射为 abstained", async () => {
+      const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
+      const out = await client.pick({
+        goal: "g", page: null as never,
+        elems: { "@e1": { tag: "button", label: "Go" } as never },
+        forbidden: new Set(), notes: null, narrow: null, k: 8,
+      } as never);
+      const body = JSON.parse(stub.seen.at(-1)!.body) as { questions?: { act?: { criteria?: Record<string, string> } } };
+      assert.equal(body.questions?.act?.criteria?.["<none>"], "以上都不能推进目标（弃权）",
+        "the criteria carries a reserved abstain row");
+      assert.equal(out.ref, null, "abstaining never returns a pool ref");
+      assert.equal((out as { abstained?: boolean }).abstained, true, "the answer maps to an explicit abstention");
+    });
+
+    // ⑤ 注记按位置键落地：悬空 ref 的注记不上 wire；能落地的注记与页面级事实都保留。
+    await check("注记过滤：悬空 ref 不上 wire，能落地的注记与 site_facts 保留", async () => {
+      const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
+      await client.pick({
+        goal: "g", page: null as never,
+        elems: { "@e1": { tag: "button", label: "Go" } as never },
+        forbidden: new Set(),
+        notes: { "@e1": "已试 1 次 · no_change", "@e9": "已试 2 次 · changed", site_facts: "page fact" },
+        narrow: null, k: 8,
+      } as never).catch(() => undefined);
+      const got = JSON.parse(stub.seen.at(-1)!.body) as { state?: { notes?: Record<string, string> } };
+      const notes = got.state?.notes ?? {};
+      assert.equal(notes["@e1"], "已试 1 次 · no_change", "a note that lands on a live ref is kept");
+      assert.equal(notes["@e9"], undefined, "a note pointing at a missing ref is dropped (it would mislead the model)");
+      assert.equal(notes["site_facts"], "page fact", "page-level facts are not positional keys");
     });
 
     await check("坏 JSON 降级为不带头（不崩）", () => {

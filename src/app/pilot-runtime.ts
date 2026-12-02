@@ -30,8 +30,7 @@ import { inputsSha256, newTrace, sha256, writeTrace, type AppTrace } from "./tra
 import { MockAuditor } from "../engine/audit.ts";
 import {
   BrowserMiddleware, browserSession, disallowedHost,
-  type AnyPage, type BrowserSession,
-} from "../engine/executor.ts";
+  type AnyPage, type BrowserSession, } from "../engine/executor.ts";
 import { elemFamily, esig, urlOf } from "../engine/extraction.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
 import { hintCandidates, hintMatch, suggestHints } from "../engine/rules.ts";
@@ -39,8 +38,7 @@ import { foldNestedDuplicates, pickRejection } from "../engine/executor-actionab
 import { DEFAULT_SETTLE, settle } from "../engine/settle.ts";
 import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
 import {
-  activeProviderInfo, applySpecToRuntime, resolveProviderSpec, type AppliedSpec,
-} from "../model/decision-provider.ts";
+  activeProviderInfo, applySpecToRuntime, resolveProviderSpec, type AppliedSpec, } from "../model/decision-provider.ts";
 import { errMsg, isDeadPageError } from "./session-runtime-contract.ts";
 import { walkTree, type StateOutcome, type TreeHandler } from "../engine/decision-tree.ts";
 import { BROWSER_TREE, ruleRefOf, type BrowserStateId, type DriveBoard, type DrivingStep, type PickEvidence } from "./pilot-tree.ts";
@@ -61,6 +59,8 @@ import { runAttachStart } from "./pilot-attach.ts";
 import { PilotStateCapture } from "./pilot-state-capture.ts";
 import { verifyStepOf } from "./pilot-verify.ts";
 import { buildHandoff } from "./pilot-handoff.ts";
+import { arrivalSuspectedOfPage } from "./pilot-arrival.ts";
+import { lastActionNote } from "./pilot-step-note.ts";
 import { evaluateIntent, type PilotIntentResult } from "./pilot-intent.ts";
 import { PilotTraceWriter } from "./pilot-trace-writer.ts";
 import { PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_DEFAULT_MAX_STEPS, PILOT_DEFAULT_SUPERVISION, PILOT_INERT_LIMIT, drivingGoalText, pilotExitCode, type PilotConsult, type PilotDegraded, type PilotHandoff, type PilotOptions, type PilotProof, type PilotRecordLine, type PilotStopCode } from "./pilot-contract.ts";
@@ -82,7 +82,8 @@ export class PilotRuntime implements PilotCommandTarget {
   readonly opts: PilotOptions;
   readonly sink: PilotSink;
   readonly hosts: string[] | null;
-  private readonly maxSteps: number;
+  /** 已授予的步预算（`continue` 会追加；驾驶循环每次都读它，预算段可变）。 */
+  maxSteps: number;
   private confFloor: number;
   readonly slots: Record<string, string>;
   private session: BrowserSession | null = null;
@@ -108,10 +109,12 @@ export class PilotRuntime implements PilotCommandTarget {
   pendingValue: string | null = null;
   private missedHint: string | null = null;
   private modelAbstain: { pool_size: number; asks: number } | null = null;
+  private lastVoteSignal: import("../engine/executor-types.ts").PickProposal | null = null;
   aborted = false;
   private retryUsed = false;
   private retryPending = false;
   private abstainCount = 0;
+  private arrivalSuspected = false;
   private preconditionCount = 0;
   private readonly effectivePolicy: import("./pilot-contract.ts").PilotEffectivePolicy | null;
   private retryPick: { sig: string; tag: string } | null = null;
@@ -126,7 +129,7 @@ export class PilotRuntime implements PilotCommandTarget {
   private readonly history: DrivingStep[] = [];
   /** 守卫账本（单源，见 pilot-ledger）：禁选/守停/证据都从它派生。 */
   readonly ledger = new PilotLedger();
-  private readonly askAdapter = new PilotAskAdapter(() => this.mw(), this.ledger, () => this.hosts); // 模型询问单点（pilot-ask-adapter；改道换 leg）
+  private readonly askAdapter = new PilotAskAdapter(() => this.mw(), this.ledger, () => this.hosts, "pilot", () => this.opts?.rowFacts ?? null, () => lastActionNote(this.history)); // 模型询问单点（pilot-ask-adapter；改道换 leg）
   /** 本轮 ref 键禁选视图（每轮抽池后由账本按新 esig 重算；模型票/证据消费）。 */
   readonly forbidden = new Set<string>();
   handoffOpen: PilotHandoff | null = null;
@@ -163,8 +166,7 @@ export class PilotRuntime implements PilotCommandTarget {
     try {
       this.checkpointId = resolveLocalCheckpoint(opts.env ?? process.env);
     } catch {
-      // 非法 AMBERFLOW_DECISION_MODEL 由决策源装配面（resolveProviderSpec）如实报；
-      // 这里保底缺省档，mw 构造面不崩成未结构化错误。
+      // 非法 AMBERFLOW_DECISION_MODEL 由决策源装配面（resolveProviderSpec）如实报； 这里保底缺省档，mw 构造面不崩成未结构化错误。
       this.checkpointId = "english";
     }
     this.outDir = opts.outDir && opts.outDir.trim() !== ""
@@ -309,6 +311,10 @@ export class PilotRuntime implements PilotCommandTarget {
     if (ruleRef !== null) return this.picked(b, elems, ruleRef, "rule", null, poolSize);
     // agent 驾驶（消融对照臂）：决策权交还 Agent，不发模型票。
     if (this.driverMode === "agent") return { suspend: "await-pick" };
+    // 达成态门：没有声明信号、URL/标题命中目标词、可行动行却一个都不相关 = 这页没有推进目标的入口。 不付模型票（让它硬选只会烧 token），交接"疑似已达成"——完成仍只认信号。
+    if (this.opts.finalSignal === undefined && await arrivalSuspectedOfPage(b.page, elems, this.opts.goal, b.urlNow)) {
+      this.arrivalSuspected = true; b.stopCode = "low_confidence"; return { result: "below-floor" };
+    }
     const vote = await modelVote({
       mw: this.mw(), page: b.page, goal: b.goal, elems, forbidden: this.forbidden,
       notes: this.ledger.notesFor(elems), confFloor: this.confFloor, hosts: this.hosts,
@@ -322,13 +328,12 @@ export class PilotRuntime implements PilotCommandTarget {
       if (this.mw().providerDegraded !== "") { b.stopCode = "no_model_runtime"; return { result: "no-model" }; }
       // 弃权的池大小取**本轮驾驶池**（弃权时 vote.pool 为 null，拿它算会把"看着 N 个候选说不行"报成 0）。
       if (vote.abstained === true) this.modelAbstain = { pool_size: poolSize, asks: vote.asked };
-      b.stopCode = "low_confidence";
+      this.lastVoteSignal = vote.signal ?? null; b.stopCode = "low_confidence";
       // 弃权与"没拿到可用选择"分成两个事件：前者是可归因的负面证据，将来的路由落点不同。
       return { result: vote.abstained === true ? "abstain" : "below-floor" };
     }
-    const evidence: PickEvidence = {
-      ref: vote.ref, conf: vote.conf, shape: vote.shape, pool_size: Object.keys(vote.pool).length, via: vote.via,
-    };
+    const evidence: PickEvidence = { ref: vote.ref, conf: vote.conf, shape: vote.shape,
+      pool_size: Object.keys(vote.pool).length, via: vote.via };
     return this.picked(b, vote.pool, vote.ref, "model", evidence, Object.keys(vote.pool).length);
   }
   /** 抽池（settle 门 + 与 run 同一条抽取链）并重建本轮禁选集合。 */
@@ -412,8 +417,7 @@ export class PilotRuntime implements PilotCommandTarget {
   private async invokeAction(b: DriveBoard): Promise<StateOutcome> {
     const pick = b.pick!;
     const { el, op, bind, need, drift, targetFull, target, urlBefore } = b.action!;
-    // 观察侧可照抄候选（导出器写 ctx.hint/ctx.command 用）：同一 `hintMatch` 自证唯一，
-    // 有界 ≤4；只进记录/证据，不参与动作语义，也不改变驾驶问句。
+    // 观察侧可照抄候选（导出器写 ctx.hint/ctx.command 用）：同一 `hintMatch` 自证唯一， 有界 ≤4；只进记录/证据，不参与动作语义，也不改变驾驶问句。
     const observeHints = suggestHints(el, pick.pool);
     const stepNo = this.stepCount + 1;
     const retried = this.retryInFlight;
@@ -456,8 +460,7 @@ export class PilotRuntime implements PilotCommandTarget {
       if (this.inertRun >= PILOT_INERT_LIMIT) return { stop: "stuck_inert" };
       return { result: "denied" };
     }
-    // 决策 ref 执行锁（engine `ActLock`）：按同一轮抽池的身份定位（签名 + 活章双证），不还原
-    // 成 label 重解析——同名重复候选（两个 "4.5"）必撞 target_ambiguous，高置信票会被丢弃。
+    // 决策 ref 执行锁（engine `ActLock`）：按同一轮抽池的身份定位（签名 + 活章双证），不还原 成 label 重解析——同名重复候选（两个 "4.5"）必撞 target_ambiguous，高置信票会被丢弃。
     await this.stateCapture?.before(stepNo, b.page);
     const started = Date.now();
     const out = await this.mw().actOnce(b.page, targetFull, op, bind, "fail", undefined, {
@@ -564,12 +567,12 @@ export class PilotRuntime implements PilotCommandTarget {
       page: async () => { try { return await this.page(); } catch { return null; } },
       evidenceRefs: (p) => this.evidenceRefs(p), lastPool: this.lastPool,
       forbidden: this.forbidden, history: this.history, ledger: this.ledger, gate: this.gate,
-      modelAbstain: this.modelAbstain, policyRefused: this.policyRefused, modalCovered: this.modalCovered,
+      modelAbstain: this.modelAbstain, signal: this.lastVoteSignal, policyRefused: this.policyRefused, modalCovered: this.modalCovered,
       lastError: this.lastError, inertRun: this.inertRun, excludedFrames: this.excludedFrames,
       expectUrl: this.expectUrl, valueNeed: this.valueNeed, missedHint: this.missedHint,
-      finalSignal: this.opts.finalSignal ?? null,
+      finalSignal: this.opts.finalSignal ?? null, arrivalSuspected: this.arrivalSuspected,
     });
-    this.missedHint = null; this.modelAbstain = null;
+    this.missedHint = null; this.modelAbstain = null; this.lastVoteSignal = null; this.arrivalSuspected = false;
     if (r.abstain) this.abstainCount += 1;
     if (r.precondition) this.preconditionCount += 1;
     this.handoffOpen = r.handoff;
@@ -619,8 +622,7 @@ export class PilotRuntime implements PilotCommandTarget {
     ensureDir(path.dirname(recordPath));
     this.traceWriter = new PilotTraceWriter(recordPath, (l) => this.log(l));
     // 决策源装配（与 run 面同一序列：resolveProviderSpec → applySpecToRuntime）。
-    // floor 优先级与 run 同链（app-runner-policy 的 conf_floor）：CLI --conf-floor >
-    // provider 自报（ProviderInfo.floor）> 全局缺省（`DEFAULT_CONF_FLOOR`）——mw 惰性构造，此处改写后首个驾驶轮才读。
+    // floor 优先级与 run 同链（app-runner-policy 的 conf_floor）：CLI --conf-floor > provider 自报（ProviderInfo.floor）> 全局缺省（`DEFAULT_CONF_FLOOR`）——mw 惰性构造，此处改写后首个驾驶轮才读。
     try {
       const spec = await resolveProviderSpec(undefined, undefined);
       this.applied = await applySpecToRuntime(spec);
@@ -733,7 +735,7 @@ export class PilotRuntime implements PilotCommandTarget {
         return stop; // 首个停因即返回；兜底指令经 resumePilot 再进下一轮
       }
     }
-    if (this.stepCount >= this.maxSteps) {
+    if (this.stepCount >= this.maxSteps && this.handoffOpen === null) {
       this.stopCode = "budget_exceeded";
       await this.handoff(this.stopCode);
       return this.stopCode;
@@ -756,8 +758,7 @@ export class PilotRuntime implements PilotCommandTarget {
   async finish(stop: PilotStopCode | null, note: { code: string; reason: string } | null = null): Promise<void> {
     const finalStop = this.stopCode ?? stop;
     const cache = this.applied !== null && this.applied.stats !== null ? this.applied.stats() : null;
-    // 模型咨询数：provider 在场走它自己的计数（缓存命中也算咨询，与 run 摘要同口径）；
-    // 装配失败（rules-only 探路）走本面计数兜底。
+    // 模型咨询数：provider 在场走它自己的计数（缓存命中也算咨询，与 run 摘要同口径）； 装配失败（rules-only 探路）走本面计数兜底。
     const asks = this.applied !== null && this.applied.asks !== null ? this.applied.asks() : this.modelAsks;
     const failedAsks = this.applied !== null && this.applied.failedAsks != null ? this.applied.failedAsks() : null;
     this.degraded = this.degraded

@@ -58,7 +58,7 @@ export const RESCUE_TEXTS: Readonly<Record<string, RescueTextSpec>> = {
   },
   value: {
     summary:
-      "还缺一个值：优惠码。用 `--slot coupon=…` 重跑最快（只用于本次运行，不进日志）。"
+      "还缺一个值：本步声明的槽位没有给值。用 `--slot <键>=<值>` 重跑最快（只用于本次运行，不进日志）。"
       + "没有值就先别跑，引擎不会替你编。",
     human_question: "要继续就需要这个值：用 --slot 传入后重跑？（没有值就停止）",
     next_actions: [
@@ -90,7 +90,7 @@ export const RESCUE_TEXTS: Readonly<Record<string, RescueTextSpec>> = {
 
 /** 人确认了但页面证据没成立（五态里用户最困惑的时刻；防话术漂移的压力测试文案，§6 示例 3）。 */
 export const SIGNAL_NOT_HELD_TEXT =
-  "你按了 Enter，但页面还没出现声明的完成信号（订单列表页）。确认操作已完成就检查信号定义是否过期；"
+  "你按了 Enter，但页面还没出现声明的完成信号。确认操作已完成就检查信号定义是否过期；"
   + "没完成就回浏览器继续操作后重新确认。";
 
 /** 五态差异化人话（§5.4，v2 新增；差异同时落到 agent_hint 停手条件）。 */

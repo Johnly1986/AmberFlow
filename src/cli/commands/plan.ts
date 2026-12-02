@@ -208,7 +208,7 @@ async function planNew(args: string[], ctx: CliContext): Promise<number> {
     throw usageError("plan new 生成计划请用 --save-plan；--plan 只表示输入计划");
   }
   const goal = parsed.positionals[0];
-  if (!goal) throw usageError("plan new 需要一个目标描述", { next: ['amber plan new "把商品加入购物车"'] });
+  if (!goal) throw usageError("plan new 需要一个目标描述", { next: ['amber plan new "把条目加入清单"'] });
   const displayFile = stringValue(parsed.values["save-plan"]) ?? DEFAULT_PLAN;
   // main() 允许测试注入 cwd；cmdNew/save 用的是进程 cwd，所以这里先锚定到 ctx.cwd。
   const file = path.resolve(ctx.cwd, displayFile);

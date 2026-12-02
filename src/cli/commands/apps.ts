@@ -120,8 +120,8 @@ ${playbook}
  * · act hint 未命中不想让模型乱选 → meta.policy.act_hint:"strict"
  * · 需要回入口页                  → entry-only 放行 meta.site.pages 声明页（URL 归一全等）
  * · React 受控输入 judge.value 不成立 → 改用 text/exists/JS 可见事实（value readback 对受控输入不可靠）
-  * · 自绘组合框/日期选择器（页面无原生 input）→ fill 填不了：先 ctx.observe 看有没有真 input；没有就走点击-选择流或站点自身 URL 参数（携程列表页 depdate 即此形态）
-  * · 预订/下单点击后长延迟跳转（>45s URL 才变）→ done 用 url_contains 同标签 + 拉长该步 timeoutMs（整步挂钟帽会吃掉慢跳转；别急着重试点击）
+  * · 自绘组合框/日期选择器（页面无原生 input）→ fill 填不了：先 ctx.observe 看有没有真 input；没有就走点击-选择流或站点自身 URL 参数（列表页 depdate 即此形态）
+  * · 提交/确认点击后长延迟跳转（>45s URL 才变）→ done 用 url_contains 同标签 + 拉长该步 timeoutMs（整步挂钟帽会吃掉慢跳转；别急着重试点击）
  *
  * dry 语义（apps check / run --dry-run）：dry 会**真实执行 flow 脚本体**——浏览器调用被
  * 合成、不访问网络，但脚本自身的文件/进程副作用会真的发生；两面区分用 ctx.runtime.dry。
@@ -199,12 +199,12 @@ ${playbook}
  *   ——key 必须在 meta.slots 声明；缺值 = 结构化 needs_value。没有 ctx.value.fromSlot 之类的函数面。
  *   extract 有两种写法（二选一，都返回行对象数组）：
  *     ctx.extract("name")            // 具名：行/字段选择器声明在 meta.site.listExtract[name]
- *     ctx.extract({ rows: "li.item", fields: { title: ".title", price: ".price" } })  // inline：无需声明
+ *     ctx.extract({ rows: "li.item", fields: { title: ".title", value: ".value" } })  // inline：无需声明
  *   extract 到的数据要落盘：app.mjs 是 Node ESM 脚本，直接 import node:fs 写
  *   $AMBERFLOW_HOME/apps/<id>/outputs/（详见 amber schema ctx --topic data_out）。
  *   动态加载的长列表用 collect（整体计 1 步；内部滚动不占预算）：
  *     const feed = await ctx.collect({
- *       row: "#feed li.item", fields: { title: ".title", price: ".price" },
+ *       row: "#feed li.item", fields: { title: ".title", value: ".value" },
  *       until: { stableRounds: 2 },       // 或 { maxRows: 200 }
  *     });
  *     // feed = { rows, coverage:{rounds,rowsSeen,addedLastRound}, stopReason }
@@ -259,7 +259,7 @@ export async function flow(ctx) {
   await ctx.openPage("home");   // ← 入口页在 meta.site.pages 里声明
 
   // 决策语句：目标 + 完成证据。done 写成 inspect 看到的事实；有稳定锚点就点名 act。
-  // const r = await ctx.step("把商品加入购物车", {
+  // const r = await ctx.step("把条目加入清单", {
   //   id: "add-to-cart",
   //   act: ctx.hint("[data-test=add-to-cart]"),   // 省略 act = 完全交给决策层（见顶部说明）
   //   done: ctx.judge.url("cart"),               // ← 换成这一页动作后真的会成立的信号
@@ -293,8 +293,8 @@ export async function flow(ctx) {
 
   // 步级 slots：只覆盖这一步的槽位**值**（缺省值仍写在 meta.slots；键本身必须在 meta.slots
   // 声明——dry 校验按 meta.slots 口径查键，步级提供的是值不是新键）。
-  // const search = await ctx.step("搜索酒店", {
-  //   slots: { query: "北京 酒店" },   // ← 值来自任务输入；slot 缺值 = needs_value，绝不猜
+  // const search = await ctx.step("搜索条目", {
+  //   slots: { query: "关键词 A" },   // ← 值来自任务输入；slot 缺值 = needs_value，绝不猜
   //   done: ctx.judge.url("search"),  // ← 换成动作后才会成立的信号
   // });
 

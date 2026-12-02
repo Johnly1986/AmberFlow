@@ -57,7 +57,7 @@ import {
 import {
   BRIDGE_ACT_OPS, BRIDGE_AMBIGUITY_MODES, BRIDGE_DRIVE_COMMANDS, BRIDGE_DRIVE_DRIVERS,
   BRIDGE_DRIVE_LIMITS, BRIDGE_READ_WHATS, BRIDGE_SCROLL_TARGETS, BRIDGE_SESSION_CONCURRENCY,
-  BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_SESSION_TIMEOUTS, BRIDGE_TAB_ACTIONS,
+  BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_TAB_ACTIONS,
   BRIDGE_WINDOW_MODES,
 } from './session-contract.generated.ts'
 
@@ -1251,8 +1251,9 @@ export function apply(ctx: Context, config: Config): void {
       },
       timeout_ms: {
         type: 'integer',
-        description: 'wait_for: poll window in milliseconds. goto: navigation timeout (integer '
-          + `${BRIDGE_SESSION_TIMEOUTS.gotoMinMs}..${BRIDGE_SESSION_TIMEOUTS.gotoMaxMs}; engine default 30s).`,
+        description: 'wait_for only: the poll window in milliseconds (how long the caller asked to wait for the '
+          + 'signal). Only `wait_for` accepts it: every other op waits until it has a result or a real engine '
+          + 'failure, and a caller-supplied transport deadline would be a hidden budget.',
       },
       max: { type: 'integer', description: 'observe: maximum rows (ElementView cap, identical to the CLI `amber inspect --json`).' },
       include_hidden: { type: 'boolean', description: 'observe: include invisible elements.' },
@@ -1291,6 +1292,12 @@ export function apply(ctx: Context, config: Config): void {
         description: 'drive: declared intent constraints (W-INTENT-1a). Engine evaluates typed probes and '
           + 'reports enforced/violated/undecidable; it never relaxes or acts on the result.',
       },
+      row_facts: {
+        type: 'object', additionalProperties: true,
+        description: 'drive: optional declarative L1 candidate-fact spec `{row?, fields:[{key, pick}]}` with a closed '
+          + 'pick vocabulary (time | currency | number | keyword | regex); business field names live here, not in the '
+          + 'engine. Omit = no facts at all (requests byte-identical). Invalid spec is config_error before the browser.',
+      },
       policy: {
         type: 'object', additionalProperties: true,
         description: 'drive: optional caller policy (only tightens; completion.attest enables the endpoint consult; '
@@ -1299,7 +1306,8 @@ export function apply(ctx: Context, config: Config): void {
       max_steps: {
         type: 'integer',
         description: `drive: driving-step budget ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} `
-          + '(default: engine default).',
+          + '(default: engine default, 32). A budget stop is not terminal — extend it with '
+          + '`drive_command{cmd:"continue"}` instead of starting a new session.',
       },
       conf_floor: {
         type: 'number',
@@ -1323,11 +1331,18 @@ export function apply(ctx: Context, config: Config): void {
       cmd: {
         type: 'string', enum: BRIDGE_DRIVE_COMMANDS,
         description: 'drive_command: fallback instruction (closed set). `resume` continues after a handoff '
-          + '(hint/value/target/skip), `redirect` changes the goal/URL, `finish` closes with a signal check '
+          + '(hint/value/target/skip), `continue` extends the step budget and resumes the SAME pilot state '
+          + '(pass `extend_steps`, default 32, total ceiling 400) — use it only after asking the user whether to '
+          + 'keep going, `redirect` changes the goal/URL, `finish` closes with a signal check '
           + '(pass the signal in `signal`; a pre-declared final_signal also works), '
           + '`abort` ends the walkthrough, `answer` answers an open consult (approve|reject). '
-          + '`resume`/`redirect` on a terminal driver are refused with `drive_terminal` (+reason) / '
-          + '`budget_exhausted`; start a new session to drive again.',
+          + 'A budget stop is NOT terminal: the reply carries `can_continue:true` + `budget{...}`; resume/redirect '
+          + 'there are refused with `budget_exhausted`. Only a really ended driver refuses with `drive_terminal`.',
+      },
+      extend_steps: {
+        type: 'integer',
+        description: 'drive_command `continue`: steps to add (1..200; default 32, total ceiling 400). Rejected rather '
+          + 'than clamped when out of range.',
       },
       hint: {
         type: 'string',

@@ -307,7 +307,7 @@ export function signalArgs(v: unknown): unknown[] {
 
 /**
  * P0-E：登录墙的 **URL 特征**（单一出处，`ctx.judge.loginWall()` 预设与执行器步级 guard 共用）。
- * 词边界匹配（两侧必须是非字母数字）：`login` 命中 `/login.html?next=/`、`passport.ctrip.com`，
+ * 词边界匹配（两侧必须是非字母数字）：`login` 命中 `/login.html?next=/`、`passport.*` 子域，
  * 但**不**命中 `author.html`（auth→author）、`verified.html`（verify→verified）这类同缀误报。
  */
 export const LOGIN_WALL_URL_RE =
@@ -344,7 +344,7 @@ export function loginWallSignal(): SignalSpec {
  * 直接分支里）出现 `not(...)`，而整棵信号树在**否定之外**没有任何正向锚
  * （url_contains / css_* / manual 事实型谓词）。`not(...)` 内部的事实**不算**锚：
  * 它成立时断言的是"缺席"，不是"在场"——R11 的
- * `not(existsText(body,"8240家昆明酒店"))` 误入登录页照样成立，就是这一形状。
+ * `not(existsText(body,"页眉文案"))` 误入登录页照样成立，就是这一形状。
  * `all_of(not(…), url_contains(…))`（否定+正向锚）不算弱。
  */
 export function isWeakNegativeSignal(spec: SignalSpec): boolean {

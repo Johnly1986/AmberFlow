@@ -30,8 +30,8 @@
 ```text
 失败特征速查（只判不绕过反爬风控；验证环节可代过）：
 - body 极短（<200 字符）+「登录/注册」浮层 = 登录墙：换可匿名读的来源，或凭据+验证步骤；无凭据/未授权 → blocked，别重试表单。
-- 卡片价格位显示「登录看低价」= 服务端价格闸：匿名会话拿不到价格，不是渲染问题，早停。
-- 价格列全为「查价」+ 页尾「服务器异常」= 站点限流：等待/重试无效，早停。
+- 关键字段位显示「登录可见」= 服务端门禁：匿名会话拿不到该字段，不是渲染问题，早停。
+- 关键列全为占位文案 + 页尾报错 = 站点限流：等待/重试无效，早停。
 - 「依次点击图标 / 滑动拼图」= 验证码：用户授权后可用人工步或处理器代过；站点同时以风控/限流拦截（反爬）→ 不绕，立即早停。
 ```
 
@@ -139,8 +139,8 @@ export async function flow(ctx) {
 | 弱档命中（`matched_others`）点到了容器/同缀元素 | `meta.policy.act_hint_tier:"strong"`（弱档不算命中；配合 `act_hint` 决定交模型还是停因，§8） |
 | 需要回入口页 | entry-only 放行 `meta.site.pages` 声明页（URL 归一全等；§4.10） |
 | React 受控输入 `judge.value` 不成立 | 改用 text/exists/JS 可见事实（value readback 对受控输入不可靠，§6） |
-| 自绘组合框/日期选择器（页面无原生 input） | `fill` 填不了：先 `ctx.observe` 看有没有真 input；没有就走点击-选择流或站点自身 URL 参数（携程列表页 `depdate` 即此形态） |
-| 预订/下单点击后长延迟跳转（URL 很久才变） | done 用 `url_contains` 同标签 + 拉长该步 `timeoutMs`（整步挂钟帽会吃掉慢跳转；别急着重试点击） |
+| 自绘组合框/日期选择器（页面无原生 input） | `fill` 填不了：先 `ctx.observe` 看有没有真 input；没有就走点击-选择流或站点自身 URL 参数（某 OTA 站点列表页 `depdate` 即此形态） |
+| 提交/确认点击后长延迟跳转（URL 很久才变） | done 用 `url_contains` 同标签 + 拉长该步 `timeoutMs`（整步挂钟帽会吃掉慢跳转；别急着重试点击） |
 
 ## 1. 只有一种格式
 
@@ -169,7 +169,7 @@ $AMBERFLOW_HOME/apps/<id>/app.mjs
 生成一个可跑骨架（默认落到 `$AMBERFLOW_HOME/apps/<id>/app.mjs`）：
 
 ```bash
-npx amber apps new my-app --goal "把商品加入购物车" --url https://shop.example.com/p/1
+npx amber apps new my-app --goal "把条目加入清单" --url https://shop.example.com/p/1
 npx amber apps new my-app --print          # 只打印源码，不落盘
 npx amber apps new my-app --force          # 覆盖已有 app.mjs
 ```
@@ -215,7 +215,7 @@ npx amber run my-app --trace               # 完整运行
 脚本里给调试留两个稳定锚点：
 
 ```js
-const r = await ctx.step("提交订单", {
+const r = await ctx.step("提交表单", {
   id: "submit-order",                       // 稳定标识：进 trace / step_traces / steps[] / failure
   done: ctx.judge.url("thanks"),            // 目标/动作由引擎决策
   // act: ctx.hint("button[type=submit]"),  // 可选锚点：只有必须钉住目标时才写
@@ -301,7 +301,7 @@ export async function flow(ctx) {
   await ctx.openPage("home");
 
   // 一条决策语句：只写目标 + 完成证据，点哪里由引擎决定。
-  const r = await ctx.step("加入购物车", {
+  const r = await ctx.step("加入清单", {
     id: "add-to-cart",
     done: ctx.judge.text("[data-test=cart-count]", "1"),
     // act: ctx.hint("[data-test=add-to-cart]"),  // 只有必须钉住目标时才写
@@ -341,13 +341,13 @@ export async function flow(ctx) {
   `skip` = 按定义解决的零动作命令：全部命令解决后引擎会**评估一次 done 信号**再判成败——"导航由 arrive 完成、本步只验证到达"的守卫步合法可用（04-A 修复；此前 skip 步的 done 从未被评估，必报 `done_not_held`）。守卫步写法：`act: [ctx.command("skip")]`（完整可跑示例见 `examples/apps/01-basic-step` 步骤②）。
   不在能力面内的 op 会得到 `action_unsupported`，目标歧义是 `target_ambiguous`，目标不存在是 `target_not_found`。
 - **act hint 是六形状语法闭集**（唯一解析器 `src/engine/hint.ts`，语法**描述**的唯一出处 `src/engine/grammar-prompt.ts`，`npm run prompt-hit` 校验示例可命中、报错/提示词/桥描述不漂移）：`#id` ｜ `tag[attr~substr]` ｜ `tag~token` ｜ `tag[attr=value]`（值去引号、全小写折叠）｜ **角色词（单独一个词）** `button|link|input|textarea|select` ｜ 裸词（整段按 label 匹配）。属性名按池字段匹配：test→data-test、type→input_type、aria-label→label、href、name、id、role、near；aria-label 是 label 的别名（提取期已并进 label），label/href 按完整值（≤200）匹配（label = full_label + label、href = href_full + href 双底座），class、title 等不在池字段模型里，永不命中（本句由 grammar-prompt 的 ATTR_MATCH_MODEL_TEXT 生成，prompt-hit 逐字校验，勿手改）。**容器/后代 CSS（如 `#outer input`）不是语法错误——会被解析成一个永不命中的形状**；同理 `button 搜索`（角色词后接文本）、`div 价格评分时间…`（标签后接文本）都是**合法裸词**，零命中时 `diagnostics.shape_problem` 会点名"这串写法不是闭集形状"并给改法（要限定子树就写 `<hint> within:#outer`，不是 `#outer <hint>`）；命令空间的 `target_not_found` reason 附闭集提示，而 act hint 落空会**静默回退模型决策**、报 `low_confidence` 不附提示——写 hint 前先 `inspect` 拿验证过的 `hint_candidates`。六形状均可再带 `within:#id[>#id…]`（E2 语义链，单层兼容）、`frame:<origin链>`、`in-row:<token>` 与 `row-index:N` 四类尾缀（各至多一次、任意次序、可组合；见下两条与 §4.12/§4.13）。
-- **尾缀限定（`within:#id[>#id…]` / `frame:<origin链>` / `in-row:<token>` / `row-index:N`）**：四种后缀可组合、顺序无关、各至多一次；任一类超限/值非法/空段 ⇒ **整组后缀都不应用**（按原始串回退，绝不半剥）。`within:` 值是 `>` 分隔的 **#id 链（外→内、≤4 段；E2 语义链，单层 `within:#id` = 长度 1 逐字节兼容）**，匹配 = **嵌套序包含**：每段都在元素的 `anchor_ids`（提取期算好的祖先 id 链，内→外存储、≤8 个）里且嵌套序正确（`indexOf(aₙ) < … < indexOf(a₁)`）——中间隔几层无 id 祖先不影响（间隙容忍）；任一段缺失/序错即不命中。`frame:` 值是 `>` 分隔的 origin 链（外→内、≤4 段），每段必须是 `scheme://host[:port]` 的 http(s) **规范 origin**（`v === new URL(v).origin`；带 path/query/fragment/显式默认端口即非法，`https://a:443` 要写成 `https://a`）；末段 = 元素所在帧自身 origin，声明链 = 帧完整链（含主帧 origin）的后缀——同源父子靠链长区分（`frame:o` 命中父、`frame:o>o` 仅子）。`in-row:` 值是**行锚 token**（非空、无空白、禁 `>`、≤40 字符），命中集限定到"行上下文文本包含 token"的元素——列表/表格行的内容身份定位（语义、工作示例与边界见 §4.12）；归一仅小写折叠，全角 token 会**显式落空**（不做 NFKC——作者从 `hint_candidates` 照抄真实行词元构造上必中）。`row-index:` 值是 **1-based 正整数**（无前导 0、≤9 位；`0`/负数/非数字 = 整组回退，reason 点名"row-index 从 1 开始"），命中集限定到"**同 dup 组内 DOM 先序第 N 个成员**"——顺序行锚，序号即语义（语义、组合守卫与序漂移责任见 §4.13；匹配 = 整数全等比较，非重复组元素恒落空）。**两套对齐规则不同（写文档义务）**：`frame:` = 帧完整链的**后缀对齐**（frame_path 稠密可分同源父子）；`within:` = **嵌套序包含**（`anchor_ids` 稀疏 ≤8、仅带 id 祖先——对 within 做后缀对齐会毁单层兼容）。**已知边界**：重复 id `within:#x>#x` 不匹配（池侧 id 投影无实例身份、序关系不成立；DOM 侧 getElementById 取文档序首个，**同元素退化（a === b）也不命中**——N2 起链校验要求两段锚为不同元素且严格包含）；`anchor_ids` ≤8 截断下长链会落空（显式失败）。**未知 origin 帧**（`about:blank`/srcdoc 的 `null`、空串）不可被任何 `frame:` 命中。解析是**串尾词法预扫 + 循环剥离**：只认「前置空白 + 串尾」，任一类超限/值非法/空段 ⇒ **整组后缀都不应用**（按原始串解析 → 落空 = 显式失败，绝不半剥；值内的伪后缀不受影响）。示例：`Close frame:https://ogs.google.com`、`保存 within:#dialog frame:https://checkout.example.com`、`按钮 within:#list>#row-3`、`订票 in-row:sc7960`、`订票 row-index:3`、`add to basket row-index:3 in-row:america`、`button[near~add] in-row:order-1042 within:#modal`；跨帧仍歧义时先用 `inspect`/`ctx.observe` 的 `frame:`/`within:`/`in-row:`/`row-index:` 候选（inspect 会把验证过的单层→链候选直接给出），别猜 origin。**大小写与整串形状（E6）**：hint 会先整串 lowercase（`i` 语义）——`FRAME:HTTPS://A.COM` 与 `frame:https://a.com` 等价、都会被识别为合法尾缀；但 `findByHint`（`plan check --probe` 的旧匹配器）的属性词正则大小写敏感——`[DATA-TEST=x]` 不命中、`[data-test=x]` 才命中（新旧一致、既有边界；act hint 侧不受影响，`parseHint` 先折叠）。**整串只写 `frame:<origin>`（首词即 `frame:`、没有任何 hint 主体）不是合法 hint**：按旧形状解析后落空，失败 reason 会点名「缺少 hint 主体（必须写成 `<hint> frame:<origin>`）」——补上主体即可（`Close frame:https://a.com`）。整串只写 `in-row:<token>` / `row-index:N` 同理（reason 点名「缺少 hint 主体」；带行锚尾缀的落空 reason 另有口径，见 §10）。
+- **尾缀限定（`within:#id[>#id…]` / `frame:<origin链>` / `in-row:<token>` / `row-index:N`）**：四种后缀可组合、顺序无关、各至多一次；任一类超限/值非法/空段 ⇒ **整组后缀都不应用**（按原始串回退，绝不半剥）。`within:` 值是 `>` 分隔的 **#id 链（外→内、≤4 段；E2 语义链，单层 `within:#id` = 长度 1 逐字节兼容）**，匹配 = **嵌套序包含**：每段都在元素的 `anchor_ids`（提取期算好的祖先 id 链，内→外存储、≤8 个）里且嵌套序正确（`indexOf(aₙ) < … < indexOf(a₁)`）——中间隔几层无 id 祖先不影响（间隙容忍）；任一段缺失/序错即不命中。`frame:` 值是 `>` 分隔的 origin 链（外→内、≤4 段），每段必须是 `scheme://host[:port]` 的 http(s) **规范 origin**（`v === new URL(v).origin`；带 path/query/fragment/显式默认端口即非法，`https://a:443` 要写成 `https://a`）；末段 = 元素所在帧自身 origin，声明链 = 帧完整链（含主帧 origin）的后缀——同源父子靠链长区分（`frame:o` 命中父、`frame:o>o` 仅子）。`in-row:` 值是**行锚 token**（非空、无空白、禁 `>`、≤40 字符），命中集限定到"行上下文文本包含 token"的元素——列表/表格行的内容身份定位（语义、工作示例与边界见 §4.12）；归一仅小写折叠，全角 token 会**显式落空**（不做 NFKC——作者从 `hint_candidates` 照抄真实行词元构造上必中）。`row-index:` 值是 **1-based 正整数**（无前导 0、≤9 位；`0`/负数/非数字 = 整组回退，reason 点名"row-index 从 1 开始"），命中集限定到"**同 dup 组内 DOM 先序第 N 个成员**"——顺序行锚，序号即语义（语义、组合守卫与序漂移责任见 §4.13；匹配 = 整数全等比较，非重复组元素恒落空）。**两套对齐规则不同（写文档义务）**：`frame:` = 帧完整链的**后缀对齐**（frame_path 稠密可分同源父子）；`within:` = **嵌套序包含**（`anchor_ids` 稀疏 ≤8、仅带 id 祖先——对 within 做后缀对齐会毁单层兼容）。**已知边界**：重复 id `within:#x>#x` 不匹配（池侧 id 投影无实例身份、序关系不成立；DOM 侧 getElementById 取文档序首个，**同元素退化（a === b）也不命中**——N2 起链校验要求两段锚为不同元素且严格包含）；`anchor_ids` ≤8 截断下长链会落空（显式失败）。**未知 origin 帧**（`about:blank`/srcdoc 的 `null`、空串）不可被任何 `frame:` 命中。解析是**串尾词法预扫 + 循环剥离**：只认「前置空白 + 串尾」，任一类超限/值非法/空段 ⇒ **整组后缀都不应用**（按原始串解析 → 落空 = 显式失败，绝不半剥；值内的伪后缀不受影响）。示例：`Close frame:https://ogs.google.com`、`保存 within:#dialog frame:https://checkout.example.com`、`按钮 within:#list>#row-3`、`查看 in-row:t-1042`、`查看 row-index:3`、`add to basket row-index:3 in-row:america`、`button[near~add] in-row:order-1042 within:#modal`；跨帧仍歧义时先用 `inspect`/`ctx.observe` 的 `frame:`/`within:`/`in-row:`/`row-index:` 候选（inspect 会把验证过的单层→链候选直接给出），别猜 origin。**大小写与整串形状（E6）**：hint 会先整串 lowercase（`i` 语义）——`FRAME:HTTPS://A.COM` 与 `frame:https://a.com` 等价、都会被识别为合法尾缀；但 `findByHint`（`plan check --probe` 的旧匹配器）的属性词正则大小写敏感——`[DATA-TEST=x]` 不命中、`[data-test=x]` 才命中（新旧一致、既有边界；act hint 侧不受影响，`parseHint` 先折叠）。**整串只写 `frame:<origin>`（首词即 `frame:`、没有任何 hint 主体）不是合法 hint**：按旧形状解析后落空，失败 reason 会点名「缺少 hint 主体（必须写成 `<hint> frame:<origin>`）」——补上主体即可（`Close frame:https://a.com`）。整串只写 `in-row:<token>` / `row-index:N` 同理（reason 点名「缺少 hint 主体」；带行锚尾缀的落空 reason 另有口径，见 §10）。
 
 #### 候选窗口与分桶（A2：窗口是**有界快照**，不是"页面没有"）
 
 候选窗口是**有界快照**：每步只取 64（宽扫 128）个候选，按桶配额来自当前视口——chrome 8 / viewport 24 / contentNear 16 / mainOffscreen 12 / other 4，不足时按 viewport→contentNear→mainOffscreen→other 顺延；窗口外不等于页面上没有（`inspect --json` 的 `window` 会给出窗口外可见交互），引擎不自动滚动。真正需要读完整列表时用滚动/展开原语分块取证。hint 匹配用**完整标签**（≤200，`full_label`）而不是模型视图的 40 字前缀：裸词按大小写不敏感的词边界/前缀匹配，`[aria-label~x]` 是 label 的别名。要回退 A2 之前的主内容优先排序，在 `meta.policy` 写 `candidate_priority: "main-first"`（缺省 `bucketed`；dry/plan 面同一字段）。
 
-- **一区域一候选（父优先）**：同一可点区域不应出现两份候选。判准是"模拟正常操作"——一个真人点这块区域时浏览器命中谁、事件冒泡给谁、布局意图上谁承载可点区域，就留谁。同区域重复 = 父子 DOM 包含 且（父子 label 归一后相等 或 子为空名）：默认**留父、子让位**（父承载命中面积与 label，点子也冒泡到父的 handler）；唯一例外 = 监听探针章（`data-js-ref`）证明 handler 实际挂在子而父没有 → 留子。子有独立 label（卡内"加入购物车"）= 不同操作，**都不剔**。被剔节点只是出池，DOM 原样保留：作者显式点名（`#id`/`[data-test=…]`）仍可经 DRF/ADMIT 回捞命中，能力不丢。证据面：`inspect --json` 的 `window.dedup_dropped[]`（tag/label/why：`label-dup`/`empty-child`/`listener-child`）；池行带 `prominence`（viewport 桶=可见交集面积、视口外桶=原始 rect 面积）、`contains_candidate`、`kind`（键只在 container 出现）——均不进模型投影。
+- **一区域一候选（父优先）**：同一可点区域不应出现两份候选。判准是"模拟正常操作"——一个真人点这块区域时浏览器命中谁、事件冒泡给谁、布局意图上谁承载可点区域，就留谁。同区域重复 = 父子 DOM 包含 且（父子 label 归一后相等 或 子为空名）：默认**留父、子让位**（父承载命中面积与 label，点子也冒泡到父的 handler）；唯一例外 = 监听探针章（`data-js-ref`）证明 handler 实际挂在子而父没有 → 留子。子有独立 label（卡内"加入清单"）= 不同操作，**都不剔**。被剔节点只是出池，DOM 原样保留：作者显式点名（`#id`/`[data-test=…]`）仍可经 DRF/ADMIT 回捞命中，能力不丢。证据面：`inspect --json` 的 `window.dedup_dropped[]`（tag/label/why：`label-dup`/`empty-child`/`listener-child`）；池行带 `prominence`（viewport 桶=可见交集面积、视口外桶=原始 rect 面积）、`contains_candidate`、`kind`（键只在 container 出现）——均不进模型投影。
 - **桶内排序（类目维 + 醒目度）与组级保底**：每桶内先**原子控件、后容器**（container 只降权不除名——"点卡片进详情"与"点按钮加购"是两种操作，容器排后仍可被显式点名或模型选中）；同类目内按 `prominence` 降序（viewport 桶=可见交集面积=真人此刻看到多少，视口外桶=原始 rect 面积——用可见交集量视口外元素恒 0 会退化成 DOM 序），平局 scan 升序（确定性）。去重后仍存在的同 (tag,label) 行组，每组保 scan-min 一个**组锚**进池（限幅）：`row-index:N`/`in-row` 声明与"点第 N 行"类任务都以组在池为前提。回退面 `candidate_priority: "main-first"` 不做排序与保底（逐字节旧序）。
 - **act 失败的宽扫回传（会话面）**：会话 `act` 以 `target_not_found` / `target_ambiguous` 停止时，响应带 `wide_scan`（additive，其它停因不出键）——**一次**有界宽扫（≤128）的全量候选 `{ref, tag, label, hint?}`；`hint` 经引擎同一 `hintMatch` 自证"恰好唯一命中"才给出（生成不出自证候选的行如实缺键）。**零动作**：宽扫不点击、不滚动、不重试——看完再决定是作者的事。
 
@@ -537,7 +537,7 @@ done 是不是动作前就已成立"变成结构化证据（全部**可选字段
 - `hover` 命令：见 §4 命令闭集——它只移动指针（`:hover` 菜单/图层面板），不点击、不导航、不触发预填；
   快照没变不判 inert（与 scroll/drag 同口径），完成仍只认 done 信号。
 
-**重水合 SPA（携程类：轮播广告 + React 分阶段水合）配方（F72）**
+**重水合 SPA（某 OTA 站点类：轮播广告 + React 分阶段水合）配方（F72）**
 
 重水合页的典型事故：act 首次调用抽到 SSR 中间态池 → `target_not_found`，数分钟后同一 hint 直接成功。
 按优先级三件套：
@@ -819,7 +819,7 @@ frame），允许帧已成立 = 正常成功。其余情况步骤照常，只在
 ### 4.10 导航纪律：`meta.policy.navigation`（entry-only）
 
 背景（评估实测）：agent 会用"直接构造 URL 跳转/拼参数直达结果页"绕过页面操作——这类行为
-**适得其反**（触发携程 whaleguard 风控、拿到拦截页）。默认经声明纪律约束即可；需要引擎
+**适得其反**（触发某 OTA 站点 whaleguard 风控、拿到拦截页）。默认经声明纪律约束即可；需要引擎
 **强制**时声明：
 
 ```js
@@ -834,7 +834,7 @@ export const meta = (kit) => ({
 - **放行**：本次运行的**第一次**直接导航（= 入口；仍走 hosts 信封检查）；之后的直接导航
   目标与当前页 **origin+path+query 全等**（忽略 hash）——同 URL 重试语义保留。
 - **声明页放行（P0-B）**：再次直接导航到 `meta.site.pages` 里**声明过**的页面 URL 也放行——
-  例如 `ctx.openPage("home")` 回到入口页（多阶段任务「机票 → 回首页 → 酒店」因此可执行）。
+  例如 `ctx.openPage("home")` 回到入口页（多阶段任务「行程 → 回首页 → 住宿」因此可执行）。
   比较口径：两边 URL 各经 `new URL(...).href` 归一后**全等**（含 query；不做尾斜杠/case/
   协议升级等特判）。**未声明**的 URL 仍 `navigation_forbidden`；同 URL 重试照旧放行。
   dry/`apps check` 与真实面同一口径。
@@ -921,15 +921,15 @@ reason 回到无 DRF 参与的形态，并恢复"可声明 declared"能力提示
 
 ### 4.12 列表/表格行：内容身份定位（`in-row:<token>`）
 
-列表/表格场景里，行的唯一可靠身份是**内容**（航班号、订单号、商品名），不是结构 id——
-"订票"按钮无 id/data-test/aria-label、label 全同时，六形状 + `within:`（祖先 id）/`frame:`
+列表/表格场景里，行的唯一可靠身份是**内容**（行标识、编号、条目名），不是结构 id——
+"查看"按钮无 id/data-test/aria-label、label 全同时，六形状 + `within:`（祖先 id）/`frame:`
 （帧 origin）都押在结构身份上，内容身份没有通路。`in-row:` 是第三类尾缀（与 `within:`/
 `frame:` 同构），把命中集限定到"**目标所在容器路径可见文本**包含 token"的元素：
 
 ```js
-// 15 个航班卡片各有"订票"按钮（class btn-book、无 id/data-test、label 全同）：
+// 15 个条目卡片各有"查看"按钮（class btn-book、无 id/data-test、label 全同）：
 await ctx.step("订 SC7960 那一班的票", {
-  act: ctx.hint("订票 in-row:sc7960"),           // <label> in-row:<token>；hint 先整串小写
+  act: ctx.hint("查看 in-row:t-1042"),           // <label> in-row:<token>；hint 先整串小写
   done: ctx.judge.exists("[data-test=order-draft]"),
 });
 // 四类尾缀可组合（各至多一次、任意次序、整组回退）：
@@ -940,7 +940,7 @@ ctx.hint("add to basket row-index:3 in-row:america");
 
 - **数据面**：行上下文 `row_texts`（≤6 行、每行 ≤40 字符）只在**同文案重复组**元素上采集
   （与 `near` 同触发：池提取期 `addNearContext`、observe 的 dup 门控、回捞的 in-row 门、
-  A3 回退行）；行过滤救援**连续数字 ≥5 位**的行——纯数字订单号 `20240101` 可锚，
+  A3 回退行）；行过滤救援**连续数字 ≥5 位**的行——纯数字编号 `20240101` 可锚，
   时刻 `20:20`、短价格段维持剔除。**非重复组元素写 `in-row:` = 恒落空**（fail-closed 对称：
   ≙ frame 对未知 origin 帧不可命中）——行锚只服务"同文案网格"这一它要解决的问题。
 - **匹配口径**：`row_texts` 任一行 `includes(token)`，逐行匹配不做跨行拼接；归一**仅小写
@@ -955,7 +955,7 @@ ctx.hint("add to basket row-index:3 in-row:america");
   不参与恢复**——落空 = `target_not_found` + 行锚证据，绝不按 base 身份/文本绕过行约束动作。
 - **建议闭环**：`inspect`/`ctx.observe` 的 `hint_candidates` 会对同名组自动产出可照抄的
   `<label> in-row:<token>` 候选（within 链生长全落空后的第 5 档；同一 `hintMatch` 自证恰好
-  唯一命中才保留）。**词元启发式**：优先"类标识符"词元（字母+数字混合，如 `sc7960`、
+  唯一命中才保留）。**词元启发式**：优先"类标识符"词元（字母+数字混合，如 `t-1042`、
   `order-1042`），跳过纯价格/货币/百分比词元（`^[¥$€£\d.,%*\s]+$`）与时段词元
   （`^\d{1,2}:\d{2}$`）——价格/时段是页面最易漂移的文本，拿它做锚 = 假唯一失败面；作者
   **手写** in-row 不受此限制，但请优先选身份文本（改版不漂移的列）。**deny-list 可配化
@@ -989,7 +989,7 @@ ctx.hint("add to basket row-index:3 in-row:america");
 
 ```js
 // 单用：序号即语义（排序命令后点第 N 行）——作者显式承担序漂移：
-await ctx.step("点第 5 个订票按钮", {
+await ctx.step("点第 5 个查看按钮", {
   act: ctx.hint("add to basket row-index:5"),
   done: ctx.judge.text("#cart-count", "1"),   // done 断言纪律：锚定行内容/结果，别只信序号
 });
@@ -1115,7 +1115,7 @@ export async function flow(ctx) {
 - `jsonPath` 支持 **RFC 9535 子集**：点路径 + 方括号下标，`$` 前缀可选（`$.a.b` ≡ `a.b`、`$[0]` ≡ `[0]`、`$` = 根）。不新增表达式语法（无递归下降/过滤/通配）；旧的无 `$` 路径行为逐字节不变。载荷在 dry/`apps check` 期校验：path/want 必须是非空字符串，`exitCode` 必须是整数、`stdoutMatches` 必须是可编译正则、`fileExists/fileAbsent` 必须是非空路径——坏载荷 = 结构化 `config_error`，不留到运行期静默 false。
 - 工具信号不成立时，工具步的 `reason`/trace/报告带**结构化诊断**：`json_path_equals` 给出 path（含归一结果）、实际类型（object/array/string/number/boolean/null/undefined）与 ≤120 字符值摘要；退出码/stdout/stderr 类叶子给期望与实测。大对象只截摘要，敏感值沿用产物面既有 `scrubSecrets` 掩码。
 - 组合器可嵌套。**不要用“看起来完成了”代替证据**：`ctx.step` 返回的 `ok` 就是 done 信号是否成立。
-- **弱 done（P0-E）**：`done`/`when` 顶层是否定式（`not(...)`）且否定之外**没有正向锚**（`exists`/`url`/`text` 等事实型谓词；`not(...)` 内部的事实不算锚）→ `apps check`/dry 打一行 `weak_done` warning（仍 VALID、exit 0）。否定式 done 会被**无关导航蹭成立**（R11 实录：`not(existsText(body,"8240家昆明酒店"))` 误入 passport 登录页照样成立）。修法：`all_of(judge.not(...), 正向锚)`，或配 `ctx.judge.loginWall()` 做检测底座。
+- **弱 done（P0-E）**：`done`/`when` 顶层是否定式（`not(...)`）且否定之外**没有正向锚**（`exists`/`url`/`text` 等事实型谓词；`not(...)` 内部的事实不算锚）→ `apps check`/dry 打一行 `weak_done` warning（仍 VALID、exit 0）。否定式 done 会被**无关导航蹭成立**（R11 实录：`not(existsText(body,"页眉文案"))` 误入 passport 登录页照样成立）。修法：`all_of(judge.not(...), 正向锚)`，或配 `ctx.judge.loginWall()` 做检测底座。
 - **`ctx.judge.value(sel, v)` 的 React 警示（消歧义）**：`css_value_equals` 读的是 `inputValue()`——**React 受控输入**上它的 readback 不可靠（组件状态由 React 管理，DOM value 不回写/回写时机不定，done 可能永不成立）。受控输入的完成事实改用 `judge.text` / `judge.exists(..., {visible:true})` / JS 可见事实（如面板出现、列表更新）；`value` 只用于**原生不受控**的 input（§6.1 的录制值回放是原生 input 场景）。
 - **`ctx.judge.loginWall()` 预设（P0-E）**：登录墙事实信号（`any_of`：URL 登录特征 `/login`|`/signin`|`/passport`|`/sso/`|`/auth`|`/verify`… 词边界不误报 `author`/`verified`，或 title/h1/h2 登录文案）。**诚实检测用**：给否定式 done 配正向锚、做步级 guard 的事实底座——不是绕过登录的工具。签名 `loginWall(): DomSignal`（无参）；与否定式 done 组合的可直接抄写法：
   ```js
@@ -1315,10 +1315,10 @@ hint 落空时，`target_not_found` reason 末尾按现场给出其一（尾缀�
 见下第 4 案）：
 
 1. **token 在池面任何行词元中无匹配** → reason 列出该池面**真实行词元 ≤8**（镜像 frame:
-   「页面实际可用 origin」先例）：`in-row:"sc7960" 在池面任何行词元中无匹配（row_texts 只在
+   「页面实际可用 origin」先例）：`in-row:"t-1042" 在池面任何行词元中无匹配（row_texts 只在
    同文案重复组元素上采集，非重复组恒落空）——池面真实行词元 ≤8: [sc7961, order-1042, …]`；
    改 token 不改其它。
-2. **行已定位但行内无 `<base>` 命中** → reason 报「行已定位 + 行内词面」：`in-row:"sc7960"
+2. **行已定位但行内无 `<base>` 命中** → reason 报「行已定位 + 行内词面」：`in-row:"t-1042"
    已定位 N 个带该行词面的元素（e12, …）但行内没有命中 base "button"——行已定位：改 base
    不改 token`；作者换 base 形状/词面，token 保留。
 3. **token 撞多行** → 不进 `target_not_found`：解析面 fail-closed（声明行锚且限定后候选 >1

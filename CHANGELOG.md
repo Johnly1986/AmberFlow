@@ -4,6 +4,284 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 预算段可续 + 超时只表示真故障
+
+> 把「这一预算段的步数用完了」和「这个 run 结束了」解耦：预算用满仍是停因，但不再是终态——
+> 回执带继续通道，`continue` 追加预算并接上同一驾驶段（步史/禁选/账本/trace/record 全保留）。
+> 同时删掉会话面读超时：`timeout_ms` 只剩 `wait_for` 的 poll window，引擎静默超阈由看门狗判死。
+
+### 变更
+
+- 页面级**步注记** `last_action`（`DecisionAskPorts.stepNotes` 端口）：把"上一步：点了 X → changed/
+  no_change/failed"作为保留注记上 wire，模型才不会把已试过的动作当进展复读；pilot 侧由
+  `pilot-step-note.ts` 从驾驶步史生成（挂不到候选行，故不按 ref 落地）。
+- 决策元信息 `state.decision = {options}`：题面只报**真实候选数**（47 个选项与 3 个选项不是一个难度），
+  `decision-context` B 的 state 键集断言同步（有意变更，非漂移）。
+- 题面去重（`drivingGoalText`）：连续同名同结果的步压成一条 `×N`（复读同一行不复述新事实，
+  只白占题面预算）；当前页 = 期望页时只写一次 `当前页(=期望页)`。
+- 站点事实按**当前指令相关性**挑 3 条（`renderModelFence(facts, query)`）：旧实现取前 3，站点事实
+  常年累积时会把与本次目标无关的旧事实塞给模型；排序只按词面重叠（CJK 用 ≥2 连续字符），同分保持原序。
+- 候选行带**可点击性事实** `[offscreen]`（池内 `inViewport === false`）：点之前必然要滚动，
+  标出来模型才能区分"页面上没有"与"在视口下面"（只报事实，不改裁决；遮挡检测要逐元素命中测试，留动作期）。
+- criteria 只留**可行动行**：文本节点（span/div）是行内容不是可投票目标——实测一页 109 行里 73 行
+  是文本节点却吃掉 65.7% 概率，top1 落在「粤菜馆」这类不可点标签上；池里全是文本节点时（纯文本页）
+  不裁剪。配合同行去重，criteria 从 109 行收敛到 ≈36 行可行动行。
+- 新增**达成态门**（`src/app/pilot-arrival.ts`）：没有声明完成信号、URL/标题命中目标词、可行动行却
+  一个都不相关 → 不付模型票，交接 `low_confidence` + `abstain_reason:"arrival-suspected"`
+  （`PILOT_ABSTAIN_REASONS` 新增该值；**不判完成**，用 continue/resume/abort 决定下一步）。
+- 闸门新增 **margin 间隔要求**（passthrough 档，`MARGIN_FLOOR = 0.25`）：top1 分不开真假
+  （实测真决策 0.744–0.996、噪声 0.095–0.901 完全重叠），而 top1−top2 间隔真决策 ≥0.744、
+  噪声 ≤0.140，两者不重叠；单选项/无第二高不设间隔要求。
+- criteria 行**去重**（新增 `src/engine/criteria-dedup.ts`）：同 label（同 near）的重复行只保留可行动
+  形态——模型一票只能给一行，同一控件被渲染成 `span` + `button` 两行会把概率劈成两半（实测
+  「所有过滤条件」9.42% + 9.21%，top1 落到纯文本节点）。没有同名可行动行时文本行保留（它承载信息）。
+- 决策注记按**位置键**落地：ref 是每次抽取重编号的（聚合容器还会被过滤出候选面），指不到本次
+  criteria 的注记不再上 wire——旧的"已试 N 次"注记会落到别的元素上，模型把它当成本轮某行的证据。
+  `site_facts`（页面级事实）不受影响；注记键 ⊆ criteria 键成为 `verify:decision-context` 的不变量。
+- 决策问句新增**弃权保留槽位**（`<none>`，行文本「以上都不能推进目标（弃权）」）：此前 instructions
+  允许 `answer none`，但概率只在 criteria 上归一，模型在"都不行"时也只能硬选一个候选；现在答复
+  `<none>` 映射为 `abstained:true`（`ref:null`），引擎按"没拿到选择"处理（不新增完成语义）。
+- 缺省驾驶预算 12 → **32**（`PILOT_DEFAULT_MAX_STEPS`）；新增 `PILOT_BUDGET_EXTEND_STEPS = 32`、
+  `PILOT_BUDGET_TOTAL_CEILING = 400`。run 面 ctx 预算（100）与 executor 子目标动作预算（8）不动。
+- 新增第 6 条兜底指令 `continue{extend_steps?}`（闭集三处同步：`pilot-contract` /
+  `session-runtime-contract` / `support/session-contract`；桥 `drive_command` 暴露同名字段）。
+  显式越界 = `config_error`（不 clamp）；累计超上限 = `budget_ceiling` + `can_continue:false`。
+- 预算停回执新增 `terminal:false`、`can_continue:true`、`budget{granted,used,remaining,extend_default,ceiling}`；
+  `budget_exceeded` 移出 terminal 集合（`final_signal_held`/`aborted`/`browser_dead` 仍是终态）。
+  `budget_exhausted` 保留为「该停因只认 continue」的别名。
+- 会话面**读超时移除**：`timeout_ms` 仅 `wait_for` 接受（其余 op 传入 = `config_error`）；
+  `bridge_timeout` 删除，改为引擎静默看门狗：任意一行 stdout 复位，连续 600s 无行 →
+  kill 进程树 + 落 `<evidence>/session-stalled.json` + 返回 `engine_unresponsive`
+  （无 `stop_code`、`session_alive:false`）。`SESSION_TIMEOUTS` 删 8 项、新增 `SESSION_WATCHDOG`。
+- 引擎每步发无 `id` 的 `drive_progress` 进度行（`src/app/pilot-progress.ts` + `CaptureSink` tee），
+  喂看门狗、给人看进展；不认识它的消费者按 unsolicited 行忽略。
+- 桥 reaper 不再回收**在途请求**的会话（长 drive 不会被 idle TTL 杀掉）。
+- 导航失败分类：某些 Chrome 版本把中断导航报成目标 URL 且隐藏错误页——此时按「文档为空 =
+  `unreachable`」归类（不再误报 `host_not_allowed`），原文不可得时如实说明。
+- 文案：`unblockHintsFor("budget_exceeded")` 改为 `continue` 指路；`docs/AGENT_INTERFACE.md`、
+  `docs/INTERACTIVE_SESSION.md`、`docs/PILOTED_WALKTHROUGH_PLAN.md`、`docs/BACKLOG.md §17` 同步。
+
+### 验证
+
+- `verify:pilot`：53/53（新增 `continue 接上同一驾驶段`、`continue 守卫（越界拒绝/上限）`）。
+- `verify:session-drive`：预算停 → `handoff_open`（`terminal:false`/`can_continue`/`budget`）→
+  `continue` → 同一 runtime 步史延续；`drive_progress` 行存在且无 `id`。
+- `bridge:test`：48/48（看门狗触发/进度续期/预算停≠看门狗/`timeout_ms` 收敛/reaper 在途不被回收）。
+- `verify:pilot-loop`、`session-contract:check`、`typecheck`、`maintain`、`prompt-hit`、
+  `schema:check`、`config:example:check`、`site-knowledge:check`、`split:check` 全绿。
+
+## [Unreleased] — 真站 probe 用例去站点命名（身份改为 OTA 通用）
+
+> `online/**` 是真实站点测试声明层（URL/hosts 必须是真站，这是它的职责）；但**身份标签**
+> （文件名/site id/case id/目标文案）不必带站点名——改成 `ota-*` 后，读代码/文档的人看不到
+> 「这条基线属于哪家」，只有打开用例正文才见真实 URL。
+
+### 变更
+
+- 文件重命名：`online/sites/{ctrip-probe,qunar-probe}.json` → `{ota-probe,ota-h5-probe}.json`；
+  `online/cases/probe/{ctrip-flights,ctrip-web-travel-plan,qunar-h5}.json` →
+  `{ota-flights,ota-web-travel-plan,ota-h5}.json`。
+- 声明 id 同步（`ota-probe` / `ota-h5-probe` / `ota-flights` / `ota-web-travel-plan` / `ota-h5`）；
+  case 的 `site` 引用与目标文案改通用表述（行程/住宿/移动站），**start_url 与 hosts 保持真实**。
+- 引用同步：`online/README.md`、`online/PLANNING_EVAL.md` 的对照描述与 case id。
+
+### 验证
+
+- `amber test --validate`：10 site(s) / 27 case(s) valid；`test --list` 正常。
+- `maintain` / `typecheck` / `prompt-hit` / `site-knowledge`（白名单 1）/ `split-check` 全绿。
+
+## [Unreleased] — 夹具与文档去应用耦合（全仓收口）
+
+> 承接「源码零具体应用耦合」：离线夹具/golden 与文档里的站点身份与业务专名一并清理。
+> 主题改为「目录类站点」——导航壳 + 筛选栏 + 条目列表，结构与断言强度不变。
+
+### 变更
+
+- **夹具主题中性化**（`fixtures/engine/**`）：`filter-bar.html` 改「导航/筛选/条目」目录页
+  （`#filter_item_airline` → `#filter_item_group`，`航空公司/起飞时间/价格/仅直飞/舱等` →
+  `分组/开始时间/评分/仅精选/等级`，航班行 → `条目 NNNN 时刻`，`订票` → `查看`）；
+  `ambiguity-order.html`（12 个同文案按钮 `订票` → `查看`）、`pool-dedup/card-independent.html`
+  （`商品卡片/加入购物车/立即购买` → `卡片/加入清单/立即选择`）、`pool-dedup/unit-sibling.html`
+  与 `pilot/nested-card.html`（`确认订单` → `确认`）、`run-execution/*`（goal/desc/hint/id 同步）。
+- **lane 断言随手同步**：`verify-offline` / `verify-runtime-offline` / `verify-run-execution` /
+  `verify-dedup-controls` / `verify-pilot` / `verify-element-views` 的 hint、goal、夹具标签与
+  合成池 label 改中性词（语义与断言强度不变）。
+- **golden 重录**：`tools/golden/offline`（15 页）、`tools/golden/runtime`（8 场景）、
+  `tools/golden/run-execution`（4 源）按中性夹具重录，其余 golden 逐字节未动。
+- **文档去站点名/专名**（`docs/**` + `README.md`）：站点名与站点文案改「某 OTA 站点/某站点」，
+  业务词改通用词（行程/条目/住宿/清单/提交表单/编号/条目名/查看）；引用现有 probe 用例时改为
+  「真站 probe 用例（`online/cases/probe/`）」避免写具体 id；`INTERVENTION` 里引用的求援文案与
+  源码逐字对齐。`docs/SITE_FACTS.md` 保留——它是**站点知识的指定落点**（数据/文档面，不是代码）；
+  `online/**`（真实站点测试声明与用例）按设计保留真实站点身份。
+
+### 验证
+
+- `verify:offline` 15 页 / `verify:runtime:offline` 8 场景 / `verify:run-execution` 4 源 ——
+  重录后逐字段一致；`verify:pilot` **51/51 全过**；`verify:dedup-controls` 48 断言、
+  `verify:element-views` 全绿。
+- `maintain` / `typecheck` / `prompt-hit` / `site-knowledge`（白名单 1）/ `split-check` /
+  `examples` 全绿。
+
+## [Unreleased] — 全仓源码零具体应用耦合（站点/品牌/应用 id/业务专名）
+
+> 纪律收口：源代码（`src/**`、`integrations/**`）不得出现具体站点/应用的身份或专名——
+> 域名、品牌词、应用 id、站点专属类名、站点文案（注释与提示词也算）。站点知识属于
+> 数据源/应用配置/夹具；实证注解只写现象（「移动站实测」「某页眉文案」）。
+
+### 变更
+
+- **引擎（`src/engine/**`）**：去掉全部站点身份（域名/品牌词/站点专属类名）与站点文案，
+  保留工程结论（设备面动机、零重叠仍过闸、自绘容器+隐藏 input、失败特征来源、登录墙 URL
+  特征、弱档撞容器诊断）；语法提示示例改领域中性词（`确认 within:#panel` / `确认 in-row:t-1042`
+  / `确认 row-index:3`）；legacy picker 的动作目录改**通用演示动作**（primary_action /
+  submit_form / open_detail …，去掉 cart/checkout/coupon 专名与业务 selector）。
+- **CLI/数据/模型/应用层**：站点名与站点专属证据改通用现象（`src/cli/commands/{apps,inspect}`、
+  `src/data/{datasource,extract-ops}`、`src/flow/flow.ts`、`src/support/tuning.ts`）；应用 id 示例
+  `ctrip-case` → `my-app`（`src/model/model-fetch.ts`）；`src/online/case.ts` 的禁止 URL 名单从
+  「站点目录名」改为**形状判定**（`file:`/相对路径），不再依赖任何已删除应用的目录名。
+- **通用文案去场景耦合**：求援文案 `needs_value` 从「优惠码」改为「本步声明的槽位」；信号未成立
+  文案去掉「订单列表页」；帮助/示例里的商品/购物车/酒店措辞改为条目/清单/关键词（registry/start/
+  run/plan/help-map）；契约台账 statement 与 `ctx.extract` 示例改中性字段（`value`）。
+- **门禁**：`site-knowledge-check` 白名单 9 → **1**（仅剩 `page-context` 的通用 affordance 计数
+  启发式）；引擎侧站点引用扫描（`scanEngineRepo`，注释也算）保持；`prompt-hit` 快照与桥生成物
+  随文案刷新（`--fix`）；`verify-run-execution` 归一化补**跨平台路径分隔统一**（Windows `\` 不再
+  算差异，golden 不动）。
+
+### 验证
+
+- `site-knowledge --self-test` 13 条 + 全仓扫描绿（src 站点/业务词零命中，白名单 1）；
+  `prompt-hit` 十三组绿（示例可命中、文档逐字副本、快照 hash、桥生成物同步）；`split-check`
+  9 manifest 绿；`maintain`/`typecheck`/`session-contract`/`schema ctx --check` 绿；
+  `examples` 5 全绿；`golden-manual` 绿；`verify-run-execution` 4 源归一一致；
+  `verify:decision-ask-parity` 7 场景、`verify:decision-context` 106 项零差异；桥 `#pass 44`。
+
+## [Unreleased] — 引擎侧零具体站点（站点知识只留在配置/数据）
+
+> 纪律收口：`src/engine/**` 不得出现具体站点——域名、品牌词、站点专属类名（注释也算）。
+> 实证注解只写现象（「移动站实测」），不写站点身份；站点知识属于数据源/应用配置/夹具。
+
+### 变更
+
+- 引擎注释去掉站点身份（域名/品牌词/站点专属类名各一处），保留工程结论：
+  `executor-pure`（移动站设备面动机）、`extraction`（零重叠仍过闸）、`pool-js`（自绘容器 +
+  隐藏 input 存值、伪按钮容器）、`planning-playbook`（失败特征速查来源与两条站点行为）、
+  `signals`（登录墙 URL 特征）、`rules`（弱档撞容器诊断）。
+- `planning-playbook` 失败特征速查改**通用现象措辞**（「关键字段位显示登录可见」「关键列全为
+  占位文案 + 页尾报错」），`docs/APP_SCRIPT_AUTHORING.md` 同步逐字副本。
+- 语法提示示例改领域中性词（`确认 within:#panel` / `确认 in-row:t-1042` / `确认 row-index:3`），
+  桥生成物 `grammar.generated.ts` 同步重生成。
+- **新增门禁**：`site-knowledge-check` 增加引擎侧站点引用扫描（`scanEngineRepo`，**不剥注释**，
+  域名 + 品牌词两类模式 + 4 条合成自测）；`prompt-hit` bridge_desc 基线 101→102（`drive.row_facts`）。
+- `tools/golden/splits/pool-js-pure.json`：`HEURISTIC_WIDGET_JS` 的页内注释被清理（**有意非纯搬移
+  变更**），按既有纪律把该符号从 manifest 删除（其余 15 个符号 hash 不动，`--self-test` 仍证明改一
+  字符必红）。
+
+### 验证
+
+- `site-knowledge --self-test` 13 条 + 全仓扫描绿（引擎侧站点引用零命中）；`prompt-hit` 十三组绿
+  （语法示例可命中、文档逐字副本、bridge 生成物同步）；`split-check` 9 manifest 绿；`maintain`/
+  `typecheck`/`session-contract` 绿；`verify:decision-ask-parity` 7 场景、`verify:decision-context`
+  106 项、`verify:decision-run-parity` 16 场景零差异；桥 `#pass 44`。
+
+## [Unreleased] — L1 候选事实改「声明驱动」（业务字段名移出代码）
+
+> 来自批次 C 的边界收口：`dep/arr/price/flight/stops` 这类业务键曾写在共享适配器里（并靠
+> `site-knowledge` 白名单背书）。现在字段名与抽取规则**只在声明数据里**，共享层只剩封闭的
+> 通用抽取词汇；未声明 = 端口不注册（对任何站点零影响）。
+
+### 变更
+
+- 新增 `src/app/row-facts-spec.ts`：声明面 `{row?, fields:[{key, pick}]}` + 封闭词汇
+  `time | currency | number | keyword | regex` + 形状校验（键唯一、`kind` 闭集、正则可编译、
+  pattern ≤120、值 ≤60、行窗 ≤400）。**本文件与 `row-facts.ts` 都不含业务字段名**。
+- `src/app/row-facts.ts` 改为领域无关实现：按 ref 取行文本 → 按声明抽字段；无声明/读不到 = null。
+- 端口注册改为**声明门**：`PilotOptions.rowFacts` / `drive.row_facts` 未声明 ⇒ 不注册
+  `candidateFacts`（请求体与没有该功能时逐字节一致）；声明非法 ⇒ 开浏览器前 `config_error`。
+- `site-knowledge` 白名单删除 `src/app/row-facts.ts#price`（9→8 条）：业务词不再出现在 src 代码里。
+- 文档：`AGENT_INTERFACE`（drive 参数与词汇）、`INTERACTIVE_SESSION`（声明口径）；
+  `BACKLOG #23` 登记下一步「取行文本」契约化（`data-dshref` 章不该是应用层依赖）。
+
+### 验证
+
+- `verify:decision-ask-parity` **7 场景**：新增 ⑦「未声明行事实 → 同页零 facts（三臂同形）」；
+  ⑥ 用声明驱动，仍断言首问无 facts / 次问有 facts / `via:"discriminate"`。
+- `verify:pilot` 行事实场景改为**两份声明走同一实现** + 缺值不猜 + 形状校验（闭集外 kind/重键/非法正则/空清单全拒）。
+- 桥 `#pass 44`（新增 row_facts 透传与非对象拒绝）；`maintain`/`typecheck`/`session-contract`/`site-knowledge` 绿。
+
+## [Unreleased] — 会话记录口径与 drive 读超时
+
+> 来自携程真站验收的两条工具面事实：`drive` 的 60s 通用读超时与"一次 drive 跑到停因"的墙钟
+> 不一致（桥回 `bridge_timeout`、引擎却继续推进）；`--record` 的落点与可读性没有回执，导致
+> 中途核对时读错目录/误判"没写"。全部为回执与缺省口径变更，不涉及动作语义。
+
+### 变更
+
+- `SESSION_TIMEOUTS` 增 `driveDefaultMs=300_000` / `driveMinMs=1_000` / `driveMaxMs=3_600_000`
+  （生成物同步）；桥的单 op 读超时改为**按 op 解析**：显式 `timeout_ms` > `drive` 档 > 其它档
+  60s。`drive` 接受 `timeout_ms`（1s..1h，越界 `config_error`）。
+- `bridge_timeout` 回执补 `next`：引擎可能仍在跑——先 `drive_status` 只读确认，再决定是否重发；
+  需要更长传 `timeout_ms`。
+- 记录口径：`open` / `drive` / `drive_status` / `drive_close` 回执统一带 `record`（绝对路径；
+  没开记录 = 键不出现），动作行仍是追加写（run 中途可读，`session export` 直接吃）。
+
+### 验证
+
+- 桥 `#pass 43`（新增 drive 超时档解析、drive 回执带 record 两条）；`verify:session-drive`
+  十四场景含新断言（drive 回执 `record` 与 `--record` 一致；**close 之前**记录已可读且含
+  `type:"drive"` 平铺行）；`maintain`/`typecheck`/`session-contract:check` 绿。
+
+## [Unreleased] — L1 候选事实（v7）+ 低置信 top-k 交接
+
+> 契约 `DECISION_ASK_CONTRACT_VERSION` 6→7（seam 变更：先改 `docs/MAINLINE.md` §4 与
+> `docs/DECISION_CONTEXT_CONTRACT.md`，再落码）。缺省不注册端口 = 请求体与既有路径逐字节不变。
+
+### 新增
+
+- 引擎 `DecisionAskPorts.candidateFacts`（`ref → 一行文本`；引擎只做形状/预算/逐层回执，
+  字段语义归端口）+ `CANDIDATE_FACT_MAX_CHARS_PER_ITEM=80` / `CANDIDATE_FACT_MAX_TOTAL_CHARS=2048`
+  + `budgetCandidateFacts`（池内 ref 白名单、空白折叠、逐条与总量有界、越界回执 `truncated`）。
+- `ChoiceRequest.facts` 渲染进候选视图行尾（不新增协议键）；provider 的 fallback 候选渲染
+  同源追加，`criteriaView` 签名不变（渲染落点单源 = `system-one-client`）。
+- 阶梯增 `discriminate`：闸门下且本轮未带过事实 → 补一次 L1 事实后重问；picked 回
+  `ladder:["discriminate"]`、`via:"discriminate"`、`method:"model:discriminate"`。
+- `abstained.signal`：最后一次真实询问的投票信号，供交接归因。
+- 低置信交接 `top_k`（≤5 条 `{ref,label,score}`，ref ≤24 / label ≤40 / score 三位小数）：
+  引擎 `projectStopFacts` 固定键投影 + 桥 `driveHandoff` 有界透传 + `SESSION_HANDOFF_CAP_TABLE` 三行。
+- 应用层端口实现 `src/app/row-facts.ts`（pilot 面注册；`k=v` 行事实；只输出**真读到的**
+  字段——没有「经停/中转」词就不再产出 `stops=0`，缺值不猜）。
+- `constraint-check` 未接线模块与自测工具**已删除**（无消费者，且 op 闭集与 `pilot-intent` 各写一套；
+  重开条件见 `docs/BACKLOG.md` #22）。
+
+### 边界与开关（批次 B）
+
+- `DecisionPickProfile.discriminate`（缺省 **false**）：候选事实档改成面声明才生事——
+  pilot 显式开；run 面不注册端口也不开档 ⇒ 两平面的差异从"实现巧合"变成登记事实。
+- 事实预算单源：`DECISION_CTX_FACT_ITEM_CHARS=80` / `DECISION_CTX_FACT_TOTAL_CHARS=2048`
+  进 `src/support/tuning.ts`（`TUNING_VALUES` 同表），契约常量从 tuning 转出，不再写第二份字面量。
+- L1 回执如实记账：`layerReceipt` 对候选事实的预算裁剪回 `truncated:true`（DC1.3：任何裁剪必须
+  逐层如实回传；此前 `factState.truncated` 只写不读）。
+- `row-facts` 去猜值：行里没有「经停/中转」词就**不再输出** `stops=0`（缺值不猜；约束判定据此
+  `undecidable` 而不是把猜出来的 0 当事实）。
+- 撤回 `decision-service` 的「有 facts 就不带整页 `main_text`」抑制：这是未经验证的行为面变更
+  （无开关、无 lane、无 A/B），退回既有行为；要重开需先补一条 A/B lane。
+
+### 门禁
+
+- `tools/session-contract-gen.ts` 新增**引擎列通用覆盖断言** `checkHandoffEngineCoverage`：
+  满载交接对象里，表登记 `exposed` 的每个键必须真被 `projectHandoff` 产出（反向亦然）——
+  修掉「表登记 engine 列、实现不产、`session-contract:check` 仍绿」的静默复发面。
+
+### 验证
+
+- `maintain:check` 0 问题（5 项 size 红清零）；`session-contract:check` 绿；桥 `#pass 41`
+  （新增 top-k 透传用例）；`verify:decision-ask-parity` 6 场景零差异（新增 ⑥ 区分性重问带 facts，
+  断言首问无 facts / 次问有 facts / `via:"discriminate"`）；`verify:decision-context` 96 项
+  （新增 L1 facts chars 与预算单点；批次 B 起含档位开关三档：缺省关 → 端口零调用、开档 → 补事实
+  且 L1 回执 `truncated`、闸门下 → `ladder/via: discriminate`；共 106 项）；`verify:pilot` 停因事实
+  与行事实端口场景内新增断言（top-k 投影裁剪 / 不猜 `stops` 等）；本机 **50/51** —— 唯一红
+  「导航失败≠越界」在**净树 HEAD worktree 上同样红**（本机网络把 DNS 失败落地成可判定 URL），
+  环境敏感、与本批无关。
+
 ## [Unreleased] — W-INTENT-1a 声明式意图事实
 
 - `PilotIntentSpec`（constraints + typed probe）进 `drive`；`pilot_end.intent` 输出

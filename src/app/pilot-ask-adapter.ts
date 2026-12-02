@@ -23,6 +23,8 @@ import type { ProviderPage } from "../support/decision-provider-contract.ts";
 import { PilotLedger } from "./pilot-ledger.ts";
 import { askViewOf } from "./pilot-tree.ts";
 import { loadSiteFacts, matchSiteFacts, renderModelFence } from "./site-facts.ts";
+import { rowFactsOf } from "./row-facts.ts";
+import type { RowFactsSpec } from "./row-facts-spec.ts";
 
 /** 一次 pilot 驾驶的询问入口（modelVote 委托面；池/禁选/注记由引擎自取）。 */
 export interface PilotAskCall {
@@ -41,6 +43,9 @@ export class PilotAskAdapter {
   private readonly ledger: PilotLedger;
   private readonly mwRef: () => BrowserMiddleware;
   private readonly hostsRef: () => string[] | null;
+  /** L1 候选事实声明（缺省 null = 不注册端口；字段名与规则全在声明里）。 */
+  private readonly rowFactsRef: () => RowFactsSpec | null;
+  private readonly lastActionRef: () => string | null;
   private readonly runId: string;
   /** 当前 leg；改道自增（见 `noteRedirect`）。 */
   private leg = 1;
@@ -51,11 +56,16 @@ export class PilotAskAdapter {
   /** L4 site-facts 文件缓存（进程内一次加载；按 hosts 每次匹配，端口无命中 = null）。 */
   private siteFactsCache: ReturnType<typeof loadSiteFacts> | null = null;
 
-  constructor(mw: () => BrowserMiddleware, ledger: PilotLedger, hosts: () => string[] | null, runId = "pilot") {
+  constructor(
+    mw: () => BrowserMiddleware, ledger: PilotLedger, hosts: () => string[] | null, runId = "pilot",
+    rowFacts: () => RowFactsSpec | null = () => null, lastAction: () => string | null = () => null,
+  ) {
     this.mwRef = mw;
     this.ledger = ledger;
     this.hostsRef = hosts;
     this.runId = runId;
+    this.rowFactsRef = rowFacts;
+    this.lastActionRef = lastAction;
   }
 
   /** 改道 = 换语境：leg 自增，下一轮询问用新作用域的账本实例。 */
@@ -84,7 +94,7 @@ export class PilotAskAdapter {
       this.scope(),
       this.accountingForLeg(),
       { goal: a.goal },
-      { face: "pilot", confFloor: a.confFloor, reobserve: true },
+      { face: "pilot", confFloor: a.confFloor, reobserve: true, discriminate: true },
     );
   }
 
@@ -102,17 +112,25 @@ export class PilotAskAdapter {
    */
   private ports(): DecisionAskPorts {
     const base = decisionAskPortsOf(this.mwRef());
+    const spec = this.rowFactsRef();
     return {
       ...(base ?? {}),
+      // L1 候选事实：**只有声明了才注册端口**（未声明 = 今天没有 facts 的请求形状）。
+      // 端口只做「取行文本 + 按声明抽字段」，字段名与业务语义全在 spec 里。
+      ...(spec === null ? {} : {
+        candidateFacts: async ({ refs, page }: { refs: readonly string[]; page: ProviderPage }) =>
+          await rowFactsOf(page as unknown as AnyPage, refs, spec),
+      }),
+      stepNotes: { text: async () => this.lastActionRef() },
       siteFacts: {
-        notes: async () => {
+        notes: async (req: { url: string; instruction: string }) => {
           const hosts = this.hostsRef();
           if (hosts === null || hosts.length === 0) return null;
           try {
             if (this.siteFactsCache === null) {
               this.siteFactsCache = loadSiteFacts(() => { /* pilot 面没有 stderr 通道 */ });
             }
-            return renderModelFence(matchSiteFacts(this.siteFactsCache, hosts));
+            return renderModelFence(matchSiteFacts(this.siteFactsCache, hosts), req.instruction);
           } catch { return null; }
         },
       },
@@ -138,8 +156,11 @@ export class PilotAskAdapter {
         });
       },
       // 提问视图：空标签行补身份 token（浏览器树的注入段）；ref/顺序/执行面不变。
-      pick: async (goal, page, pool: ElemPool, forbidden: Set<string>, notes: Record<string, string> | null) =>
-        await this.mwRef().pickProposal(goal, page as unknown as AnyPage, askViewOf(pool), forbidden, notes),
+      pick: async (goal, page, pool: ElemPool, forbidden: Set<string>, notes: Record<string, string> | null,
+        facts?: Record<string, string> | null) =>
+        await this.mwRef().pickProposal(
+          goal, page as unknown as AnyPage, askViewOf(pool), forbidden, notes, facts ?? null,
+        ),
       filter: (pool: ElemPool): ElemPool | null => PilotLedger.filterAggregate(pool),
       scoreKind: () => this.mwRef().decision?.capabilities.score_kind ?? "entropy_conf",
       contextCapability: () => this.mwRef().decision?.capabilities.context ?? null,

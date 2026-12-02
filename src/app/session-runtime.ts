@@ -33,7 +33,7 @@ import { observeReadiness } from "./session-readiness.ts";
 // F76/P3：tab 请求处理体（校验/匹配/切页）在独立模块（主文件只减不增）。
 import { doTabRequest, type TabOpDeps } from "./session-ops-extra.ts";
 // 会话内托管 pilot 驾驶：附着式 driver（状态机/响应投影在独立模块，主文件只加接线）。
-import { SessionPilotDriver } from "./session-driver.ts";
+import { SessionPilotDriver, withRecord } from "./session-driver.ts";
 // pilot 驾驶动作 → 会话 `--record` 平铺动作行（导出器只认一种格式；映射单源在 pilot-record）。
 import { recordRowFromPilotLine } from "./pilot-record.ts";
 import type { PilotRecordLine } from "./pilot-contract.ts";
@@ -390,10 +390,10 @@ export class SessionRuntime {
       case "snapshot": return this.doSnapshot(req);
       case "mark": return this.doMark(req);
       case "tab": return doTabRequest(req, this.tabOpDeps());
-      case "drive": return this.driverFor().drive(req);
+      case "drive": return withRecord(this.opts.record, await this.driverFor().drive(req));
       case "driveCommand": return this.driverFor().command(req);
-      case "driveStatus": return this.driverFor().status();
-      case "driveClose": return this.driverFor().close();
+      case "driveStatus": return withRecord(this.opts.record, await this.driverFor().status());
+      case "driveClose": return withRecord(this.opts.record, await this.driverFor().close());
       case "close": return this.doClose();
       default:
         return { ok: false, code: "config_error", reason: "unknown request type" };
@@ -401,7 +401,7 @@ export class SessionRuntime {
   }
 
   private doOpen(req: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.openInner(req, "open");
+    return this.openInner(req, "open").then((out) => withRecord(this.opts.record, out));
   }
 
   /**
@@ -922,7 +922,7 @@ export class SessionRuntime {
       env: this.opts.env,
       session: () => this.ensureSession(),
       recordPilot: (line) => this.recordPilotLine(line),
-      captureStates: this.opts.record !== null && this.opts.record !== undefined,
+      captureStates: this.opts.record !== null && this.opts.record !== undefined, emitProgress: (line) => this.respond(line),
     });
     return this.driver;
   }

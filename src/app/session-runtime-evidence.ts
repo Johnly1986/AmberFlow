@@ -263,7 +263,7 @@ export async function doSignal(ctx: Ctx, log: (line: string) => void, req: Recor
  *
  * 判定只认 `ctx.waitForTarget`（observe + `hintMatch` 的唯一权威口径）。**不能**用
  * `hint_candidates` 的成员判定：候选数组是"已自证唯一命中、可直接照抄的串"，不是"能命中的
- * 写法"的集合——`button[aria-label="价格"]` 经 `label` 底座能命中，却永远不会出现在候选里；
+ * 写法"的集合——`button[aria-label="筛选"]` 经 `label` 底座能命中，却永远不会出现在候选里；
  * 拿成员判定会把"能点中"误报成"不是 hint"（反向假话），比不给诊断更坏。
  *
  * 触发面严格：`held === false` + **单个** css 族叶子算子 + 首参是字符串；复合信号

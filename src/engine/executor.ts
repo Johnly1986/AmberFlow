@@ -648,7 +648,7 @@ export class BrowserMiddleware {
    *     `ordering/selected_ref/selected_dsh_ref/sort_key`；
    *   - `"pool-order"`：旧池序（可行动优先排序后的首个）——回退开关，线上异常时切回。
    * 只作用于歧义模式（≥2 个 distinct 候选且 `onAmbiguous:"act"`）；单候选与
-   * `on_ambiguous:"fail"` 行为不变。资金敏感步骤（下单/支付）禁用 act 模式，默认 fail。
+   * `on_ambiguous:"fail"` 行为不变。资金敏感步骤（提交/支付）禁用 act 模式，默认 fail。
    */
   ambiguousOrdering: AmbiguousOrdering = "dom-preorder";
   /**
@@ -1169,9 +1169,9 @@ export class BrowserMiddleware {
     page: AnyPage,
     elems: ElemPool,
     forbidden: Set<string>,
-    notes: Record<string, string> | null = null,
+    notes: Record<string, string> | null = null, facts: Record<string, string> | null = null,
   ): Promise<PickProposal> {
-    const picked = await this.pickInner(goal, page, elems, forbidden, notes);
+    const picked = await this.pickInner(goal, page, elems, forbidden, notes, facts);
     const values = Object.values(picked.probs).sort((a, b) => b - a);
     const poolSize = Object.keys(elems).length;
     // 形状用**权威信号**（predictShortlist 的 passthrough 标志），不是从概率条数反推——
@@ -1220,7 +1220,7 @@ export class BrowserMiddleware {
     page: AnyPage,
     elems: ElemPool,
     forbidden: Set<string>,
-    notes: Record<string, string> | null,
+    notes: Record<string, string> | null, facts: Record<string, string> | null = null,
   ): Promise<{ ref: string | null; conf: number; probs: Record<string, number>; passthrough: boolean; abstained?: boolean; choiceLimit?: string }> {  // choiceLimit=超限原因（A2 即取即清）
     // `pickElement`/`pickProposal` 也允许被**单独调用**（测试/外部嵌入方），而 provider 在
     // ready() 里解析——先 ready 才不会把 null 当"没得选"（ready 幂等，run() 路径不重复加载）。
@@ -1303,7 +1303,7 @@ export class BrowserMiddleware {
       const mergedNotes = effectiveNotes(notes, this.siteFactsNotes);
       out = await provider.pick(buildChoiceRequest({
         goal, page, elems: modelElems, forbidden, notes: mergedNotes, narrow: null, k: 8,
-        ...(digest === null ? {} : { stateDigest: digest }),
+        ...(digest === null ? {} : { stateDigest: digest }), ...(facts === null ? {} : { facts }),
       }));
     } catch (err) {
       this.lastPickEvidence = null;
@@ -2631,7 +2631,7 @@ export class BrowserMiddleware {
         }
         // P0-B `meta.policy.act_hint:"strict"`：声明目标解析链（池 hintMatch → ADMIT 回捞
         // → FW8 身份回捞 → rules-only 宽扫）全部未命中时，**不再静默回退到模型自由选**
-        // （R08 实测：未命中的 act hint 被模型换成"酒店"登录入口 → host_not_allowed 中止）。
+        // （R08 实测：未命中的 act hint 被模型换成"登录"入口 → host_not_allowed 中止）。
         // 命令步不受影响（cmdSpace 非空时 curHint 恒 null，命令面自带解析/报错）；
         // widen（缺省）一个字节都不走这里。identityHidden 的隐藏元素仍算未命中（绝不操作）。
         // A3：`act_hint_tier:"strong"` 把弱档胜出改判"未命中"后，strict 也要收口——

@@ -259,7 +259,7 @@ interface Scenario {
   evidence?(ctx: ScenarioContext): Promise<Dict>;
 }
 
-/** 成功路径：`#filter_item_airline` 由规则面命中 → 点击 → `window.__hits` 记账 → done 信号成立。 */
+/** 成功路径：`#filter_item_group` 由规则面命中 → 点击 → `window.__hits` 记账 → done 信号成立。 */
 const GOAL_AIRLINE_CLICKED =
   `(() => (Array.isArray(window.__hits) ? window.__hits : []).includes("filter_item_airline"))()`;
 
@@ -298,8 +298,8 @@ interface ScrollGeometry { scrollTop: number; scrollHeight: number; clientHeight
 const SCENARIOS: Scenario[] = [
   {
     name: "success-filter-bar",
-    run: async ({ mw, page, origin }) => await mw.run("点击航空公司筛选", `${origin}/filter-bar.html`, {
-      targetHint: "#filter_item_airline",
+    run: async ({ mw, page, origin }) => await mw.run("点击分组筛选", `${origin}/filter-bar.html`, {
+      targetHint: "#filter_item_group",
       goalSignalFn: async (p) => Boolean(await p.evaluate(GOAL_AIRLINE_CLICKED)),
       page,
       verbose: false,

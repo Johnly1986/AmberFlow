@@ -173,7 +173,7 @@ const RESCUE_KINDS = {
 - **示例文案**（v2 修订）：
   1. 人工步（action）：「需要你本人完成一步：短信验证码只能你收（引擎不代收）。浏览器窗口已打开，完成后回这里按 Enter；输入 n 放弃——放弃不会自动重试，已完成的步骤和截图都保留在结果里。」
   2. 缺值（value）：「还缺一个值：优惠码。用 `--slot coupon=…` 重跑最快（只用于本次运行，不进日志）。没有值就先别跑，引擎不会替你编。」
-  3. 人工步复核失败（action，signal_not_held 场景——五态里用户最困惑的时刻，防话术漂移的压力测试文案）：「你按了 Enter，但页面还没出现声明的完成信号（订单列表页）。确认操作已完成就检查信号定义是否过期；没完成就回浏览器继续操作后重新确认。」
+  3. 人工步复核失败（action，signal_not_held 场景——五态里用户最困惑的时刻，防话术漂移的压力测试文案）：「你按了 Enter，但页面还没出现声明的完成信号。确认操作已完成就检查信号定义是否过期；没完成就回浏览器继续操作后重新确认。」
   4. Agent 面（agent_hint 结构化字段，en，拆成三层而非叙事段落）：`{ fact: "STOP needs_human: 2FA required; engine won't fake a human", recommended_action: "ask the user ONCE to run `amber run <id> --headful`", stop_condition: "retry the same run at most once, then report and stop" }`
 
   （v2 删除原 GUI 危险确认示例：GUI 通道明确不进本期，示例不得携带本期不存在的通道超时值——「2 分钟不选视为拒绝」与 §7「默认无超时」红线冲突。）

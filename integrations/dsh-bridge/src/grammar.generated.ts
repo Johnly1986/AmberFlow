@@ -21,7 +21,7 @@ export const PLAN_PLAYBOOK_SHORT = "高效规划六步法 v2.1（走查先行）
 
 export const STOP_ESCALATION_TEXT = "同一停因按 next 修正后重跑仍出现 2 次以上 → 停手：如实上报 stopCode / reason / 已试过的修正，等待人或上游决策；不要再自行迭代脚本或重试。";
 
-export const OVERVIEW_TEXT = "AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。\n什么时候用：在真实网站上跑可验证的流程（采集、下单、巡检、回归），并要求每步有结构化证据与完成裁决。\n从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。";
+export const OVERVIEW_TEXT = "AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。\n什么时候用：在真实网站上跑可验证的流程（采集、提交、巡检、回归），并要求每步有结构化证据与完成裁决。\n从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。";
 
 export const RESCUE_AGENT_HINTS: Readonly<Record<string, { fact: string; recommended_action: string; stop_condition: string }>> = {
   "action": {

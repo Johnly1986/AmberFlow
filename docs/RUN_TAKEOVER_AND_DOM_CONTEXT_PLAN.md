@@ -121,7 +121,7 @@ attach 指引（evidence_dir + 接管方法）；桥内长连接接管归 T3。
 - **缺口一（观察面）**：observe/inspect/歧义证据的候选行没有祖先链与语义地标——
   Agent 看平铺行无法判断「两个『提交』分别在不同容器里」还是「同容器真同名控件」。
 - **缺口二（匹配面）**：hint 6 形状闭集（hint.ts `parseHint`）没有容器限定形状；
-  flow 内无法表达「购物车区的提交按钮」。页面无 id/data-test 时只剩词面，必歧义。
+  flow 内无法表达「清单区的提交按钮」。页面无 id/data-test 时只剩词面，必歧义。
   observe 的 `selector` 收窄（任意 CSS 含后代组合器）只是观察面过滤，不能写成 flow 锚点。
 - **动 hint 语法的既有纪律**：`parseHint` 是唯一解析器，池侧（rules）与 DOM 侧（extraction
   回捞）两个匹配底座靠同一份形状解析，历史上漂移过两次——扩形状必须四面成对改
@@ -131,7 +131,7 @@ attach 指引（evidence_dir + 接管方法）；桥内长连接接管归 T3。
 
 > **F82 注记（2026-11-16，in-row 行锚落地后回看）**：本节 D2 的"内容身份"诉求已由
 > `in-row:<token>` 行锚尾缀（`docs/ROW_ANCHOR_HINT_PLAN.md` 批 1）收口——同名重复按钮网格
-> 按**行内容**（航班号/订单号/商品名）锚定，观察/建议/歧义证据全链闭环（row_texts dup 门控
+> 按**行内容**（行标识/编号/条目名）锚定，观察/建议/歧义证据全链闭环（row_texts dup 门控
 > 采集 + suggestHints 第 5 档自证候选 + in-row 三案诊断）。**F83 注记（row-index 批 2）**：
 > **序数类**诉求（排序榜/排序命令后点第 N 行——内容按定义易变、顺序才是目标定义）由
 > `row-index:N` 顺序行锚收口（`docs/ROW_INDEX_HINT_PLAN.md` v1.0；组合守卫
@@ -163,7 +163,7 @@ attach 指引（evidence_dir + 接管方法）；桥内长连接接管归 T3。
 #### D2：hint 第 7 形状「容器限定」（P2，匹配面变更，挂 BACKLOG #2 之后）
 
 1. **形状提案**（具体形式评审定，倾向最小化）：容器段 + 组合器 + 元素段，两段各自
-   复用既有 6 形状之一的解析（如 `[aria-label=购物车] > 提交`）。只加一个组合器，
+   复用既有 6 形状之一的解析（如 `[aria-label=清单] > 提交`）。只加一个组合器，
    不引入通用 CSS（容器/后代选择器照抄进 hint 的老问题：解析得出但永不命中，
    INTERACTIVE_SESSION.md 已点名）。
 2. **四面成对改**：`parseHint`（新 kind）→ `rules.hintMatch` 池侧（匹配时按祖先链/

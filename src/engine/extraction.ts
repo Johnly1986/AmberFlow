@@ -44,6 +44,7 @@ import { ADMIT_SEL, POOL_SEL, SURFACE_SELECTORS, admitSelectorWithJsFor, type Su
 import { firstOf, framesOf, urlOf } from "./page-shapes.ts";
 import { frameGateOf } from "./frame-scope.ts";
 import type { Elem, ElemLabelSource, ElemPool } from "./elem-model.ts";
+import { dedupeCriteria, keepActionableOnly } from "./criteria-dedup.ts";
 export {
   ACTION_ADAPTERS, ELEM_LABEL_SOURCES, actionCapabilities, elemFamily, esig, extractSlots, filterElemsByFamily, firstIfSame, orderElemsByFamily,
 } from "./elem-model.ts";
@@ -420,7 +421,7 @@ export async function candidateMeta(page: PageLike): Promise<Array<{ i: number; 
 /**
  * R2b：指令与候选 label 的词面重叠判定（ASCII 词 + CJK 二元组）。
  * 零重叠 = 池里可能与指令词面相关的候选一个都没有——模型在"盲选"
- * （m.ctrip 实证：指令"出发地" vs 提名"组合交通出行"，conf 0.71 照样过闸）。
+ * （实测：指令与提名零字面重叠时 conf 仍可能很高，照样过闸）。
  * 宽扫恢复的第二个触发器判据；纯函数，可单测。
  */
 export function lexicalOverlap(instruction: string, label: string): boolean {
@@ -499,7 +500,7 @@ export function criteriaView(
   ordered.forEach(([ref, e], i) => {
     if (forbidden.has(ref)) return;
     const note = notes?.[ref] ? ` ${notes[ref]}` : "";
-    const attrs = (e.data_test ? ` [test=${e.data_test}]` : "") + (e.href ? ` -> ${e.href}` : "") + note;
+    const attrs = (e.data_test ? ` [test=${e.data_test}]` : "") + (e.href ? ` -> ${e.href}` : "") + (e.inViewport === false ? " [offscreen]" : "") + note; // 视口外标 [offscreen]：点之前必然要滚动，让模型区分"没有"与"在下面"（只报事实）。
     if (aligned) {
       const [role, name] = ariaLines![i]!;
       const ours = e.label;
@@ -512,15 +513,14 @@ export function criteriaView(
       crit[ref] = `${e.tag} "${e.label}"${attrs}`;
     }
   });
-  // duplicate strings are zero-information for the classifier: disambiguate them
-  // with the container identity line captured by addNearContext.
+  // duplicate strings are zero-information: disambiguate with the container identity line (addNearContext).
   const counts = new Map<string, number>();
   for (const v of Object.values(crit)) counts.set(v, (counts.get(v) ?? 0) + 1);
   for (const [ref, v] of Object.entries(crit)) {
     const near = elems[ref]?.near;
     if ((counts.get(v) ?? 0) > 1 && near) crit[ref] = `${v} [near=${near}]`;
   }
-  return crit;
+  dedupeCriteria(crit, elems, forbidden, ordered); keepActionableOnly(crit, elems); return crit;
 }
 
 /**

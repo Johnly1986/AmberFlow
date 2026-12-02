@@ -42,6 +42,7 @@ import {
   SESSION_SCROLL_TARGETS,
   SESSION_TAB_ACTIONS,
   SESSION_TIMEOUTS,
+  SESSION_WATCHDOG,
   SESSION_WINDOW_MODES,
   SESSION_ELEMENT_VIEW_FACES,
   SESSION_ELEMENT_VIEW_FIELDS,
@@ -55,14 +56,14 @@ import {
   AMBIGUITY_MAX_CANDIDATES as ENGINE_AMBIGUITY_MAX_CANDIDATES,
   AMBIGUITY_ORIGIN_MAX as ENGINE_AMBIGUITY_ORIGIN_MAX,
 } from "../src/engine/ambiguity.ts";
-import { FULL_LABEL_MAX as ENGINE_FULL_LABEL_MAX } from "../src/engine/elem-model.ts";
+import { FULL_LABEL_MAX as ENGINE_FULL_LABEL_MAX, type ElemPool } from "../src/engine/elem-model.ts";
 import { frameChainValueProblem } from "../src/engine/hint.ts";
 import { OBSERVE_HARD_MAX as ENGINE_OBSERVE_HARD_MAX, OBSERVE_DEFAULT_MAX as ENGINE_OBSERVE_DEFAULT_MAX } from "../src/engine/observe.ts";
 import { EXTRACT_JS, OBSERVE_JS, ROW_CLIMB_JS, STRUCTURE_HELPERS_JS } from "../src/engine/pool-js.ts";
 import { suggestHints } from "../src/engine/rules.ts";
 import { projectFrameExclusions, projectHandoff, projectStarted } from "../src/app/session-driver.ts";
 import {
-  FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, topLocatorFacts, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
+  FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, topLocatorFacts, topPicksOf, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
 import { PILOT_ABSTAIN_REASONS, PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts, type PilotHandoff } from "../src/app/pilot-contract.ts";
 
@@ -190,8 +191,8 @@ function checkBounds(): string[] {
   };
   range("SESSION_DRIVE_LIMITS.maxSteps", SESSION_DRIVE_LIMITS.maxStepsMin, SESSION_DRIVE_LIMITS.maxStepsMax);
   range("SESSION_DRIVE_LIMITS.confFloor", SESSION_DRIVE_LIMITS.confFloorMin, SESSION_DRIVE_LIMITS.confFloorMax);
-  range("SESSION_TIMEOUTS.goto", SESSION_TIMEOUTS.gotoMinMs, SESSION_TIMEOUTS.gotoMaxMs);
   range("SESSION_TIMEOUTS.wait", SESSION_TIMEOUTS.waitMinMs, SESSION_TIMEOUTS.waitMaxMs);
+  range("SESSION_WATCHDOG.engineSilent", SESSION_WATCHDOG.floorMs, SESSION_WATCHDOG.engineSilentMs);
   range("SESSION_IDLE.engineCli", SESSION_IDLE.engineCliMinMs, SESSION_IDLE.engineCliMaxMs);
   range("SESSION_IDLE.config", SESSION_IDLE.configMinMs, SESSION_IDLE.configMaxMs);
   range("SESSION_CONCURRENCY.config", SESSION_CONCURRENCY.configMinSessions, SESSION_CONCURRENCY.configMaxSessions);
@@ -206,10 +207,6 @@ function checkBounds(): string[] {
   }
   if (SESSION_TIMEOUTS.waitDefaultMs < SESSION_TIMEOUTS.waitMinMs || SESSION_TIMEOUTS.waitDefaultMs > SESSION_TIMEOUTS.waitMaxMs) {
     problems.push("SESSION_TIMEOUTS.waitDefaultMs 必须落在 wait 区间内");
-  }
-  if (SESSION_TIMEOUTS.timeoutFloorMs > SESSION_TIMEOUTS.opDefaultMs
-    || SESSION_TIMEOUTS.timeoutFloorMs > SESSION_TIMEOUTS.openDefaultMs) {
-    problems.push("SESSION_TIMEOUTS.timeoutFloorMs 不能高于 op/open 读超时缺省");
   }
   if (SESSION_TIMEOUTS.reaperFloorMs > SESSION_TIMEOUTS.reaperDefaultMs) {
     problems.push("SESSION_TIMEOUTS.reaperFloorMs 不能高于 reaper 间隔缺省");
@@ -289,17 +286,16 @@ function renderGenerated(): string {
     ["configMinSessions", SESSION_CONCURRENCY.configMinSessions],
     ["configMaxSessions", SESSION_CONCURRENCY.configMaxSessions],
   ]));
-  parts.push(objectSource("BRIDGE_SESSION_TIMEOUTS", "读超时缺省与工具面数值界（goto / wait_for）。", [
-    ["opDefaultMs", SESSION_TIMEOUTS.opDefaultMs],
-    ["openDefaultMs", SESSION_TIMEOUTS.openDefaultMs],
+  parts.push(objectSource("BRIDGE_SESSION_TIMEOUTS", "idle reaper 与 `wait_for` poll window（读超时已移除：超时只表示真故障）。", [
     ["reaperDefaultMs", SESSION_TIMEOUTS.reaperDefaultMs],
-    ["timeoutFloorMs", SESSION_TIMEOUTS.timeoutFloorMs],
     ["reaperFloorMs", SESSION_TIMEOUTS.reaperFloorMs],
-    ["gotoMinMs", SESSION_TIMEOUTS.gotoMinMs],
-    ["gotoMaxMs", SESSION_TIMEOUTS.gotoMaxMs],
     ["waitMinMs", SESSION_TIMEOUTS.waitMinMs],
     ["waitMaxMs", SESSION_TIMEOUTS.waitMaxMs],
     ["waitDefaultMs", SESSION_TIMEOUTS.waitDefaultMs],
+  ]));
+  parts.push(objectSource("BRIDGE_SESSION_WATCHDOG", "引擎 stdio 静默看门狗（真故障判定，不是预算）。", [
+    ["engineSilentMs", SESSION_WATCHDOG.engineSilentMs],
+    ["floorMs", SESSION_WATCHDOG.floorMs],
   ]));
   parts.push(handoffCapsSource());
   parts.push(evidenceCapsSource());
@@ -384,11 +380,19 @@ function checkHandoffCaps(): string[] {
     nav_error: longText, off_envelope: longText,
     model_abstain: { pool_size: 3, asks: 2, extra: 1 } as unknown as { pool_size: number; asks: number },
     observation: { pool_size: 3, forbidden: 1, empty_labels: 0, extra: 1 } as unknown as ObservationFacts,
+    top_k: Array.from({ length: 9 }, (_, i) => ({ ref: `${"r".repeat(60)}${i}`, label: longText, score: 0.123456 })),
   });
   expectEngineCap(problems, "nav_error", String(factsView["nav_error"]).length);
   expectEngineCap(problems, "off_envelope", String(factsView["off_envelope"]).length);
   expectEngineCap(problems, "model_abstain", Object.keys(factsView["model_abstain"] as object).length);
   expectEngineCap(problems, "observation", Object.keys(factsView["observation"] as object).length);
+  const topView = Array.isArray(factsView["top_k"]) ? factsView["top_k"] as Array<Record<string, unknown>> : [];
+  const topRef = topView[0]?.["ref"];
+  const topLabel = topView[0]?.["label"];
+  expectEngineCap(problems, "top_k", topView.length);
+  expectEngineCap(problems, "top_k[].ref", typeof topRef === "string" ? topRef.length : 0);
+  expectEngineCap(problems, "top_k[].label", typeof topLabel === "string" ? topLabel.length : 0);
+  if (topView[0]?.["score"] !== 0.123) problems.push("handoff top_k[].score：必须收敛到三位小数（不把浮点尾巴交给 Agent）");
   const topFacts = topStopFacts({
     nav_error: longText, off_envelope: longText,
     model_abstain: { pool_size: 3, asks: 2 }, observation: { pool_size: 3, forbidden: 1, empty_labels: 0 },
@@ -406,6 +410,15 @@ function checkHandoffCaps(): string[] {
     || producerOf("observation") !== Object.keys(topFacts["observation"] as object).length) {
     problems.push("handoff model_abstain/observation：producer 列必须等于顶层投影实测键数");
   }
+  // producer 列同样按生成侧实测（`topPicksOf`）：条数 5 / ref 24 / label 40。
+  const longRef = "r".repeat(60);
+  const producerTop = topPicksOf(
+    { probs: Object.fromEntries(Array.from({ length: 9 }, (_, i) => [`${longRef}${i}`, 1 - i / 10])) },
+    { [longRef]: { label: "L".repeat(80) } } as unknown as ElemPool,
+  );
+  if (producerOf("top_k") !== (producerTop?.length ?? -1)) problems.push("handoff top_k：producer 列必须等于 topPicksOf 实测条数");
+  if (producerOf("top_k[].ref") !== String(producerTop?.[0]?.ref ?? "").length) problems.push("handoff top_k[].ref：producer 列必须等于 topPicksOf 实测文本界");
+  if (producerOf("top_k[].label") !== String(producerTop?.[0]?.label ?? "").length) problems.push("handoff top_k[].label：producer 列必须等于 topPicksOf 实测文本界");
   const abuse = projectHandoff({
     stop_code: "needs_value", step_id: 1, goal_digest: "g",
     why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
@@ -733,6 +746,53 @@ function checkHandoffProjection(): string[] {
   }
   for (const key of declared) {
     if (!emitted.includes(key)) problems.push(`handoff：表登记 exposed '${key}'，但桥投影 driveHandoff 不产它`);
+  }
+  return problems;
+}
+
+/**
+ * 交接块**引擎列**的通用覆盖断言（防止「表登记、码不产」静默复发——只校验桥面与表时，
+ * 引擎列可以长期是没人核对的假事实）：构造一个**满载**交接对象（每个可选事实都填满），
+ * 断言表里 `exposed !== null` 的每个顶层键都真的出现在 `projectHandoff` 视图里，并反向
+ * 断言引擎发的每个顶层键都在表里登记。`summary` 是桥面改名键（引擎侧在 `why_stuck.summary`）。
+ */
+function checkHandoffEngineCoverage(): string[] {
+  const problems: string[] = [];
+  const text = "x".repeat(1200);
+  const loaded = projectHandoff({
+    stop_code: "low_confidence", step_id: 7, goal_digest: text,
+    why_stuck: { summary: text, evidence: {} }, what_would_unblock: [text, text],
+    evidence_refs: { screenshot: text, dom: text }, url: text,
+    low_confidence_kind: "model-unsure", nav_error: text, off_envelope: text,
+    model_abstain: { pool_size: 3, asks: 2 }, top_k: [{ ref: "e1", label: "L", score: 0.5 }],
+    observation: { pool_size: 3, forbidden: 1, empty_labels: 0 }, expect_url: text,
+    needs_value: { target: text, key: text, ref: text }, resume_hint: { hint: text, missed: true },
+    frames_excluded: [{ origin: text, index: 0 }], final_signal: text, signal_source: "predeclared",
+    abstain_reason: "no-valid-target", unblock_actions: [{ cmd: "resume", args: { value: text } }],
+    policy_refused: { key: text, requested: text, effective: "denied" },
+    precondition_named: { name: "modal-blocking", evidence: text },
+    weak_picks: [{ step: 1, target: text, conf: 0.1, picked_by: "model" }],
+  } as unknown as PilotHandoff);
+  const declared = new Set<string>();
+  const allowedTop = new Set<string>();
+  for (const row of SESSION_HANDOFF_CAP_TABLE) {
+    if (typeof row.exposed === "string") declared.add(row.exposed);
+    // 反向断言按**字段首段**归一（`why_stuck.summary` → why_stuck、`top_k[].ref` → top_k）：
+    // 表以「字段路径」记账，引擎以「顶层对象」发键，两者只共享首段。
+    allowedTop.add(row.field.split(".")[0]!.replace(/\[\]$/, ""));
+  }
+  for (const key of declared) {
+    const present = key === "summary"
+      ? typeof (loaded["why_stuck"] as Record<string, unknown>)["summary"] === "string"
+      : key in loaded;
+    if (!present) {
+      problems.push(`handoff：表登记 exposed '${key}'，但引擎 projectHandoff 满载视图不产它（引擎列与表脱钩；桥会等一个永不到来的键）`);
+    }
+  }
+  for (const key of Object.keys(loaded)) {
+    if (!declared.has(key) && !allowedTop.has(key)) {
+      problems.push(`handoff：引擎 projectHandoff 发 '${key}'，但 SESSION_HANDOFF_CAP_TABLE 未登记 exposed`);
+    }
   }
   return problems;
 }
@@ -1071,7 +1131,7 @@ function main(argv: readonly string[]): number {
   }
   const problems = [
     ...checkSets(), ...checkEngineContract(), ...checkOpMapping(), ...checkBounds(),
-    ...checkHandoffCaps(), ...checkHandoffProjection(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
+    ...checkHandoffCaps(), ...checkHandoffProjection(), ...checkHandoffEngineCoverage(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
     ...checkElementViewLimits(), ...checkElementViewFields(),
   ];
   // 生成物快照先算齐（契约自检失败时也要能报错，故 render 只在通过后调用）。

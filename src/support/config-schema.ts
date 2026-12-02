@@ -63,6 +63,7 @@ export const CONFIG_GROUPS: readonly ConfigGroupSpec[] = [
       { key: "AMBERFLOW_DECISION_STATE_CONTEXT", usedAt: "`src/model/decision-service.ts`（choice 题上下文）", default: "1", description: "1 = choice 题带 url/title/正文；0 = 只带 goal" },
       { key: "AMBERFLOW_DECISION_MIN_OPTIONS", usedAt: "`src/model/decision-service.ts`（choice 选项下限）", default: "1", description: "choice 选项下限；自托管 JevK5 用 2" },
       { key: "AMBERFLOW_DECISION_HEADERS", usedAt: "`src/model/decision-service.ts`（额外请求头）", description: "额外请求头（JSON 对象，如 {\"x-opencode-session\":\"…\"}）；空/坏 JSON = 不带头。路由头与 Authorization 分开：前者路由，后者身份", secret: true },
+      { key: "AMBERFLOW_DECISION_LOG", usedAt: "`src/support/decision-log.ts`（决策上下文调试日志）", description: "决策上下文日志落点（JSONL）：配置后把每次询问的线请求（state/questions/criteria）与答复投影追加进去；空 = 不记录。含页面文本，落点不要放进仓库" },
     ],
   },
   {

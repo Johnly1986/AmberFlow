@@ -19,6 +19,7 @@
  * 观察与投票原语注入；`ready` 让"模型不在位"如实回 `no_model`，而不是伪装成弃权。
  */
 import { DEFAULT_CONF_FLOOR } from "../support/config-schema.ts";
+import { CANDIDATE_FACT_MAX_CHARS_PER_ITEM, CANDIDATE_FACT_MAX_TOTAL_CHARS } from "./decision-ask-contract.ts";
 import type { ProviderCapabilities, ProviderPage } from "../support/decision-provider-contract.ts";
 import type {
   DecisionAccounting, DecisionAsk, DecisionAskIntent, DecisionAskLadderCode, DecisionAskOutcome,
@@ -50,9 +51,9 @@ export interface DecisionAskHost {
   ready(): Promise<{ rulesOnly: boolean; configError?: string | null }>;
   /** 抽池：wide=false = 窄/默认可视窗；wide=true = 低置信宽扫视图。失败可抛（引擎按宽扫失败处理）。 */
   extract(page: ProviderPage, wide: boolean): Promise<ElemPool>;
-  /** 池内闭集投票（唯一模型询问通道；模型只票 ref，不生成动作）。 */
+  /** 池内闭集投票（唯一模型询问通道；模型只票 ref，不生成动作）。`facts` 已由引擎预算裁剪。 */
   pick(goal: string, page: ProviderPage, pool: ElemPool, forbidden: Set<string>,
-      notes: Record<string, string> | null): Promise<PickProposal>;
+      notes: Record<string, string> | null, facts?: Record<string, string> | null): Promise<PickProposal>;
   /** 候选窗剔除（无角色聚合容器）；null = 不剔除。 */
   filter(pool: ElemPool): ElemPool | null;
   /** 把握数解释档（floor 闸门怎么读 `score`）；null = 面未声明，回执按 entropy_conf 记。 */
@@ -75,11 +76,21 @@ export function gateOf(shape: PickProposal["shape"]): "full" | "shortlist" | nul
 }
 
 /** floor 闸门（shape 分档，与执行期 4d 同口径；弃权不进这里——它直接停）。 */
+/**
+ * passthrough 档的最小「top1 − top2」间隔。为什么闸门要看它：top1 分不开真假——
+ * 实测真决策 top1 0.744–0.996、噪声 0.095–0.901 完全重叠；而 margin 真决策 0.744+、
+ * 噪声 0.000–0.140，两者不重叠。单选项没有"第二高"，不设间隔要求。
+ */
+const MARGIN_FLOOR = 0.25;
 export function passesFloor(p: PickProposal, confFloor: number): boolean {
   const gate = gateOf(p.shape);
-  if (gate === "full") return p.entropyConf >= confFloor;
+  if (gate === "full") return p.entropyConf >= confFloor && marginOk(p);
   if (gate === "shortlist") return !(p.shape.options > 1 && (p.pTop1 ?? 0) < confFloor);
   return false;
+}
+function marginOk(p: PickProposal): boolean {
+  if (p.shape.options < 2 || p.margin === null) return true;
+  return p.margin >= MARGIN_FLOOR;
 }
 
 /** 宽扫抽池：失败如实 null（与执行期宽扫同为观察增强，不把异常当结论）。 */
@@ -113,9 +124,15 @@ function capabilityAllows(cap: ProviderCapabilities["context"] | null, layer: "L
 function producedChars(
   layer: "L0" | "L1" | "L2" | "L3" | "L4",
   goal: string, pool: ElemPool | null, notes: Record<string, string> | null,
+  facts: Record<string, string> | null = null,
 ): number {
   if (layer === "L0") return typeof goal === "string" ? goal.trim().length : 0;
-  if (layer === "L1") return (pool === null ? 0 : Object.keys(pool).length) * LAYER1_CHARS_PER_CANDIDATE;
+  if (layer === "L1") {
+    const base = (pool === null ? 0 : Object.keys(pool).length) * LAYER1_CHARS_PER_CANDIDATE;
+    // 候选事实是真实追加进 L1 渲染的字符：不加上它们，回执就会比 wire 少算。
+    const extra = facts === null ? 0 : Object.values(facts).reduce((n, s) => n + s.length + 1, 0);
+    return base + extra;
+  }
   if (layer === "L2") return notes === null ? 0 : Object.keys(notes).length === 0 ? 0 : JSON.stringify(notes).length;
   if (layer === "L4") {
     const sf = notes === null ? undefined : notes["site_facts"];
@@ -132,21 +149,25 @@ function producedChars(
 function layerReceipt(
   layer: "L0" | "L1" | "L2" | "L3" | "L4", ctx: ReceiptContext,
   goal: string, pool: ElemPool | null, notes: Record<string, string> | null,
+  facts: Record<string, string> | null = null, factsTruncated = false,
 ): DecisionLayerReceipt {
   if ((layer === "L3" || layer === "L4") && !capabilityAllows(ctx.capability, layer)) {
     return { layer, status: "unsupported", chars: 0 };
   }
-  const produced = producedChars(layer, goal, pool, notes);
+  const produced = producedChars(layer, goal, pool, notes, facts);
+  // DC1.3：候选事实被预算裁过就必须如实回执（链上其它层用同形 `truncated`）。
+  const factClip = layer === "L1" && factsTruncated;
   const segs = ctx.segments.filter((s) => s.layer === layer);
   if (segs.length === 0) {
-    return produced === 0 ? { layer, status: "absent", chars: 0 } : { layer, status: "sent", chars: produced };
+    return produced === 0 ? { layer, status: "absent", chars: 0 }
+      : { layer, status: "sent", chars: produced, ...(factClip ? { truncated: true } : {}) };
   }
   // 段校验 fail-closed：无端口 / face 未注册 / 段未注册或层不符 → rejected（询问照常继续）。
   if (ctx.ports === undefined) return { layer, status: "rejected", chars: 0 };
   if ((ctx.ports.faces?.(ctx.face) ?? null) === null) return { layer, status: "rejected", chars: 0 };
   let chars = produced;
   let budget = 0;
-  let truncated = false;
+  let truncated = factClip;
   for (const s of segs) {
     const reg = ctx.ports.segments?.(s.kind);
     if (reg === undefined || reg === null || reg.layer !== layer) return { layer, status: "rejected", chars: 0 };
@@ -169,29 +190,99 @@ export function contextLayerReceipts(q: {
   segments?: DecisionSegment[];
   face?: string;
   ports?: DecisionAskPorts;
+  /** 本次真实装进 L1 的候选事实（引擎已按预算裁剪；缺省 = 无事实，回执与旧形状一致）。 */
+  facts?: Record<string, string> | null;
+  /** 候选事实是否被预算裁剪过（真 = L1 回执带 `truncated`，DC1.3）。 */
+  factsTruncated?: boolean;
 }): DecisionLayerReceipt[] {
   return layerReceipts(
     { segments: q.segments ?? [], capability: q.capability, ports: q.ports, face: q.face ?? "run" },
-    q.goal, q.pool, q.notes,
+    q.goal, q.pool, q.notes, q.facts ?? null, q.factsTruncated === true,
   );
 }
 
 /** 五层回执（顺序固定 L0→L4；层闭集不得增第六层）。 */
 function layerReceipts(
   ctx: ReceiptContext, goal: string, pool: ElemPool | null, notes: Record<string, string> | null,
+  facts: Record<string, string> | null = null, factsTruncated = false,
 ): DecisionLayerReceipt[] {
-  return (["L0", "L1", "L2", "L3", "L4"] as const).map((layer) => layerReceipt(layer, ctx, goal, pool, notes));
+  return (["L0", "L1", "L2", "L3", "L4"] as const)
+    .map((layer) => layerReceipt(layer, ctx, goal, pool, notes, facts, factsTruncated));
 }
 
 /** 弃权回执：`executionPool` 为最后一次真实询问所用的池（窄问弃权 = null；宽扫后 = 宽池）。 */
 function abstained(
   executionPool: ElemPool | null, ladder: DecisionAskLadderCode[], asked: number,
-  layers: DecisionLayerReceipt[], detail?: string,
+  layers: DecisionLayerReceipt[], detail?: string, signal?: PickProposal,
 ): DecisionAskOutcome {
   return {
     kind: "abstained", executionPool, reason: { code: "low_confidence", ...(detail === undefined ? {} : { detail }) },
-    ladder, asked, context: { layers },
+    ladder, asked,
+    ...(signal === undefined ? {} : { signal }),
+    context: { layers },
   };
+}
+
+/**
+ * L1 候选事实的**形状与预算**单点（领域无关）：只保留池内 ref、折叠空白、逐条与总量有界。
+ * 不解释键值语义——那是端口的事。`truncated` 如实回执（任一条被裁或总量超限）。
+ */
+export function budgetCandidateFacts(
+  raw: Record<string, string> | null, refs: readonly string[],
+): { facts: Record<string, string> | null; truncated: boolean } {
+  if (raw === null) return { facts: null, truncated: false };
+  const allowed = new Set(refs);
+  const out: Record<string, string> = {};
+  let total = 0;
+  let truncated = false;
+  for (const [ref, value] of Object.entries(raw)) {
+    if (!allowed.has(ref) || typeof value !== "string") continue;
+    let line = value.replace(/\s+/g, " ").trim();
+    if (line === "") continue;
+    if (line.length > CANDIDATE_FACT_MAX_CHARS_PER_ITEM) {
+      line = line.slice(0, CANDIDATE_FACT_MAX_CHARS_PER_ITEM);
+      truncated = true;
+    }
+    if (total + line.length + 1 > CANDIDATE_FACT_MAX_TOTAL_CHARS) { truncated = true; break; }
+    out[ref] = line;
+    total += line.length + 1;
+  }
+  return { facts: Object.keys(out).length === 0 ? null : out, truncated };
+}
+
+/** 一次询问内的 L1 事实状态（同一询问只取一次；宽扫重编号后重置重取）。 */
+interface CandidateFactState { facts: Record<string, string> | null; truncated: boolean }
+
+/**
+ * 取一次 L1 候选事实（端口失败 = 无事实，不阻断询问）。ref 是位置键：调用方在池重编号后
+ * 必须重置 `state` 再取，否则文本会指到别的元素。
+ */
+export async function loadCandidateFacts(
+  port: NonNullable<DecisionAskPorts["candidateFacts"]>, state: CandidateFactState,
+  page: ProviderPage, goal: string, elems: ElemPool,
+): Promise<void> {
+  if (state.facts !== null) return;
+  const refs = Object.keys(elems);
+  let raw: Record<string, string> | null = null;
+  try {
+    raw = await port({ refs, page, url: urlOf(page), goal });
+  } catch { raw = null; }
+  const got = budgetCandidateFacts(raw, refs);
+  state.facts = got.facts;
+  state.truncated = got.truncated;
+}
+
+/** 同质候选判定（领域无关）：可行动候选 ≥4 且去重后的 tag+label 少于六成。 */
+export function duplicateHeavy(elems: ElemPool, forbiddenRefs: Set<string>): boolean {
+  const keys = new Map<string, number>();
+  let n = 0;
+  for (const [ref, e] of Object.entries(elems)) {
+    if (forbiddenRefs.has(ref)) continue;
+    n += 1;
+    const k = `${e.tag}\u0000${e.label}`;
+    keys.set(k, (keys.get(k) ?? 0) + 1);
+  }
+  return n >= 4 && keys.size / n < 0.6;
 }
 
 /**
@@ -219,11 +310,26 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
         } catch { text = null; }
         return effectiveNotes(notes, text);
       };
+      // 页面级步注记（上一步结果）：挂不到候选行，用保留键并入 notes；端口缺省 = 形状不变。
+      const stepNotesPort = opts.ports?.stepNotes;
+      const withStepNotes = async (notes: Record<string, string> | null): Promise<Record<string, string> | null> => {
+        let text: string | null = null;
+        try { text = stepNotesPort === undefined ? null : await stepNotesPort.text(); } catch { text = null; }
+        if (text === null || text.trim() === "") return notes;
+        return { ...(notes ?? {}), last_action: text.trim().slice(0, 60) };
+      };
       const ready = await host.ready();
+      const factsPort = opts.ports?.candidateFacts;
+      // L1 事实档是**面声明**的能力（缺省关）：run 面不注册端口也不开档 ⇒ 恒不触发。
+      const wantFacts = profile.discriminate === true && factsPort !== undefined;
+      const factState: CandidateFactState = { facts: null, truncated: false };
       const receipts = (pool: ElemPool | null, notes: Record<string, string> | null): DecisionLayerReceipt[] =>
         layerReceipts({
           segments: intent.segments ?? [], capability: host.contextCapability(), ports: opts.ports, face: profile.face,
-        }, goal, pool, notes);
+        }, goal, pool, notes, factState.facts, factState.truncated);
+      const loadFacts = async (elems: ElemPool): Promise<void> => {
+        if (factsPort !== undefined) await loadCandidateFacts(factsPort, factState, page, goal, elems);
+      };
 
       // ⓪ 模型不在位 = 如实 no_model（绝不装会抛的 runtime，也不伪装弃权）。
       // 本地工件路径坏（configError）同样是「模型不可用」，不能降级成 low_confidence。
@@ -245,26 +351,46 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
 
       // ② 账本：禁选按 lifetime 策略重映射到本视图；注记只表达已试负面证据（无 = null）。
       let forbidden = accounting.forbiddenRefs(pool);
-      let notes = await enrichNotes(accounting.notesFor(pool, { url: urlOf(page), instruction }));
+      let notes = await withStepNotes(await enrichNotes(accounting.notesFor(pool, { url: urlOf(page), instruction })));
 
       // ③ 窄问：弃权（choiceRef=null）与执行期 abstain 同源——直接停，不付宽扫重问。
       //    `proposal.abstained` 区分"模型说这些都不行"与"引擎没拿到可用选择"：两者同样不付
       //    宽扫（重问同一批候选不会让模型改主意），但 detail 让调用方能把两者分开归因。
       let asked = 1;
-      let proposal = await host.pick(goal, page, pool, forbidden, notes);
+      // 同质候选（一堆同名按钮）先补 L1 事实再问：否则模型在逐字相同的行里只能猜。
+      if (wantFacts && duplicateHeavy(pool, forbidden)) await loadFacts(pool);
+      let proposal = await host.pick(goal, page, pool, forbidden, notes, factState.facts);
       if (proposal.choiceRef === null) {
         return abstained(null, [], asked, receipts(pool, notes),
-          proposal.abstained === true ? "model-abstained: 模型看过候选后明确表示都不推进目标" : undefined);
+          proposal.abstained === true ? "model-abstained: 模型看过候选后明确表示都不推进目标" : undefined,
+          proposal);
       }
 
       // ④ floor 闸门不过 = 低置信回流：先付一次宽扫，宽池**真引入新身份**才重问；计数变大
       //    只可能是同一批元素重编号（身份集合不变）——那一样只是再烧一次询问，如实弃权。
       //    `profile.reobserve === false` = 面显式关闭低置信宽扫（执行期同档），闸门结果直接成为弃权。
-      let via: "ask" | "reobserve" = "ask";
+      let via: "ask" | "discriminate" | "reobserve" = "ask";
       const ladder: DecisionAskLadderCode[] = [];
-      const gated = !passesFloor(proposal, confFloor);
+      let gated = !passesFloor(proposal, confFloor);
+      // ④a 区分性重问（领域无关）：闸门下且本轮还没带过事实 → 补 L1 事实再问一次；
+      //     仍在闸门下才付宽扫。事实端口缺省 = 整段短路，行为与既有路径逐字节一致。
+      if (gated && wantFacts && factState.facts === null) {
+        await loadFacts(pool);
+        if (factState.facts !== null) {
+          ladder.push("discriminate");
+          via = "discriminate";
+          asked += 1;
+          proposal = await host.pick(goal, page, pool, forbidden, notes, factState.facts);
+          if (proposal.choiceRef === null) {
+            return abstained(pool, ladder, asked, receipts(pool, notes),
+              proposal.abstained === true ? "model-abstained: 模型看过候选后明确表示都不推进目标" : undefined,
+              proposal);
+          }
+          gated = !passesFloor(proposal, confFloor);
+        }
+      }
       if (gated && profile.reobserve === false) {
-        return abstained(pool, [], asked, receipts(pool, notes));
+        return abstained(pool, ladder, asked, receipts(pool, notes), undefined, proposal);
       }
       if (gated) {
         const wideRaw = await extractWide(host, page);
@@ -272,18 +398,23 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
         ladder.push("wide_reobserve");
         if (wide === null || !introducesNewIdentity(wide, pool)) {
           return abstained(null, ladder, asked, receipts(pool, notes),
-            wide === null ? undefined : "wide_reobserve_flat: 宽池没有引入新的元素身份，重问只会看到同一批候选");
+            wide === null ? undefined : "wide_reobserve_flat: 宽池没有引入新的元素身份，重问只会看到同一批候选",
+            proposal);
         }
-        // 宽池重编号：账本禁选按 esig 平移（策略在工厂），注记按新池重投影后重问。
+        // 宽池重编号：账本禁选按 esig 平移，注记按新池重投影后重问。
         accounting.prune(wide);
         pool = wide;
         forbidden = accounting.forbiddenRefs(pool);
-        notes = await enrichNotes(accounting.notesFor(pool, { url: urlOf(page), instruction }));
+        notes = await withStepNotes(await enrichNotes(accounting.notesFor(pool, { url: urlOf(page), instruction })));
+        // ref 是位置键：宽池重编号后旧 ref 的文本会指到别的元素——事实必须按新池重取。
+        factState.facts = null;
+        factState.truncated = false;
+        await loadFacts(pool);
         asked += 1;
-        proposal = await host.pick(goal, page, pool, forbidden, notes);
+        proposal = await host.pick(goal, page, pool, forbidden, notes, factState.facts);
         via = "reobserve";
         if (proposal.choiceRef === null || !passesFloor(proposal, confFloor)) {
-          return abstained(pool, ladder, asked, receipts(pool, notes));
+          return abstained(pool, ladder, asked, receipts(pool, notes), undefined, proposal);
         }
       }
 
@@ -292,11 +423,12 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
       const el = pool[ref];
       if (el === undefined) {
         return abstained(pool, ladder, asked, receipts(pool, notes),
-          "pick returned a ref outside the execution pool");
+          "pick returned a ref outside the execution pool", proposal);
       }
       return {
         kind: "picked", origin: "model", executionPool: pool, target: { ref, sig: esig(el) },
-        method: via === "reobserve" ? "model:reobserve" : "model",
+        method: via === "reobserve" ? "model:reobserve"
+          : via === "discriminate" ? "model:discriminate" : "model",
         ladder, via, asked,
         signal: { proposal, scoreKind: host.scoreKind() ?? "entropy_conf" },
         context: { layers: receipts(pool, notes) },

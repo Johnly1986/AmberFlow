@@ -9,7 +9,7 @@
           "frame": 0,
           "href": "/detail",
           "id": "card-link",
-          "label": "确认订单",
+          "label": "确认",
           "ref": "e0",
           "scan": 1,
           "surface": "native-control",
@@ -23,7 +23,7 @@
     "window": {
       "dedup_dropped": [
         {
-          "label": "确认订单",
+          "label": "确认",
           "tag": "div",
           "why": "unit-sibling"
         }

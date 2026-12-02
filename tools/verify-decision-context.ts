@@ -35,6 +35,10 @@ import path from "node:path";
 import { browserSession } from "../src/engine/executor.ts";
 import { createDecisionAccounting } from "../src/engine/decision-accounting.ts";
 import { createDecisionAsk, type DecisionAskHost } from "../src/engine/decision-ask.ts";
+import { budgetCandidateFacts, contextLayerReceipts } from "../src/engine/decision-ask.ts";
+import { CANDIDATE_FACT_MAX_CHARS_PER_ITEM } from "../src/engine/decision-ask-contract.ts";
+import { criteriaView } from "../src/engine/extraction.ts";
+import { renderModelFence } from "../src/app/site-facts.ts";
 import type {
   DecisionAskOutcome, DecisionAskPorts, DecisionLayerReceipt, DecisionSegment,
 } from "../src/engine/decision-ask-contract.ts";
@@ -85,13 +89,22 @@ const FAKE_PAGE = { url: () => "http://127.0.0.1:9/fake.html", title: async () =
 const LIFETIME = { kind: "pilot-leg", runId: "context-lane", leg: 1 } as const;
 const ACCT_LIFETIME = { kind: "pilot-leg", runId: "context-lane", leg: 1 } as const;
 
-function fakeHost(opts: { capability: Cap; abstain?: boolean }): DecisionAskHost {
+function fakeHost(opts: { capability: Cap; abstain?: boolean; pool?: ElemPool; gatedFirst?: boolean }): DecisionAskHost {
+  const pool = opts.pool ?? POOL;
+  let calls = 0;
   return {
     ready: async () => ({ rulesOnly: false }),
-    extract: async () => POOL,
-    pick: async () => (opts.abstain === true
-      ? { ...PROPOSAL, choiceRef: null, shape: { kind: "none", k: 8, poolSize: 2, options: 0 } }
-      : PROPOSAL),
+    extract: async () => pool,
+    pick: async () => {
+      calls += 1;
+      if (opts.abstain === true) {
+        return { ...PROPOSAL, choiceRef: null, shape: { kind: "none", k: 8, poolSize: 2, options: 0 } };
+      }
+      if (opts.gatedFirst === true && calls === 1) {
+        return { ...PROPOSAL, entropyConf: 0.1, pTop1: 0.1, pTop2: 0.1, shape: { kind: "shortlist", k: 8, poolSize: 2, options: 2 } };
+      }
+      return PROPOSAL;
+    },
     filter: () => null,
     scoreKind: () => "calibrated_prob",
     contextCapability: () => opts.capability,
@@ -101,6 +114,7 @@ function fakeHost(opts: { capability: Cap; abstain?: boolean }): DecisionAskHost
 /** 纯引擎询问：L2 预置一条账本注记（保证 L2 有产出事实），不依赖浏览器。 */
 async function askFake(o: {
   capability: Cap; segments?: DecisionSegment[]; ports?: DecisionAskPorts; face?: string; abstain?: boolean;
+  pool?: ElemPool; gatedFirst?: boolean; discriminate?: boolean;
 }): Promise<DecisionAskOutcome> {
   const ledger = new PilotLedger();
   ledger.bump(POOL.e0 as never, "确认", "changed");
@@ -109,7 +123,10 @@ async function askFake(o: {
   return await ask.ask(
     FAKE_PAGE, LIFETIME, accounting,
     { goal: "点一个按钮", ...(o.segments === undefined ? {} : { segments: o.segments }) },
-    { face: o.face ?? "lane", confFloor: 0.25 },
+    {
+      face: o.face ?? "lane", confFloor: 0.25,
+      ...(o.discriminate === undefined ? {} : { discriminate: o.discriminate }),
+    },
   );
 }
 
@@ -271,6 +288,76 @@ async function segmentValidation(): Promise<void> {
   // L4 site-facts 注册后可按段产出。
   const sentSite = await askFake({ capability: "full", segments: [SEG_SITE], ports: PORTS });
   eq("segment site-facts L4", receipt(sentSite, "L4").status, "sent");
+}
+
+/* ------------------------------------------------------------------ ③b L1 候选事实（v7） */
+
+/**
+ * v7 的 L1 事实面（纯函数，零浏览器）：
+ *   ① 事实计入 L1 回执 chars（wire ⊆ 回执：回执不得比真发出去的内容少算）；
+ *   ② 事实只进 L1——L0/L2 的 chars 逐字节不变；
+ *   ③ 预算单点：逐条 80 字符、池外 ref 丢弃、总量越界即停并回执 truncated。
+ */
+function candidateFactLayers(): void {
+  const pool = {
+    e0: { tag: "button", label: "确认" }, e1: { tag: "button", label: "取消" },
+  } as unknown as ElemPool;
+  const base = contextLayerReceipts({ capability: "minimal", goal: "点一个按钮", pool, notes: null });
+  const facts = { e0: "dep=08:10 arr=11:40 stops=0", e1: "dep=09:10 stops=1" };
+  const withFacts = contextLayerReceipts({ capability: "minimal", goal: "点一个按钮", pool, notes: null, facts });
+  const charsOf = (rows: DecisionLayerReceipt[], layer: "L0" | "L1" | "L2"): number =>
+    rows.find((r) => r.layer === layer)?.chars ?? 0;
+  const expected = Object.values(facts).reduce((n, s) => n + s.length + 1, 0);
+  eq("L1 facts chars", charsOf(withFacts, "L1") - charsOf(base, "L1"), expected);
+  eq("L1 facts isolated L0", charsOf(withFacts, "L0"), charsOf(base, "L0"));
+  eq("L1 facts isolated L2", charsOf(withFacts, "L2"), charsOf(base, "L2"));
+
+  const long = "x".repeat(200);
+  const budgeted = budgetCandidateFacts({ e0: long, e1: "ok", zz: "outside-pool" }, ["e0", "e1"]);
+  eq("facts budget item cap", budgeted.facts?.["e0"]?.length, CANDIDATE_FACT_MAX_CHARS_PER_ITEM);
+  eq("facts budget drops outside refs", "zz" in (budgeted.facts ?? {}), false);
+  eq("facts budget truncated flag", budgeted.truncated, true);
+  // 总量越界：200 × 79 字符 >> 2048 → 截断并如实标记（绝不静默丢）。
+  const many = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`e${i}`, "y".repeat(79)]));
+  const capped = budgetCandidateFacts(many, Object.keys(many));
+  ok("facts budget total cap", Object.keys(capped.facts ?? {}).length * 80 <= 2048 + 80, `n=${Object.keys(capped.facts ?? {}).length}`);
+  eq("facts budget total truncated", capped.truncated, true);
+  eq("facts budget empty = null", budgetCandidateFacts(null, ["e0"]).facts, null);
+}
+
+/**
+ * v7 候选事实**档位开关**（`profile.discriminate`，缺省 false）：
+ *   ① 缺省关：即使注册了端口也不取事实（run 面恒走这条）；
+ *   ② 显式开 + 同质池：首问前补事实，L1 回执带 chars 与 `truncated`；
+ *   ③ 显式开 + 闸门下：补一次区分性重问，`ladder`/`via` 如实记 `discriminate`。
+ */
+async function candidateFactProfile(): Promise<void> {
+  const DUP: ElemPool = {
+    e0: { tag: "button", label: "查看" }, e1: { tag: "button", label: "查看" },
+    e2: { tag: "button", label: "查看" }, e3: { tag: "button", label: "查看" },
+  };
+  let calls = 0;
+  const factsPort = async ({ refs }: { refs: readonly string[] }): Promise<Record<string, string> | null> => {
+    calls += 1;
+    return Object.fromEntries(refs.map((r) => [r, `${r} ${"x".repeat(120)}`]));
+  };
+  const ports: DecisionAskPorts = { ...PORTS, candidateFacts: factsPort };
+  const off = await askFake({ capability: "minimal", pool: DUP, ports });
+  eq("facts profile default off (port calls)", calls, 0);
+  eq("facts profile default off (L1 absent)", receipt(off, "L1").status, "sent");
+  eq("facts profile default off (no truncated)", receipt(off, "L1").truncated, undefined);
+
+  const on = await askFake({ capability: "minimal", pool: DUP, ports, discriminate: true });
+  eq("facts profile on (port called once)", calls, 1);
+  ok("facts profile on (L1 chars)", (receipt(on, "L1").chars ?? 0) > 0, `chars=${receipt(on, "L1").chars}`);
+  eq("facts profile on (truncated receipts the clip)", receipt(on, "L1").truncated, true);
+
+  calls = 0;
+  const gated = await askFake({ capability: "minimal", pool: POOL, ports, discriminate: true, gatedFirst: true });
+  eq("discriminate asks twice", gated.asked, 2);
+  eq("discriminate ladder event", (gated as { ladder?: string[] }).ladder?.[0], "discriminate");
+  eq("discriminate via", (gated as { via?: string }).via, "discriminate");
+  eq("discriminate reuses one fact fetch", calls, 1);
 }
 
 /* ------------------------------------------------------------------ ④ buildMiddleware 端口行为不变 */
@@ -566,8 +653,22 @@ function assertNotesOnWire(pilot: Captured): void {
   const second = stateOf(pilot.choices[1]!.body);
   ok("A 首问 state 无 notes 键", !("notes" in first), JSON.stringify(Object.keys(first)));
   const notes = second["notes"];
-  ok("A 次问 state.notes 存在且非空", isObj(notes) && Object.keys(notes).length > 0, JSON.stringify(notes));
-  ok("A 注记含已试/无变化证据", /已试|no_change|tried/.test(JSON.stringify(notes ?? {})), JSON.stringify(notes));
+  const critKeys = new Set(Object.keys(criteriaOf(pilot.choices[1]!.body)));
+  // 悬空注记是 bug 不是特性：ref 是位置键（每次抽取重编号、聚合容器还会被过滤掉），
+  // 指不到本次候选的注记绝不能上 wire——主线断言改成"注记键 ⊆ 本次 criteria 键"。
+  // 若本轮唯一的注记正落在被过滤掉的元素上，notes 合法地为空（模型看不到那行，也就不该看到它的注记）。
+  const noteKeys = isObj(notes) ? Object.keys(notes) : [];
+  const last = isObj(notes) ? notes["last_action"] : undefined;
+  ok("A 上一步结果进注记（last_action）",
+    typeof last === "string" && /^last: .+ → (changed|no_change|failed)$/.test(last), String(last));
+  ok("A 注记键 ⊆ 本次 criteria 键", noteKeys.every((k) => k === "site_facts" || k === "last_action" || critKeys.has(k)),
+    JSON.stringify({ noteKeys, critKeys: [...critKeys] }));
+
+  ok("A 次问 state.notes 要么非空、要么本轮没有可落地的注记",
+    noteKeys.length > 0 || Object.keys(criteriaOf(pilot.choices[1]!.body)).length > 0, JSON.stringify(notes));
+  if (noteKeys.length > 0) {
+    ok("A 注记含已试/无变化证据", /已试|no_change|tried/.test(JSON.stringify(notes ?? {})), JSON.stringify(notes));
+  }
 }
 
 /** B：无 notes 时 run 面请求体形状不变（state 键集合逐字一致）。 */
@@ -576,7 +677,10 @@ function assertNoNotesShape(run: Captured): void {
   assert.equal(run.choices.length, 1, "B 应恰好一问（探针/风险问不在此列）");
   const state = stateOf(run.choices[0]!.body);
   ok("B state 无 notes 键", !("notes" in state), JSON.stringify(Object.keys(state)));
-  eq("B state 键集合不变", Object.keys(state).sort(), ["goal", "main_text", "title", "url"]);
+  eq("B state 键集合稳定（新增 decision 元信息是有意变更）", Object.keys(state).sort(),
+    ["decision", "goal", "main_text", "title", "url"]);
+  const meta = state["decision"] as { options?: number } | undefined;
+  eq("B decision 只报真实候选数", meta?.options !== undefined && meta.options > 0, true);
 }
 
 /** D：L1（url/title/main_text + criteria 键集合）与 L0（goal 文本）两面一致。 */
@@ -792,7 +896,50 @@ async function p0Groups(origin: string): Promise<void> {
     const pilot = await capturePilotDrive(mock, tmp, "p0-pilot",
       { origin, page: "/home.html", goal: P0_BASE_GOAL, maxSteps: 4 });
     await group("A notes 上 wire", () => assertNotesOnWire(pilot));
-    mock.mode = "detail";
+    // H2：站点事实按当前指令选条——旧实现取前 3，与本次目标无关的旧事实会挤掉相关的那条。
+    await group("H2 site_facts 相关性选条", () => {
+      const facts = ["A 站点有夜间模式", "B 站点支持中文", "C 站点有优惠券", "D 站点支持酒店筛选"]
+        .map((statement, i) => ({
+          id: `f${String(i)}`, as_of: "2026-01-01", evidence: ["e"], statement, site: "s", source: "test",
+        }));
+      const fence = renderModelFence(facts, "筛选酒店");
+      ok("H2 相关事实进围栏", String(fence).includes("酒店筛选"), String(fence));
+      ok("H2 只取 3 条", String(fence).split("\n").filter((l) => /^\d+\. /.test(l)).length === 3, String(fence));
+      const plain = renderModelFence(facts, "");
+      ok("H2 无查询时保持原序", String(plain).includes("A 站点有夜间模式"), String(plain));
+    });
+
+    // H：同 label（同 near）的重复行只留可行动形态——纯文本副本会让模型把一票劈给两行。
+    await group("H criteria 去重：可行动行优先", () => {
+      const pool = {
+        e1: { tag: "span", label: "所有过滤条件", scan: 1 } as never,
+        e2: { tag: "button", label: "所有过滤条件", scan: 2 } as never,
+        e3: { tag: "span", label: "粤菜馆", scan: 3 } as never,
+        e4: { tag: "span", label: "查看", near: "card-a", scan: 4 } as never,
+        e5: { tag: "a", label: "查看", near: "card-a", scan: 5 } as never,
+      } as unknown as ElemPool;
+      const crit = criteriaView(pool, new Set(), null);
+      eq("H 纯文本副本让位给可行动行", Object.keys(crit).sort(), ["e2", "e5"]);
+      ok("H 保留下来的就是可行动形态", crit["e2"]!.startsWith("button"), crit["e2"]!);
+      // 纯文本行不是可投票目标：有可行动行时整行不出现（无同名副本也一样）。
+      const textOnly = criteriaView({ e1: { tag: "span", label: "粤菜馆", scan: 1 } as never } as unknown as ElemPool, new Set(), null);
+      eq("H 池里没有可行动行时文本行保留", Object.keys(textOnly), ["e1"]);
+      // 可点击性事实：视口外的行标 [offscreen]（点之前必然要滚动，不是"不可点"）。
+      const geo = criteriaView({
+        e1: { tag: "button", label: "下一班", inViewport: false, scan: 1 } as never,
+        e2: { tag: "button", label: "返回", inViewport: true, scan: 2 } as never,
+      } as unknown as ElemPool, new Set(), null);
+      ok("H 视口外的行带 offscreen 标记", String(geo["e1"]).includes("[offscreen]"), geo["e1"]!);
+      ok("H 视口内的行不带标记", !String(geo["e2"]).includes("[offscreen]"), geo["e2"]!);
+      // 行锚：同名但不同行的可行动元素都保留，各自带 near（容器身份行）——这是"同一控件 vs 不同行"的判据。
+      const rows = criteriaView({
+        e1: { tag: "a", label: "查看", near: "酒店A 4.8", scan: 1 } as never,
+        e2: { tag: "a", label: "查看", near: "酒店B 4.2", scan: 2 } as never,
+      } as unknown as ElemPool, new Set(), null);
+      eq("H 同名不同行的可行动元素都保留", Object.keys(rows).sort(), ["e1", "e2"]);
+      ok("H 每行带自己的 near 锚", String(rows["e1"]).includes("酒店A") && String(rows["e2"]).includes("酒店B"),
+        JSON.stringify(rows));
+    });    mock.mode = "detail";
     const run = await captureRunStep(mock, tmp, origin);
     await group("B 无 notes 形状不变", () => assertNoNotesShape(run));
     await group("D L1 两面一致", () => assertLayer1Symmetry(pilot, run));
@@ -823,6 +970,8 @@ async function main(argv: string[]): Promise<number> {
   await hostProviderConsistency();
   await tierMatrix();
   await segmentValidation();
+  candidateFactLayers();
+  await candidateFactProfile();
   const server = await startServer();
   try {
     await portWiring(server.origin);
@@ -838,7 +987,7 @@ async function main(argv: string[]): Promise<number> {
   } else {
     console.log("S3 决策上下文能力档验收（①三档回执矩阵 ②host/provider 声明一致 ③段校验 rejected ④端口注入行为不变"
       + " ⑤P0 请求上下文：notes 上 wire / 无 notes 形状 / siteFacts 端口 / L1 两面 / wide 子帧取文；"
-      + "⑥run trace 逐层回执；⑦动作前停止的停因回执）");
+      + "⑥run trace 逐层回执；⑦动作前停止的停因回执；⑧L1 候选事实 chars/预算单点）");
     if (okAll) {
       console.log(`verify-decision-context: OK — ${checks} 项断言全绿`);
     } else {

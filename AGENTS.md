@@ -13,7 +13,7 @@
 
 ```text
 AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。
-什么时候用：在真实网站上跑可验证的流程（采集、下单、巡检、回归），并要求每步有结构化证据与完成裁决。
+什么时候用：在真实网站上跑可验证的流程（采集、提交、巡检、回归），并要求每步有结构化证据与完成裁决。
 从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。
 ```
 

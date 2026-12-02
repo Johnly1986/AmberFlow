@@ -344,11 +344,11 @@ interface ObservationCase {
 const CASES: ObservationCase[] = [
   {
     name: "ambiguity-order",
-    run: async (ctx) => await observeHtml(ctx, "ambiguity-order.html", ["订票", "button", "#not-exist"]),
+    run: async (ctx) => await observeHtml(ctx, "ambiguity-order.html", ["查看", "button", "#not-exist"]),
   },
   {
     name: "filter-bar",
-    run: async (ctx) => await observeHtml(ctx, "filter-bar.html", ["订票", "航空公司", "#filter_item_airline", "button"]),
+    run: async (ctx) => await observeHtml(ctx, "filter-bar.html", ["查看", "分组", "#filter_item_group", "button"]),
   },
   {
     name: "lazy-list",

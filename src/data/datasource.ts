@@ -19,11 +19,11 @@
  *
  * ## 为什么 curl 仍然是子进程（不换成 fetch/浏览器）
  *
- * m.ctrip.com 的 WhaleGuard 按**客户端指纹**打分，实测同一 URL：
- * curl（默认 UA）200、curl+iPhone UA 200、curl+Chrome UA 432、httpx 432、
- * Chromium / Playwright `context.request` 432。所以"能取到页面"这件事恰好只
- * 发生在 curl 的默认指纹上 —— 这是站点事实，但**传输实现本身是通用的**：
- * 引擎只知道"有一种客户端叫 curl"。`httpx` 那一档在 Node 里就是全局 fetch
+ * 部分站点按**客户端指纹**打分。实测同一 URL：curl（默认 UA）200、curl+iPhone UA 200、
+ * curl+Chrome UA 432、httpx 432、Chromium / Playwright `context.request` 432。所以
+ * "能取到页面"这件事可能只发生在 curl 的默认指纹上 —— 这是**站点事实**，但传输实现
+ * 本身是通用的：引擎只知道"有一种客户端叫 curl"。具体站点的指纹矩阵属于部署配置/取证
+ * 文档，不进代码。`httpx` 那一档在 Node 里就是全局 fetch
  * （Python 版是 `httpx.get(..., follow_redirects=True)`，Node fetch 默认跟随重定向）。
  *
  * ## 与 Python 的有意偏差（详见 parity 报告）

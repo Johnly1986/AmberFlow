@@ -79,7 +79,7 @@
 - 历史：本项目首轮评估（Google Maps 酒店 8 城市，报告 `gmap-hotels-8cities`）在该域 **8/8 PASSED**——
   Google Maps 的搜索/筛选/详情流程对引擎可完成；本案例把口径升级为"筛选组合 + 逐家评论采集"，
   评估重点从"可达"转向"规划效率与证据完整性"。
-- 对照保留：携程 probe（`ctrip-web-travel-plan`/`ctrip-flights`）继续记录 whaleguard/登录墙环境事实，
+- 对照保留：OTA probe（`ota-web-travel-plan`/`ota-flights`）继续记录风控/登录墙环境事实，
   作为"风控分域"对照样本。
 - 任务按 agent 简报评估，不纳入 pass/fail 套件；可用性观测走 probe case（skipped ≠ pass）。
 

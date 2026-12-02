@@ -442,9 +442,18 @@ async function scenarioPilotRecord(env: NodeJS.ProcessEnv, origin: string): Prom
     const started = await request("drive", { goal: "Continue", driver: "agent", max_steps: 2 });
     assert.equal(started["ok"], true);
     assert.equal(started["status"], "await_pick", "agent driver waits for a named target");
+    // 记录落点：drive 回答**当场**就能核对（追加写；不必等到 close 才拿到路径）。
+    assert.equal(started["record"], recordPath, "drive echoes the record path so the caller can read it mid-run");
     const resumed = await request("driveCommand", { cmd: "resume", hint: "#go" });
     assert.equal(resumed["ok"], true);
     assert.equal(resumed["outcome"], "drive");
+    // 口径：动作行是追加写——**close 之前**就该可读，且 pilot 步以 `type:"drive"` 平铺进来。
+    const midRun = fs.readFileSync(recordPath, "utf8").trim().split("\n").filter((l) => l !== "");
+    assert.ok(midRun.length >= 1, "the record is readable before close (append-only, not buffered until flush)");
+    assert.ok(midRun.some((line) => {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      return row["type"] === "drive" && row["op"] === "click";
+    }), "the pilot step lands in the session record as a flat drive row");
     const droveClosed = await request("driveClose");
     assert.equal(droveClosed["ok"], true);
 
@@ -874,6 +883,11 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     assert.equal(resumed["ok"], true);
     assert.equal(resumed["outcome"], "drive");
     assert.equal(resumed["stop_code"], "budget_exceeded", "the one-step budget is spent on the pick");
+    // 每步进度行：无 id 的 unsolicited 行（桥据此续期看门狗），且不干扰请求/响应配对。
+    const progress = responses.filter((r) => r["type"] === "drive_progress");
+    assert.ok(progress.length >= 1, "a step emits a drive_progress line");
+    assert.equal(progress[0]!["id"], undefined, "the progress line carries no request id");
+    assert.equal(progress[0]!["step"], 1, "the progress line reports the step just completed");
     const refused = await request("driveCommand", { cmd: "resume", hint: "#finish" });
     assert.equal(refused["ok"], false);
     assert.equal(refused["code"], "budget_exhausted", "a budget terminal keeps its own code (not a generic terminal)");
@@ -882,6 +896,21 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     assert.ok(String(refused["reason"]).length > 0, "the budget refusal carries a top-level reason");
     assert.equal((await request("observe", { max: 10 }))["ok"], true, "the session keeps working after the budget refusal");
     assert.equal((await request("driveStatus"))["stop_code"], "budget_exceeded");
+    // 预算停不是终态：复用 drive 回 handoff_open + can_continue/budget（不再 drive_terminal）。
+    const reuse = await request("drive", { goal: "zerblonix frobnicate" });
+    assert.equal(reuse["ok"], false);
+    assert.equal(reuse["code"], "handoff_open", "a budget stop keeps the handoff open instead of ending the driver");
+    assert.equal(reuse["terminal"], false, "the driver is still alive");
+    assert.equal(reuse["can_continue"], true, "the reply offers the continue channel");
+    assert.deepEqual(reuse["budget"], { granted: 1, used: 1, remaining: 0, extend_default: 32, ceiling: 400 });
+    // continue 追加预算并接上同一驾驶段（不是新跑）。
+    const continued = await request("driveCommand", { cmd: "continue", extend_steps: 1 });
+    assert.equal(continued["ok"], true);
+    assert.equal(continued["outcome"], "drive", "continue resumes the driving loop");
+    assert.equal(continued["status"], "await_pick", "agent driving asks for the next pick on the same runtime");
+    const afterContinue = await request("driveCommand", { cmd: "resume", hint: "#finish" });
+    assert.equal(afterContinue["stop_code"], "budget_exceeded", "the extended budget is spent honestly");
+    assert.equal((await request("driveStatus"))["steps"], 2, "the same runtime kept its step history");
     const droveClosed = await request("driveClose");
     assert.equal(droveClosed["ok"], true);
     closed = true;

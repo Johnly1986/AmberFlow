@@ -459,7 +459,7 @@ export function cmdFamilies(op: string): ReadonlySet<string> {
 
 /**
  * task-9（评审 #2）：弱档命中诊断的 step warning 文案（`matched_others`）。
- * 现场语义：裸词"价格"前缀命中整块结果容器（label="价格评分时间所有过滤条件…"）——
+ * 现场语义：裸词"价格"前缀命中整块结果容器（label="筛选 排序 时间 全部条件…"）——
  * 动作"成功"点了个容器，done 永不成立只剩 step_timeout。这里点名选中者与其余撞词候选
  * （≤3 条，每条 tag + class 首段（池带 class_names 时）+ label ≤40 字符，总长有界），
  * 并给收窄建议。措辞与 B2 的 check 静态 hint 提示分层：这里是运行期**当场事实**，
@@ -744,8 +744,8 @@ export const DEFAULT_CONFIRM = (desc: string): boolean => {
 /**
  * 可声明的**设备面**（应用包里的 `device` 块用它）。
  *
- * 为什么它必须能声明：有些站点是**只有手机版才存在**的——`touch.qunar.com` 的 H5 页在桌面 UA/视口下
- * DOM 都不一样，于是计划点名的城市 chip 在元素池里根本不存在，hint 落空、laya 也选不出来（实测：
+ * 为什么它必须能声明：有些站点是**只有移动站才存在**的——同一 URL 在桌面 UA/视口下
+ * DOM 都不一样，于是计划点名的元素在池里根本不存在，hint 落空、laya 也选不出来（实测：
  * 桌面上下文下第一个子目标三次尝试都 `low confidence 0.15`；同一份计划在 iPhone UA + 390×844 下
  * 一次命中）。把它写死在驱动里就等于把站点知识藏回代码，所以设备是**声明**。
  */

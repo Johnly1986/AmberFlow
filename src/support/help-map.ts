@@ -15,7 +15,7 @@
 
 /** 概述全文（≤400 字符；三段式：引擎是什么 / 什么时候用 / 从哪开始）。 */
 export const OVERVIEW_TEXT = `AmberFlow 是浏览器自动化引擎：你把流程写成 app.mjs 的 flow(ctx) 脚本，引擎逐步选元素、执行动作、验证完成信号；模型只投票（选择/风险/完成），不生成动作，完成只认页面/工具信号。
-什么时候用：在真实网站上跑可验证的流程（采集、下单、巡检、回归），并要求每步有结构化证据与完成裁决。
+什么时候用：在真实网站上跑可验证的流程（采集、提交、巡检、回归），并要求每步有结构化证据与完成裁决。
 从哪开始：amber doctor 体检；checkout 内用 node --experimental-strip-types src/cli/main.ts doctor（裸 amber 不在 PATH，npx amber 会挂住）。`;
 
 /** 概述层与工具层的桥梁：每个 CLI 命令一行"何时用"（每条 ≤40 字符）。 */
@@ -47,7 +47,7 @@ export interface HomeNext {
 
 export const HOME_NEXT: readonly HomeNext[] = [
   { cmd: "test", args: "--tier smoke", why: "跑一轮真实站点可达性" },
-  { cmd: "run", args: '--goal "把商品加入购物车" --url <页面>', why: "直接跑一条一次性目标" },
+  { cmd: "run", args: '--goal "把条目加入清单" --url <页面>', why: "直接跑一条一次性目标" },
   { cmd: "record", args: "https://shop.example.com", why: "录一条自己的流程" },
   { cmd: "doctor", why: "环境有问题时先体检" },
 ];

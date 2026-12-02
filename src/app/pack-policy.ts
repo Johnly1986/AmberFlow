@@ -44,7 +44,7 @@ export const POLICY_KEYS = [
   // task-43：浏览器通道选择面（缺省不写 = 现状链逐字节不变；优先级 env > meta > default）。
   "browser",
   // F84 批 3（deny-list 可配化）：第 5 档词元护栏的放行词元表（缺省不写 = 护栏行为逐字节
-  // 不变；SKU 恰似数字被价格/时段 deny 模式误杀时的外科调优出口）。
+  // 不变；纯数字标号被数值/时段 deny 模式误杀时的外科调优出口）。
   "hint_token_allow",
 ] as const;
 
@@ -175,13 +175,13 @@ export interface PackPolicy {
   /**
    * F84 批 3（deny-list 可配化）：第 5 档词元护栏的**放行词元表**（`meta.policy.
    * hint_token_allow`；缺省不写 = 护栏行为逐字节不变）。
-   *   - 用途：SKU 恰似数字被价格/时段 deny 模式误杀时的外科调优出口（表内词元跳过 deny
+   *   - 用途：纯数字标号被数值/时段 deny 模式误杀时的外科调优出口（表内词元跳过 deny
    *     模式直接参与 in-row 候选生成；结构约束〔非空/禁 `>`/≤40 字符〕不退让）。
    *   - 校验：字符串数组、每项非空且无内部空白、≤40 字符、至多 16 项（非法 = config_error）；
    *     比较时小写折叠。
    *   - 配置面选择理由（meta.policy vs config-schema 二选一）：词元误杀是**站点内容特征**
-   *     （SKU 形态随站点而变）→ per-app policy；config-schema 全局键会跨站点污染（A 站的
-   *     SKU 放行不该影响 B 站）。沿 F58 attr_value_match / F59 act_hint_tier 先例。
+   *     （条目标识形态随站点而变）→ per-app policy；config-schema 全局键会跨站点污染（A 站的
+   *     标识放行不该影响 B 站）。沿 F58 attr_value_match / F59 act_hint_tier 先例。
    *   - 面覆盖：run 面（歧义证据 suggested_hint）与 ctx.observe（自证池 hint_candidates）
    *     生效；inspect CLI（无 meta 面）与 session/桥面缺省——F58 同款面边界，文档写明。
    *   - 显式声明才进 effective_policy。

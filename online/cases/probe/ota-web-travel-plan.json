@@ -1,0 +1,19 @@
+{
+  "id": "ota-web-travel-plan",
+  "site": "ota-probe",
+  "tier": "probe",
+  "goal": "OTA 官网出行规划可用性观测：从站点首页进入行程搜索，再进入住宿搜索，记录行程与开销（本 case 只记录环境/可达性事实，不绕过风控）",
+  "start_url": "https://www.ctrip.com/",
+  "expect": [
+    "blocked",
+    "unreachable",
+    "login_required",
+    "captured"
+  ],
+  "tags": [
+    "probe",
+    "ota",
+    "web",
+    "travel-planning"
+  ]
+}

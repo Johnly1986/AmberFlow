@@ -26,7 +26,7 @@ import type { PickProposal, Sig, StopCode } from "./executor-types.ts";
 import type { ProviderCapabilities, ProviderPage } from "../support/decision-provider-contract.ts";
 
 /** 契约版本：形状变更 = seam 变更（`docs/MAINLINE.md` seam 表 + A/B）。 */
-export const DECISION_ASK_CONTRACT_VERSION = 6;
+export const DECISION_ASK_CONTRACT_VERSION = 7;
 
 /** 询问种类闭集（pick 归选择平面；risk/done 经 `decision-questions.ts` 访问面）。 */
 export type DecisionQuestionKind = "pick" | "risk" | "done";
@@ -64,7 +64,32 @@ export interface DecisionAskPorts {
   segments?: (kind: string) => DecisionSegmentRegistration | null;
   /** L4 站点知识端口：引擎按 URL/指令取摘要，不感知实现来源。 */
   siteFacts?: { notes(req: { url: string; instruction: string }): Promise<string | null> };
+  /**
+   * 页面级**步注记**端口（与 siteFacts 同型，DC7：端口可加、意图面不可加）：面给"上一步结果"
+   * 这类挂不到候选行的事实；引擎把它并入 notes 的保留键 `last_action`，不参与裁决。
+   */
+  stepNotes?: { text(): Promise<string | null> };
+  /**
+   * L1 候选事实端口（**领域无关**）：引擎只接收 `ref → 一行有界文本`，负责形状校验、预算
+   * 裁剪、逐层回执与定点渲染；文本内容与字段语义归端口实现（引擎不解析、不命名任何业务
+   * 字段）。返回 null/空 = 不产出，请求体形状与既有路径逐字节不变。
+   */
+  candidateFacts?: (req: {
+    refs: readonly string[];
+    page: ProviderPage;
+    url: string;
+    goal: string;
+  }) => Promise<Record<string, string> | null>;
 }
+
+/**
+ * 单条 / 整次询问的候选事实字符上限：**值单源 = `support/tuning.ts` 的 `DECISION_CTX_FACT_*`**
+ * （本模块只转出名字，不写第二份字面量）。
+ */
+export {
+  DECISION_CTX_FACT_ITEM_CHARS as CANDIDATE_FACT_MAX_CHARS_PER_ITEM,
+  DECISION_CTX_FACT_TOTAL_CHARS as CANDIDATE_FACT_MAX_TOTAL_CHARS,
+} from "../support/tuning.ts";
 
 /** 溯源标签（DC1.4）：无溯源的段不得进入请求；`ts` 与 DC3 同形（epoch ms）。 */
 export interface DecisionSegmentProvenance {
@@ -185,6 +210,7 @@ export interface DecisionLayerReceipt {
 export const DECISION_ASK_LADDER_CODES = [
   "rules_first",       // 规则分支命中（无模型票）
   "narrow_ask",        // 声明锚点窄问（tieredHint 显式开启）
+  "discriminate",      // L1 候选事实区分性重问（同质候选先补事实再问）
   "wide_reobserve",    // 低置信宽扫重问
   "window_escalated",  // 窗口升级
   "escalate",          // 升级票
@@ -208,7 +234,7 @@ export type DecisionAskOutcome =
       target: { ref: string; sig: Sig };
       method: string;
       ladder: DecisionAskLadderCode[];
-      via: "ask" | "reobserve";
+      via: "ask" | "discriminate" | "reobserve";
       asked: number;
       /**
        * 执行期选择段 phase 元数据（**执行器实际消费的 7 个字段**，少一个都会丢 trace/anti-repeat 事实）：
@@ -234,6 +260,13 @@ export type DecisionAskOutcome =
       reason: { code: StopCode; detail?: string };
       ladder: DecisionAskLadderCode[];
       asked: number;
+      /**
+       * 最后一次真实询问的投票信号（top1/top2/margin/probs）。缺省 = 没有可用于归因的模型
+       * 答复（例如连池都没抽到）。交接面据此给出 top-k 与“为什么选不出”，引擎不解释语义。
+       * **与 picked 的 `signal` 形状不同**：这里只有裸 `PickProposal`（无 `scoreKind`）——
+       * 弃权档没有"选中"这件事，score_kind 由面自取（同 `host.scoreKind()`）。
+       */
+      signal?: PickProposal;
       context: { layers: DecisionLayerReceipt[] };
     }
   | {
@@ -273,6 +306,12 @@ export interface DecisionPickProfile {
   tieredHint?: boolean;
   /** 低置信宽扫重问开关（缺省 true = 执行期行为）。 */
   reobserve?: boolean;
+  /**
+   * L1 候选事实档（更宽同质候选先补事实、闸门下区分性重问）。**缺省 false**：
+   * 只有显式开启的面（pilot）才会取候选事实——run 面缺省不注册 `candidateFacts` 端口，
+   * 因此本档在 run 面恒不触发（`docs/MAINLINE.md` §4 已登记该差异）。
+   */
+  discriminate?: boolean;
   /** 族提名修复的期望族（引擎内部 ladder 的输入事实；面透传）。 */
   expectedFamily?: string | null;
   /** 裁决票开关（低置信是阻断还是信号裁决执行）。 */

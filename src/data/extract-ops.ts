@@ -260,7 +260,7 @@ function todayEpochDay(): number {
  *
  * Why a pin exists: the frozen cross-runtime corpora contain a human-readable
  * 「执行日期」line, so a byte-comparison against them silently expires at midnight —
- * measured: the ctrip parity layer went 10/10 -> 9/10 on 2026-10-03 purely because the
+ * measured: the parity layer went 10/10 -> 9/10 on 2026-10-03 purely because the
  * reference corpus was generated on 2026-10-02. CI must not depend on the wall clock, so
  * the parity tools pass the day their corpus was generated **explicitly**（`--today`
  * / `RunOptions.today`）. It used to be an env var (`LAYA_TODAY`)，已按配置面收口删除：

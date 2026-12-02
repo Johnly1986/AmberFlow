@@ -137,6 +137,27 @@ export function matchSiteFacts(
   return [...byKey.values()].map(({ layer: _layer, ...rest }) => rest);
 }
 
+/**
+ * 按当前指令的相关性挑事实：站点事实常年累积（同一站点可能十几条），取前 3 会把**与本次目标
+ * 无关**的旧事实塞给模型。这里只按词面重叠做一次稳定排序（同分保持原序），不引入站点语义。
+ */
+function rankForQuery(facts: MatchedSiteFact[], query: string): MatchedSiteFact[] {
+  const tokens = query.toLowerCase().split(/\s+/)
+    .map((w) => w.replace(/[^\p{L}\p{N}]+/gu, "")).filter((w) => w.length >= 2);
+  if (tokens.length === 0) return facts;
+  const score = (f: MatchedSiteFact): number => {
+    const text = f.statement.toLowerCase();
+    let s = 0;
+    for (const t of tokens) {
+      if (text.includes(t)) { s += 2; continue; }
+      // CJK 语序不定（"筛选酒店" vs "酒店筛选"）：共享 ≥2 连续字符也算相关。
+      for (let i = 0; i + 2 <= t.length; i++) if (text.includes(t.slice(i, i + 2))) s += 1;
+    }
+    return s;
+  };
+  return [...facts].sort((a, b) => score(b) - score(a));
+}
+
 /** 渲染 stderr 提示行（有界：每应用 ≤6 条 + 截断计数）。 */
 export function renderSiteFactLines(facts: MatchedSiteFact[]): string[] {
   const lines = facts.slice(0, 6)
@@ -152,8 +173,8 @@ export function renderSiteFactLines(facts: MatchedSiteFact[]): string[] {
  * 每条 statement ≤200 字符（渲染层截断）；结构性禁祈使/无可选动作（D2 schema 只有 statement）。
  * 空集 → null（调用方不注入）。
  */
-export function renderModelFence(facts: MatchedSiteFact[]): string | null {
-  const picked = facts.slice(0, 3);
+export function renderModelFence(facts: MatchedSiteFact[], query = ""): string | null {
+  const picked = rankForQuery(facts, query).slice(0, 3);
   if (picked.length === 0) return null;
   const lines = picked.map((f, i) => {
     const st = f.statement.length <= 200 ? f.statement : `${f.statement.slice(0, 199)}…`;

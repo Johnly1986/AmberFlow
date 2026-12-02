@@ -26,8 +26,17 @@ import type { SessionToolArgs } from '../src/session.ts'
 const REPO = path.resolve(import.meta.dirname, '..', '..', '..')
 const FAKE = path.join(import.meta.dirname, 'fake-engine.cjs')
 
-interface Route { type?: string; targetIncludes?: string; urlIncludes?: string; lineIncludes?: string; respond: Record<string, unknown> }
-interface Scenario { autoOpen?: Record<string, unknown>; routes?: Route[] }
+interface Route { type?: string; targetIncludes?: string; urlIncludes?: string; lineIncludes?: string; respond: Record<string, unknown>; silent?: boolean; delayMs?: number }
+interface Scenario {
+  autoOpen?: Record<string, unknown>
+  routes?: Route[]
+  /** 整条 fake 进程不回应（看门狗用例）。 */
+  silent?: boolean
+  /** 定期吐无 id 的 unsolicited 行（看门狗续期用例）。 */
+  progress?: { everyMs?: number; lines?: Array<Record<string, unknown>> }
+  /** 管理器选项覆盖（watchdogMs/reaperMs/idleMs 才能测）。 */
+  manager?: { watchdogMs?: number; reaperMs?: number; idleMs?: number }
+}
 
 interface Harness {
   sid: string
@@ -55,7 +64,9 @@ async function withHarness(scenario: Scenario, body: (h: Harness) => Promise<voi
   const manager = new SessionManager({
     bridge,
     evidenceRoot: path.join(dir, 'evidence'),
-    idleMs: 60_000,
+    idleMs: scenario.manager?.idleMs ?? 60_000,
+    ...(scenario.manager?.watchdogMs === undefined ? {} : { watchdogMs: scenario.manager.watchdogMs }),
+    ...(scenario.manager?.reaperMs === undefined ? {} : { reaperMs: scenario.manager.reaperMs }),
     env: { AF_FAKE_SCENARIO: scenarioPath, AF_FAKE_TRACE: path.join(dir, 'fake-trace.log') },
     spawnArgv: () => [process.execPath, FAKE],
   })
@@ -511,6 +522,41 @@ test('session drive：停因专属事实缺键 = 旧形状 / 不完整整数对�
     const bounded = (await h.call({ op: 'drive', goal: 'bounded goal' })).handoff as Record<string, unknown>
     assert.equal(String(bounded.nav_error).length, 300, 'nav_error is bounded at the bridge cap')
     assert.equal(String(bounded.off_envelope).length, 300, 'off_envelope is bounded at the bridge cap')
+  })
+})
+
+test('session drive：低置信 top-k 顶层透传（≤5 条 / label 有界 / 缺键不补 / 无 ref 的行剔除）', async () => {
+  const many = [
+    ...Array.from({ length: 9 }, (_, i) => ({ ref: `e${i}`, label: 'L'.repeat(80), score: 0.5 - i / 100 })),
+    { label: 'no ref here', score: 0.01 },
+  ]
+  await withHarness({
+    routes: [
+      {
+        type: 'drive', lineIncludes: 'topk goal',
+        respond: {
+          ok: true, status: 'handoff', stop_code: 'low_confidence',
+          handoff: { stop_code: 'low_confidence', step_id: 2, top_k: many, why_stuck: { summary: 's' } },
+        },
+      },
+      {
+        type: 'drive', lineIncludes: 'quiet goal',
+        respond: {
+          ok: true, status: 'handoff', stop_code: 'needs_value',
+          handoff: { stop_code: 'needs_value', step_id: 3, why_stuck: { summary: 't' } },
+        },
+      },
+    ],
+  }, async (h) => {
+    const ho = (await h.call({ op: 'drive', goal: 'topk goal' })).handoff as Record<string, unknown>
+    const picks = ho.top_k as Array<Record<string, unknown>>
+    assert.equal(picks.length, 5, 'the bridge bounds top-k to 5 entries')
+    assert.equal(picks.every((p) => typeof p.ref === 'string' && p.ref !== ''), true,
+      'rows without a ref are dropped (the bridge carries no placeholder ref)')
+    assert.equal(String(picks[0]!.label).length, 40, 'labels are bounded at the bridge cap')
+    assert.equal(picks[0]!.score, 0.5, 'scores pass through unchanged')
+    const plain = (await h.call({ op: 'drive', goal: 'quiet goal' })).handoff as Record<string, unknown>
+    assert.equal('top_k' in plain, false, 'no top_k from the engine = no key (the bridge invents nothing)')
   })
 })
 
@@ -1132,4 +1178,117 @@ test('sessionGoneMessage：idle 回收要说清是超时回收并给重开方式
   // 其它死因 / 未知会话仍是原来的"不存在"文案（键集与措辞不变）
   assert.equal(sessionGoneMessage('s-abc'), 'no live session "s-abc"')
   assert.equal(sessionGoneMessage('s-abc', 'child_exited'), 'no live session "s-abc"')
+})
+
+test('看门狗：引擎静默超阈 → engine_unresponsive（kill + 证据 + 无 stop_code）', async () => {
+  await withHarness({ manager: { watchdogMs: 120 }, routes: [{ type: 'act', silent: true, respond: {} }] }, async (h) => {
+    const r = await h.call({ op: 'act', act_op: 'click', target: '#x' })
+    assert.equal(r.ok, false, 'a silent engine is a real failure, not a budget')
+    assert.equal(r.code, 'engine_unresponsive')
+    assert.equal(r.session_alive, false, 'the engine is killed: the session is gone')
+    assert.equal(r.stop_code, undefined, 'silence never carries a stop_code (budget is a reply, not a timeout)')
+    assert.equal(typeof r.silent_ms, 'number')
+    assert.ok(String(r.evidence ?? '').endsWith('session-stalled.json'))
+  })
+})
+
+test('看门狗：无 id 的进度行复位计时器（长 op 不被误杀）', async () => {
+  await withHarness({
+    manager: { watchdogMs: 200 },
+    progress: { everyMs: 30, lines: [{ type: 'drive_progress', step: 1 }] },
+    routes: [{ type: 'act', delayMs: 500, respond: { ok: true, changed: true } }],
+  }, async (h) => {
+    const r = await h.call({ op: 'act', act_op: 'click', target: '#x' })
+    assert.equal(r.ok, true, 'progress lines keep a slow-but-alive op alive')
+  })
+})
+
+test('reaper：在途请求不算空闲（长 op 不被 idle 回收）', async () => {
+  await withHarness({
+    manager: { idleMs: 120, reaperMs: 60 },
+    routes: [{ type: 'act', delayMs: 400, respond: { ok: true, changed: true } }],
+  }, async (h) => {
+    const r = await h.call({ op: 'act', act_op: 'click', target: '#x' })
+    assert.equal(r.ok, true, 'a slow in-flight op is not idle')
+    const list = await h.call({ op: 'list' })
+    const rows = Array.isArray(list.sessions) ? list.sessions as Array<Record<string, unknown>> : []
+    assert.equal(rows.some((s) => s['session_id'] === h.sid), true,
+      'the session survived a long op instead of being reaped mid-flight')
+  })
+})
+
+test('预算停不是终态：can_continue/budget 透出，continue 续跑同一驾驶段', async () => {
+  await withHarness({
+    routes: [{
+      type: 'drive',
+      respond: {
+        ok: true, status: 'handoff', stop_code: 'budget_exceeded', terminal: false, can_continue: true,
+        budget: { granted: 32, used: 32, remaining: 0, extend_default: 32, ceiling: 400 },
+      },
+    }, {
+      type: 'driveCommand',
+      respond: { ok: true, outcome: 'drive', status: 'handoff', stop_code: 'budget_exceeded', terminal: false, can_continue: true },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive', goal: 'open the detail page' })
+    assert.equal(r.ok, true)
+    assert.equal(r.stop_code, 'budget_exceeded')
+    assert.equal(r.terminal, false, 'a budget stop is not terminal')
+    assert.equal(r.can_continue, true)
+    assert.deepEqual(r.budget, { granted: 32, used: 32, remaining: 0, extend_default: 32, ceiling: 400 })
+    const c = await h.call({ op: 'drive_command', cmd: 'continue', extend_steps: 32 })
+    assert.equal(c.ok, true)
+    assert.equal(c.outcome, 'drive', 'continue resumes the same pilot state')
+  })
+})
+
+test('timeout_ms 收敛：只有 wait_for 接受；drive/goto 传入 = config_error 且不发请求', async () => {
+  await withHarness({}, async (h) => {
+    for (const args of [
+      { op: 'drive' as const, goal: 'x', timeout_ms: 1000 },
+      { op: 'goto' as const, url: 'http://fixture.local/next', timeout_ms: 1000 },
+    ]) {
+      const r = await h.call(args)
+      assert.equal(r.ok, false, `${String(args.op)} must reject a removed timeout_ms`)
+      assert.equal(r.code, 'config_error')
+    }
+    const w = await h.call({ op: 'wait_for', signal: { css_exists: '#done' }, timeout_ms: 1200 })
+    assert.equal(w.ok, true, 'wait_for keeps its poll window')
+  })
+})
+
+test('drive 回执带 record 落点（中途就能核对记录，而不是等 close）', async () => {
+  await withHarness({
+    routes: [{
+      type: 'drive',
+      respond: {
+        ok: true, status: 'handoff', stop_code: 'low_confidence',
+        handoff: { stop_code: 'low_confidence', step_id: 1, why_stuck: { summary: 's' } },
+      },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive', goal: 'open the detail page' })
+    assert.equal(r.ok, true)
+    assert.equal(typeof r.record, 'string', 'drive must echo the record path')
+    assert.ok(String(r.record).endsWith('actions.jsonl'), 'record points at the session actions file')
+    assert.equal(r.stop_code, 'low_confidence')
+  })
+})
+
+test('drive row_facts：声明原样进引擎行；非对象 = config_error（不发请求）', async () => {
+  await withHarness({
+    routes: [{
+      type: 'drive', lineIncludes: '"row_facts"',
+      respond: { ok: true, status: 'await_pick' },
+    }],
+  }, async (h) => {
+    const ok = await h.call({
+      op: 'drive', goal: 'open the detail page', driver: 'agent',
+      row_facts: { fields: [{ key: 'when', pick: { kind: 'time' } }] },
+    })
+    assert.equal(ok.ok, true)
+    assert.equal(ok.status, 'await_pick', 'the row_facts declaration reached the engine line verbatim')
+    const bad = await h.call({ op: 'drive', goal: 'open the detail page', row_facts: 'x' as never })
+    assert.equal(bad.code, 'config_error', 'a non-object row_facts is rejected before the engine')
+  })
 })

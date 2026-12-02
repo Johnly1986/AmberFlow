@@ -1,13 +1,13 @@
 # 决策上下文契约（Decision Context Contract）v1.0
 
-> 状态：**已实施（v1；`DECISION_ASK_CONTRACT_VERSION = 6` 已提交，未冻结——冻结条件见复核记录）**。
+> 状态：**已实施（v1；`DECISION_ASK_CONTRACT_VERSION = 7` 已提交，未冻结——冻结条件见复核记录）**。
 > 先例：`docs/INTERVENTION_RESCUE_MODULE.md` 同款流程——设计文档先行，v1 实施后在本文件补记状态，并在实施批次内于 `src/cli/schema-gen.ts` 登记 F 号（statement + truth 同批落地，遵守失效引用纪律：F 号不引用尚不存在的代码）。
 > 本文件是"决策模型上文信息"契约条款的**唯一出处**；`src/support/decision-provider-contract.ts` 是其 L0 数据形状的唯一出处（实施批次落地）。
 > 关联：`docs/DECISION_SERVICE_CONFIG.md`（决策源三件套）、`docs/INTERVENTION_RESCUE_MODULE.md`（监督面）、`src/prompts/evidence-prompts.ts`（分级预算）、`src/model/laya-format.ts`（截断单源）、`docs/MAINLINE.md`（seam 冻结表——Phase 2 新请求面属 seam 变更，先改 MAINLINE 再改代码）。
 
 ## 背景（实证依据）
 
-同 label 网格（携程 7 颗"订票"）模型不可区分：`row_texts` 被剥离出模型投影（F82），模型面只剩等值 label；停因恢复路径"失忆重试"：重试决策不带"上一次为何停"。两者同根：**决策接口的上下文饥饿**。本契约把"上文信息"从优化项升格为两期必要输入。
+同 label 网格（某 OTA 站点 7 颗"查看"）模型不可区分：`row_texts` 被剥离出模型投影（F82），模型面只剩等值 label；停因恢复路径"失忆重试"：重试决策不带"上一次为何停"。两者同根：**决策接口的上下文饥饿**。本契约把"上文信息"从优化项升格为两期必要输入。
 
 ## DC1 原则条款
 
@@ -92,7 +92,7 @@ export interface DecisionContext {
 
 - **门禁**：① context 字段进桥面则走 `run-args-contract` 生成链（新增字段只改契约 + 重新生成，五处消费点不动）；② 模型提示词改动 = D7 全套（version+1 + `tools/golden/prompts` 快照 + 真站 A/B 一条）；③ Phase 2 新请求面 = seam 变更，先改 `docs/MAINLINE.md` 再动代码。
 - **验收锚（真站 A/B，缺一不收）**：
-  1. 同 label 七选一（ctrip 列表形）：加 L3 + 行上下文 vs 现状——`decisions.ladder` model 命中率、误点率（误点 = 0 容忍，误点即回退 rules-only）；
+  1. 同 label 七选一（列表形）：加 L3 + 行上下文 vs 现状——`decisions.ladder` model 命中率、误点率（误点 = 0 容忍，误点即回退 rules-only）；
   2. 停因恢复路径：带 L2/L3 的重试 vs 现状失忆重试——恢复成功率、重试动作数；
   3. 规划期（Phase 2）：带 site-facts + 停因历史起草 vs 无上下文起草——probe 一次通过率、行锚词元准确率。
 
@@ -134,6 +134,7 @@ export interface DecisionContext {
 | 可命中性（covered/zero-size/offscreen/ancestor） | **引擎** | `FN_HIT_RELATION` 探针（引擎） | 引擎在选中前判定并作为 L1 事实/注记提供 |
 | 禁选 + 已试账本（tries/outcome/last） | **引擎** | run 面引擎（`RunAccounting`/`outcome-memory`）；**pilot 自建 `PilotLedger`** | 上收为引擎单源（按 esig），两面共享；面只声明作用域（run/subgoal/leg） |
 | 页状态（url/title/main_text/state digest） | **引擎** | `urlOf`/`stateText`/`_buildStateDigest`（引擎） | 引擎按层预算裁剪；S5 档由面**声明策略**、引擎执行 |
+| 决策元信息（`state.decision.options`） | **引擎** | provider 侧按本次真实候选数生成 | 只报规模（题面难度锚点），不携带引擎内部状态；`<none>` 不计入 |
 | notes（逐候选负面证据） | **引擎** | pilot 从自建账本生成；run 用 `outcome-memory` | 引擎从共享账本生成（面不组装） |
 | aria 名称对齐 | **引擎** | `ariaInteractiveLines`（引擎） | 引擎 |
 | goal / instruction（意图） | **驾驶面** | pilot `drivingGoal`（含步史）、run `instruction`、session `goal` | 面只传意图；**步史移出 goal**（改独立段/注记，防回声） |
@@ -147,7 +148,7 @@ export interface DecisionContext {
 
 1. **双账本**：`PilotLedger`（面）与 `RunAccounting`/`outcome-memory`（引擎）并存——上收引擎。
 2. **`pickProposal` 由面传池与禁选**：引擎侧应提供单点入口
-   `ask(page, scope, accounting, intent, profile)`（v6 契约形状），内部自取池、投影、账本、状态、
+   `ask(page, scope, accounting, intent, profile)`（v7 契约形状），内部自取池、投影、账本、状态、
    裁剪；面只传意图 + 询问策略（可选段 S4 起）。
 3. **模型面字段手写白名单**：`modelProjectionOf` 的 guard+解构两处列举无断言——加
    `MODEL_FACE_FIELDS` 闭集与断言（泄漏/漏剥双检）。
@@ -165,7 +166,7 @@ Ports 接线 → **S4** 结构化段 + 步史迁出 goal（单独 A/B）。
 
 **契约文件**：`src/engine/decision-ask-contract.ts`（**仅类型 + 两个常量**（`VERSION`/`LADDER_CODES`），无运行行为；对 `executor.ts` 只有 type-only 引用（`ModelPickPhase`，无运行时加载）——S1 批次才接实现与消费面；`ModelPickPhase` 后续建议下沉 `executor-types`）。
 
-**两个方向**（四轮复审收敛后 v5 → v6（question kind 闭集），当前 `DECISION_ASK_CONTRACT_VERSION = 6`；**未冻结**——冻结条件见复核记录）：
+**两个方向**（四轮复审收敛后 v5 → v6（question kind 闭集）→ v7（L1 候选事实端口 + 区分性重问 + abstained `signal`），当前 `DECISION_ASK_CONTRACT_VERSION = 7`；**未冻结**——冻结条件见复核记录）：
 - 面 → 引擎：`ask(page, scope, accounting, intent, profile)`——`page` **复用 L0 `ProviderPage`**
   （含 `title()`；面持有的资源句柄——执行期页面与账本都是 `mw.run()` 调用内局部状态，引擎不存在
   可"自取"的成员）；`scope` = `DecisionLifetime`（`attempt{runId,subgoalId,attempt}` /
@@ -195,7 +196,8 @@ Ports 接线 → **S4** 结构化段 + 步史迁出 goal（单独 A/B）。
    只有真正接模型的 face 才注册（确定性寻址面如 session 不注册，见映射表）。
 2. **新面特有上文**：S1 **不开放** segments；S4 起用**结构化判别联合**段（plan=L3、history=L2），
    L4 站点知识由 `DecisionAskPorts.siteFacts` 端口生成（engine 禁 import 应用层实现），不作任意面
-   文本；**不新增第六层**（DC1.2），层预算 `tuning` 单点 + 裁剪序 L4→L3→L2。
+   文本；页面级**步注记**（如 `last_action` = 上一步结果）走同型的 `DecisionAskPorts.stepNotes` 端口，
+   并入 notes 保留键、不参与裁决；**不新增第六层**（DC1.2），层预算 `tuning` 单点 + 裁剪序 L4→L3→L2。
 3. **新 provider 类型**：只实现 `DecisionProvider` 接口并声明 `capabilities`（含 DC4 的 `context` 档），
    引擎不 import 具体实现（MAINLINE 方向冻结）。
 4. **版本纪律**：`DECISION_ASK_CONTRACT_VERSION` 变更 = seam 变更（DC5③），先改 MAINLINE seam 表 + A/B。
@@ -238,7 +240,7 @@ Ports 接线 → **S4** 结构化段 + 步史迁出 goal（单独 A/B）。
   **模型投影永不返回执行面**；`target` 缩为 `{ref, sig}`；账本改**工厂绑定策略**（`prune`/`notesFor`/
   `forbiddenRefs` 按 lifetime 绑定，run=清 stale ref+rank 注记 / pilot=esig 重映射+全条目注记；
   `recordMemory` 收 `Sig` 与 `"inert"|"effective"` 闭集，effective 清旧 inert）；`DecisionAskPorts`
-  组合根注入（faces/segments/siteFacts，engine 禁 import 应用层/site-facts，不许模块全局）；
+  组合根注入（faces/segments/siteFacts/stepNotes，engine 禁 import 应用层/site-facts，不许模块全局）；
   reason **复用 `StopCode`**、limit 复用 `decision_service_choice_limit`、`narrow_abstain` 移为
   ladder 事件；`ts` 统一 epoch ms（DC3 同形）；**批序改 S0a（characterization 门禁先行，钉住
   full/shortlist/rank-only/宽扫/rule/escalate/adjudicate/R2b/family-repair 与 leg/attempt 生命周期）
@@ -289,7 +291,7 @@ Ports 接线 → **S4** 结构化段 + 步史迁出 goal（单独 A/B）。
   **后续 baseline 维护待办（已登记）**：①专门提交用 `--update` 接受合法下调（`executor.ts 2833→2787` 等）；
   ②用专门手段删除 `phaseFunctions` 里的死条目 `executor-phases-b.ts#runModelPick`（`--update` 按设计不修剪
   allowlist）；③复跑 maintain。
-- **当前状态：v6 已提交（**未冻结**；类型单源 / executionPool / 工厂绑定账本 / Ports 注入 /
+- **当前状态：v7 已提交（**未冻结**；类型单源 / executionPool / 工厂绑定账本 / Ports 注入 /
   StopCode 复用 / ts 对齐 DC3；审计 P1 已修：`run` 元数据补 `conf`/`label`、`notesFor` 增可选作用域、
   `forbid/unforbid` pilot 不对称与 `entries≤8/不含守停现场` 写进契约、`ruleSkip` 的聚合容器归池构成事实）。
   批序：**S0a → S0b → S1 → S2 → S3 → S4**。冻结条件 = ①S1 实现后模型路径等价证据（provider stub 消融 + 真站 A/B，DC5 锚），

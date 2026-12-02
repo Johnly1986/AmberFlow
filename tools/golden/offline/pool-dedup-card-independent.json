@@ -8,7 +8,7 @@
         {
           "frame": 0,
           "id": "card-1",
-          "label": "商品卡片 Alpha",
+          "label": "卡片 Alpha",
           "ref": "e0",
           "role": "button",
           "scan": 0,
@@ -18,7 +18,7 @@
         {
           "frame": 0,
           "id": "buy-1",
-          "label": "加入购物车",
+          "label": "加入清单",
           "ref": "e2",
           "scan": 1,
           "surface": "native-control",
@@ -27,7 +27,7 @@
         {
           "frame": 0,
           "id": "card-2",
-          "label": "商品卡片 Beta",
+          "label": "卡片 Beta",
           "ref": "e1",
           "role": "button",
           "scan": 2,
@@ -37,7 +37,7 @@
         {
           "frame": 0,
           "id": "buy-2",
-          "label": "立即购买",
+          "label": "立即选择",
           "ref": "e3",
           "scan": 3,
           "surface": "native-control",
@@ -56,7 +56,7 @@
         {
           "frame": 0,
           "id": "buy-3",
-          "label": "加入购物车",
+          "label": "加入清单",
           "ref": "e4",
           "scan": 5,
           "surface": "native-control",

@@ -24,7 +24,7 @@ import { clipText } from "../support/text.ts";
 import { bounded, isObj } from "./session-runtime-contract.ts";
 import type {
   FrameExclusion, HandoffValueNeed, LowConfidenceKind, ModelAbstainFacts, ObservationFacts, PilotHandoff, PilotHandoffStopFacts,
-  PilotStopCode, WeakPick,
+  PilotHandoffTopPick, PilotStopCode, WeakPick,
 } from "./pilot-contract.ts";
 
 /** DOM 快照落盘上限（超长截断并注明总长，避免长页把证据目录写爆）。 */
@@ -162,6 +162,7 @@ export function topStopFacts(facts: PilotHandoffStopFacts): Record<string, unkno
   return {
     ...(facts.observation === undefined ? {} : { observation: facts.observation }),
     ...(facts.model_abstain === undefined ? {} : { model_abstain: facts.model_abstain }),
+    ...(facts.top_k === undefined || facts.top_k.length === 0 ? {} : { top_k: facts.top_k.slice(0, 5) }),
     ...(facts.nav_error === undefined ? {} : { nav_error: clipText(facts.nav_error, HANDOFF_FACT_TEXT_MAX) }),
     ...(facts.off_envelope === undefined ? {} : { off_envelope: clipText(facts.off_envelope, HANDOFF_FACT_TEXT_MAX) }),
   };
@@ -208,6 +209,27 @@ export function topLocatorFacts(a: HandoffLocatorSource): Record<string, unknown
  */
 export function topHandoffFacts(facts: PilotHandoffStopFacts, locator: HandoffLocatorSource): Record<string, unknown> {
   return { ...topStopFacts(facts), ...topLocatorFacts(locator) };
+}
+
+/**
+ * 低置信交接的 top-k（纯函数）：从模型的概率分布取前若干个，仅带 ref/label/score。
+ * 有界（默认 5 条、label ≤40 字符），无信号/无概率 = null（交接形状不变）。
+ */
+export function topPicksOf(
+  signal: { probs?: Record<string, number> } | null | undefined,
+  pool: ElemPool | null,
+  max = 5,
+): PilotHandoffTopPick[] | null {
+  if (signal === null || signal === undefined) return null;
+  const entries = Object.entries(signal.probs ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v));
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => b[1] - a[1]);
+  const out: PilotHandoffTopPick[] = entries.slice(0, Math.max(1, max)).map(([ref, score]) => ({
+    ref: clipText(ref, 24),
+    label: clipText(pool?.[ref]?.label ?? ref, 40),
+    score: Math.round(score * 1000) / 1000,
+  }));
+  return out.length === 0 ? null : out;
 }
 
 /**
@@ -444,7 +466,33 @@ export async function envelopeStopOf(page: AnyPage, url: string, hosts: string[]
     const failure = await pageNavError(page);
     return { stop: failure?.code ?? "config_error", offEnvelope: null, reason: failure?.reason ?? null };
   }
-  return envelopeEscape(url, hosts) === null ? null : { stop: "host_not_allowed", offEnvelope: url, reason: null };
+  if (envelopeEscape(url, hosts) === null) return null;
+  // 浏览器版本差异：有的 Chrome 把中断导航的 URL 报成目标地址而不是 chrome-error://，
+  // 也不渲染错误原文。原文可得就按原文归类；文档为空 = 导航没有落地（网络/解析失败），
+  // 同样是 unreachable 而不是"走出 hosts"。
+  const failure = await pageNavError(page);
+  if (failure !== null && failure !== undefined) {
+    return { stop: failure.code, offEnvelope: null, reason: failure.reason };
+  }
+  if (await pageHasNoDocument(page)) {
+    return {
+      stop: "unreachable", offEnvelope: null,
+      reason: "navigation produced no document (network/name resolution failure); "
+        + "this browser build hides the chrome error page, so no net::ERR_* text is available",
+    };
+  }
+  return { stop: "host_not_allowed", offEnvelope: url, reason: null };
+}
+
+/** 页面是否"没有文档"（错误页的自动化可见形态：body 缺失或正文为空）。读不到 = false（不猜）。 */
+async function pageHasNoDocument(page: AnyPage): Promise<boolean> {
+  try {
+    const empty = await (page as unknown as { evaluate<T>(expr: string): Promise<T> })
+      .evaluate<boolean>("document.body === null || (document.body.innerText || '').trim() === ''");
+    return empty === true;
+  } catch {
+    return false;
+  }
 }
 
 /**

@@ -28,7 +28,7 @@ export interface PickEvidence {
   conf: number;
   shape: string;
   pool_size: number;
-  via?: "ask" | "reobserve";
+  via?: "ask" | "discriminate" | "reobserve";
 }
 
 /** 一次动作的步记录（驾驶轨迹/交接证据的单元）。 */

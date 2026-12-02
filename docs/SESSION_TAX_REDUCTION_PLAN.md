@@ -1,6 +1,6 @@
 # 会话操作税削减方案（盲测复盘：135 → ~70 次操作）
 
-> 来源：一次 fresh-context 盲测（DSH 子代理经 `amberflow_session` 完成航班列表侦察任务，
+> 来源：一次 fresh-context 盲测（DSH 子代理经 `amberflow_session` 完成条目列表侦察任务，
 > 135 次操作、64 次 observe、25 次 extract、17 分钟自收敛）。本文对该复盘的 10 条接口
 > 局限逐条做代码级核实，给出改进方案与划界。既有 A1–A5/B 组清单沿用其编号，
 > 本文新增 S 组条目与之对接。

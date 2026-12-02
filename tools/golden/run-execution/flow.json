@@ -41,7 +41,7 @@
           "width": 1280
         }
       },
-      "goal": "到达筛选页，点击航空公司筛选并验收 active 状态",
+      "goal": "到达筛选页，点击分组筛选并验收 active 状态",
       "invariants": [
         {
           "desc": "筛选已选中",
@@ -56,7 +56,7 @@
       "script": {
         "mode": "flow",
         "script_path": "<REPO>/fixtures/engine/run-execution/flow-app/app.mjs",
-        "script_sha256": "c594443b9671d2fcaffce06b900d71b754f933b519206790a32e45d83886d8dc",
+        "script_sha256": "f01679d3689d6aaba963cc8692b6e3a6d327995cd0de74cedac30eecb89e859c",
         "steps": 2,
         "trace_path": "<WORK>/flow-trace.json"
       },
@@ -87,15 +87,15 @@
           "url": "<LOCAL>/filter-bar.html"
         },
         {
-          "desc": "点击航空公司筛选",
+          "desc": "点击分组筛选",
           "descs": [
-            "click li \"航空公司\""
+            "click li \"分组\""
           ],
           "executed": true,
           "executed_actions": [
             {
               "changed": true,
-              "desc": "click li \"航空公司\"",
+              "desc": "click li \"分组\"",
               "how": "clicked",
               "op": "click",
               "target": null
@@ -104,7 +104,7 @@
           "hows": [
             "clicked"
           ],
-          "id": "filter-airline",
+          "id": "filter-group",
           "index": 1,
           "methods": [
             "rule:match"
@@ -114,7 +114,7 @@
             "executed_actions": [
               {
                 "changed": true,
-                "desc": "click li \"航空公司\"",
+                "desc": "click li \"分组\"",
                 "how": "clicked",
                 "op": "click",
                 "target": null
@@ -210,16 +210,16 @@
         },
         {
           "call": "step",
-          "desc": "点击航空公司筛选",
+          "desc": "点击分组筛选",
           "i": 2,
-          "id": "filter-airline",
+          "id": "filter-group",
           "ok": true,
           "result": {
             "executed": true,
             "executed_actions": [
               {
                 "changed": true,
-                "desc": "click li \"航空公司\"",
+                "desc": "click li \"分组\"",
                 "how": "clicked",
                 "op": "click",
                 "target": null
@@ -278,7 +278,7 @@
       ],
       "invariants_ok": true,
       "schema_version": 1,
-      "script_sha256": "c594443b9671d2fcaffce06b900d71b754f933b519206790a32e45d83886d8dc"
+      "script_sha256": "f01679d3689d6aaba963cc8692b6e3a6d327995cd0de74cedac30eecb89e859c"
     }
   }
 }

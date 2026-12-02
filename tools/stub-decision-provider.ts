@@ -38,6 +38,8 @@ export interface StubRequestSnapshot {
   candidates: Array<{ ref: string; tag: string; label: string }>;
   forbidden: string[];
   notes: Record<string, string> | null;
+  /** L1 候选事实（`ChoiceRequest.facts`；缺省不出现 = 旧请求形状逐字节不变）。 */
+  facts?: Record<string, string>;
 }
 
 /** 一次桩回答的**返回投影**（与请求快照一一对应；golden 只钉这个形状）。 */
@@ -116,6 +118,9 @@ function snapshotOf(req: ChoiceRequest, seq: number): StubRequestSnapshot {
     })),
     forbidden: Array.from(req.forbidden),
     notes: req.notes === null ? null : { ...req.notes },
+    // 只在真有事实时出现：无 facts 的请求快照与既有 golden 逐字节一致。
+    ...(req.facts === undefined || req.facts === null || Object.keys(req.facts).length === 0
+      ? {} : { facts: { ...req.facts } }),
   };
 }
 

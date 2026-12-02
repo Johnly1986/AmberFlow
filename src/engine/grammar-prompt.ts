@@ -72,7 +72,7 @@ export const HINT_SHAPES: readonly HintShape[] = [
  * 整组拒绝（原始串回退，绝不半剥）。
  */
 export const HINT_WITHIN_SUFFIX: { token: string; en: string; example: string; anchor: string; note: string } = {
-  token: "within:#id[>#id…]", en: "within:#id[>#id…]", example: "添加到购物车 within:#product-panel",
+  token: "within:#id[>#id…]", en: "within:#id[>#id…]", example: "确认 within:#panel",
   anchor: "within:#login-button",
   note: "锚定限定：把命中集限定在锚链子树内（within:#a1>#a2 链：`>` 分隔外→内、≤4 段、嵌套序包含；单层 within:#id 兼容；多 within / 空段 / 超限 = 解析期整组拒绝）",
 };
@@ -94,7 +94,7 @@ export const HINT_FRAME_SUFFIX: { token: string; en: string; example: string; an
 /**
  * F82：`in-row:<token>` 行锚尾缀（与 within/frame 同构的**第三类**尾缀）——任意形状后缀它，
  * 命中集限定到"行上下文文本包含 token"的元素。列表/表格场景里行的唯一可靠身份是**内容**
- * （航班号、订单号、商品名），不是结构 id——子元素不可能仅凭自身信息定位。
+ * （编号、名称等行内容实例），不是结构 id——子元素不可能仅凭自身信息定位。
  * 行上下文（row_texts，≤6 行 × ≤40 字符）只在**同文案重复组**元素上采集（与 near 同触发）：
  * 非重复组元素写 in-row = 恒落空（fail-closed 对称）。token 非空、无空白、禁 `>`（为未来链
  * 语法保留词法）、≤40 字符，匹配仅小写折叠（不做 NFKC——全角 fail-closed，照抄 hint_candidates
@@ -102,8 +102,8 @@ export const HINT_FRAME_SUFFIX: { token: string; en: string; example: string; an
  * 超限/值非法 = 整组后缀拒绝（原始串回退，绝不半剥）。
  */
 export const HINT_ROW_SUFFIX: { token: string; en: string; example: string; anchor: string; note: string } = {
-  token: "in-row:<token>", en: "in-row:<token>", example: "订票 in-row:sc7960",
-  anchor: "in-row:order-1042",
+  token: "in-row:<token>", en: "in-row:<token>", example: "确认 in-row:t-1042",
+  anchor: "in-row:t-1042",
   note: "行锚限定：把命中集限定到行上下文文本包含 token 的元素（列表/表格行的内容身份定位；row_texts 只在同文案重复组上采集，非重复组恒落空；token 非空/无空白/禁 >/≤40 字符、仅小写折叠；与 within:/frame: 可组合，任一超限 = 整组后缀拒绝）",
 };
 
@@ -117,7 +117,7 @@ export const HINT_ROW_SUFFIX: { token: string; en: string; example: string; anch
  * （各至多一次、任意次序）；任一类超限/值非法 = 整组后缀拒绝（原始串回退，绝不半剥）。
  */
 export const HINT_ROW_INDEX_SUFFIX: { token: string; en: string; example: string; anchor: string; note: string } = {
-  token: "row-index:N", en: "row-index:N", example: "订票 row-index:3",
+  token: "row-index:N", en: "row-index:N", example: "确认 row-index:3",
   anchor: "row-index:5",
   note: "顺序行锚：把命中集限定到同 dup 组内 DOM 先序第 N 个成员（1-based 正整数、无前导 0、≤9 位；0/负数/非数字 = 整组后缀拒绝；序号即语义——排序榜/排序后点第 N 行，作者承担序漂移；组合 in-row:<token> = 内容守卫，内容不符 = 显式落空；非重复组恒落空）",
 };
@@ -138,10 +138,10 @@ for (const s of HINT_SHAPES) {
    单层 = 长度 1）；非法锚拒绝：多 within 拒、单串链受、空段/超 4 段/非法段拒。 */
 {
   const ok = parseHint(HINT_WITHIN_SUFFIX.example);
-  if (ok.within === undefined || ok.within.join(">") !== "product-panel" || ok.kind !== "bare") {
+  if (ok.within === undefined || ok.within.join(">") !== "panel" || ok.kind !== "bare") {
     throw new Error(
       `grammar-prompt: HINT_WITHIN_SUFFIX 示例 '${HINT_WITHIN_SUFFIX.example}' 解析为 `
-        + `kind='${ok.kind}', within=${JSON.stringify(ok.within)}——期望 bare + within=['product-panel']`,
+        + `kind='${ok.kind}', within=${JSON.stringify(ok.within)}——期望 bare + within=['panel']`,
     );
   }
   // 单串链（E2）：`>` 分隔外→内，归一为小写段数组；`#a>#b` 与 `#a>b` 两种写法同归一。
@@ -228,27 +228,27 @@ for (const s of HINT_SHAPES) {
    与 within/frame 组合三种尾缀任意次序都成立；NFKC 不进解析（小写折叠既有路径）。 */
 {
   const ok = parseHint(HINT_ROW_SUFFIX.example);
-  if (ok.inRow === undefined || ok.inRow !== "sc7960" || ok.kind !== "bare") {
+  if (ok.inRow === undefined || ok.inRow !== "t-1042" || ok.kind !== "bare") {
     throw new Error(
       `grammar-prompt: HINT_ROW_SUFFIX 示例 '${HINT_ROW_SUFFIX.example}' 解析为 `
-        + `kind='${ok.kind}', inRow=${JSON.stringify(ok.inRow)}——期望 bare + inRow='sc7960'`,
+        + `kind='${ok.kind}', inRow=${JSON.stringify(ok.inRow)}——期望 bare + inRow='t-1042'`,
     );
   }
   // 六形状 × in-row（解析只管形状——形状判定先于/独立于尾缀剥离）。
   const shapes = [
-    parseHint("#login-button in-row:order-1042"),
-    parseHint("a[href~travel_2] in-row:order-1042"),
-    parseHint("button~onesie in-row:order-1042"),
-    parseHint("[data-test=add] in-row:order-1042"),
-    parseHint("button in-row:order-1042"),
-    parseHint("添加到购物车 in-row:order-1042"),
+    parseHint("#login-button in-row:t-1042"),
+    parseHint("a[href~travel_2] in-row:t-1042"),
+    parseHint("button~onesie in-row:t-1042"),
+    parseHint("[data-test=add] in-row:t-1042"),
+    parseHint("button in-row:t-1042"),
+    parseHint("确认 in-row:t-1042"),
   ];
   const wantKinds = ["id", "attrSubstr", "nearToken", "attrEq", "tag", "bare"];
   shapes.forEach((p, i) => {
-    if (p.inRow !== "order-1042" || p.kind !== wantKinds[i]) {
+    if (p.inRow !== "t-1042" || p.kind !== wantKinds[i]) {
       throw new Error(
         `grammar-prompt: in-row × 六形状自证失败（第 ${i + 1} 形状解析为 kind='${p.kind}', `
-          + `inRow=${JSON.stringify(p.inRow)}，期望 ${wantKinds[i]} + 'order-1042'）`,
+          + `inRow=${JSON.stringify(p.inRow)}，期望 ${wantKinds[i]} + 't-1042'）`,
       );
     }
   });
@@ -278,14 +278,14 @@ for (const s of HINT_SHAPES) {
   }
   // 三类尾缀组合任意次序（within + frame + in-row）。
   const combos = [
-    parseHint("保存 in-row:sc7960 within:#dialog frame:https://checkout.example.com"),
-    parseHint("保存 frame:https://checkout.example.com within:#dialog in-row:sc7960"),
-    parseHint("保存 within:#dialog in-row:sc7960 frame:https://checkout.example.com"),
+    parseHint("保存 in-row:t-1042 within:#dialog frame:https://checkout.example.com"),
+    parseHint("保存 frame:https://checkout.example.com within:#dialog in-row:t-1042"),
+    parseHint("保存 within:#dialog in-row:t-1042 frame:https://checkout.example.com"),
   ];
   for (const p of combos) {
     if (p.within === undefined || p.within.join(">") !== "dialog"
         || p.frameChain === undefined || p.frameChain.join(">") !== "https://checkout.example.com"
-        || p.inRow !== "sc7960") {
+        || p.inRow !== "t-1042") {
       throw new Error(
         `grammar-prompt: 三尾缀组合解析漂移（within=${JSON.stringify(p.within)}, `
           + `frameChain=${JSON.stringify(p.frameChain)}, inRow=${JSON.stringify(p.inRow)}）`
@@ -313,7 +313,7 @@ for (const s of HINT_SHAPES) {
     parseHint("button~onesie row-index:5"),
     parseHint("[data-test=add] row-index:5"),
     parseHint("button row-index:5"),
-    parseHint("添加到购物车 row-index:5"),
+    parseHint("确认 row-index:5"),
   ];
   const wantKinds = ["id", "attrSubstr", "nearToken", "attrEq", "tag", "bare"];
   shapes.forEach((p, i) => {
@@ -325,7 +325,7 @@ for (const s of HINT_SHAPES) {
     }
   });
   // 四类尾缀全组合 24 排列（程序化枚举，v1.0 Q1-Q6 定稿口径）。
-  const tail4 = ["within:#dialog", "frame:https://checkout.example.com", "in-row:sc7960", "row-index:3"];
+  const tail4 = ["within:#dialog", "frame:https://checkout.example.com", "in-row:t-1042", "row-index:3"];
   const perms4: string[][] = [];
   const permute = (arr: string[], acc: string[] = []): void => {
     if (arr.length === 0) { perms4.push(acc); return; }
@@ -339,7 +339,7 @@ for (const s of HINT_SHAPES) {
     const p = parseHint(`保存 ${perm.join(" ")}`);
     if (p.kind !== "bare" || p.within?.join(">") !== "dialog"
         || p.frameChain?.join(">") !== "https://checkout.example.com"
-        || p.inRow !== "sc7960" || p.rowIndex !== 3) {
+        || p.inRow !== "t-1042" || p.rowIndex !== 3) {
       throw new Error(
         `grammar-prompt: 四尾缀组合解析漂移（次序 ${perm.join(" ")}→within=${JSON.stringify(p.within)}, `
           + `frameChain=${JSON.stringify(p.frameChain)}, inRow=${JSON.stringify(p.inRow)}, `

@@ -1,5 +1,5 @@
 {
-  "id": "qunar-probe",
+  "id": "ota-h5-probe",
   "hosts": ["touch.qunar.com"],
   "home": "https://touch.qunar.com/h5/flight/",
   "locale": "zh-CN",

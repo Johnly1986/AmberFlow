@@ -1,5 +1,5 @@
 {
-  "id": "ctrip-probe",
+  "id": "ota-probe",
   "hosts": ["flights.ctrip.com", "www.ctrip.com"],
   "home": "https://www.ctrip.com/",
   "locale": "zh-CN",

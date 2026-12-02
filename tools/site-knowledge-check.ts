@@ -38,41 +38,6 @@ export const BUSINESS_WORDS: readonly string[] = [
 /** 必要的例外（文件 + 词 + 理由）；文件路径用仓库相对正斜杠。 */
 export const WHITELIST: ReadonlyArray<{ file: string; word: string; reason: string }> = [
   {
-    file: "src/model/model-fetch.ts",
-    word: "ctrip",
-    reason: "模型获取的收尾提示用 ``--app ctrip-case`` 举例（用户可见文案，不是引擎机制）",
-  },
-  {
-    file: "src/online/case.ts",
-    word: "ctrip",
-    reason: "旧复刻站目录的**禁止 URL 名单**（拒绝 file:/旧夹具路径的防御性常量，删了反而放松门禁）",
-  },
-  {
-    file: "src/online/case.ts",
-    word: "qunar",
-    reason: "同上：旧复刻站目录的禁止 URL 名单",
-  },
-  {
-    file: "src/cli/schema-gen.ts",
-    word: "酒店",
-    reason: "schema 契约台账的 statement 是**人读文档面**（逐字记录交付语义/示例），不是引擎机制；这里剥字符串会破坏台账自证",
-  },
-  {
-    file: "src/cli/schema-gen.ts",
-    word: "航班",
-    reason: "同上：契约台账 statement 里的示例文案",
-  },
-  {
-    file: "src/cli/schema-gen.ts",
-    word: "price",
-    reason: "同上：ctx.extract 示例里的字段名（文档示例，不是引擎默认值）",
-  },
-  {
-    file: "src/engine/picker.ts",
-    word: "discount",
-    reason: "点选助手的通用电商 UI 词表（coupon/discount 英文交互词），与站点/业务字段无关",
-  },
-  {
     file: "src/model/page-context.ts",
     word: "price",
     reason: "模型输入的通用 affordance 计数启发式（货币符号/中文「元」/英文 price 词面），站点无关",
@@ -198,6 +163,47 @@ export function scanRepo(root: string, opts: ScannerOptions = {}): SiteKnowledge
   return hits;
 }
 
+/* ------------------------------------------- 引擎侧的「具体站点」引用（注释也算） */
+
+/**
+ * 引擎侧不得出现**具体站点**：域名与品牌词。口径比上面的词表更严——**注释也算**：
+ * 引擎不认识站点，实证注解只写现象（「某移动站」「移动站实测」），不写站点名/域名。
+ * 站点知识属于数据源/应用配置/夹具，不属于 `src/engine/**`。
+ */
+export const ENGINE_SITE_REF_PATTERNS: ReadonlyArray<{ name: string; re: RegExp }> = [
+  {
+    name: "站点域名",
+    re: /(?:[\w-]+\.)*(?:ctrip|qunar|taobao|tmall|12306|meituan|dianping|amap|autonavi|fliggy|elong|booking|agoda|expedia)\.[a-z]{2,}/i,
+  },
+  { name: "站点品牌词", re: /携程|去哪儿|淘宝|天猫|京东|美团|大众点评|飞猪|同程|艺龙/ },
+];
+
+/** 扫一份引擎源文本（**不剥注释**；命中 = 引擎侧站点知识违规）。 */
+export function scanEngineText(file: string, text: string): SiteKnowledgeViolation[] {
+  const hits: SiteKnowledgeViolation[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    for (const p of ENGINE_SITE_REF_PATTERNS) {
+      if (!p.re.test(line)) continue;
+      hits.push({ file, line: i + 1, word: p.name, text: line.trim().slice(0, 160) });
+    }
+  }
+  return hits;
+}
+
+/** 扫 `<root>/src/engine/**\/*.ts`（引擎侧的站点引用终检）。 */
+export function scanEngineRepo(root: string): SiteKnowledgeViolation[] {
+  const files: string[] = [];
+  walkTs(path.join(root, "src", "engine"), files);
+  const hits: SiteKnowledgeViolation[] = [];
+  for (const abs of files.sort()) {
+    const rel = path.relative(root, abs).split(path.sep).join("/");
+    hits.push(...scanEngineText(rel, fs.readFileSync(abs, "utf-8")));
+  }
+  return hits;
+}
+
 /** 合成负向自测：词表/注释口径/白名单各至少一条必红断言。 */
 export function selfTest(): string[] {
   const failures: string[] = [];
@@ -224,6 +230,12 @@ export function selfTest(): string[] {
     const hits = scanText("src/x.ts", "/* a\n b\n c */\nconst v = row.price;");
     return hits.length === 1 && hits[0]!.line === 4 ? hits : [];
   })(), "price");
+  // 引擎侧站点引用：注释也算（上面那套词表是剥注释的，注释里的站点名要由这条兜住）。
+  const engineRef = (text: string): boolean => scanEngineText("src/engine/x.ts", text).length > 0;
+  if (!engineRef("// m.ctrip.com 实证")) failures.push("引擎侧：注释里的站点域名必须命中");
+  if (!engineRef("const u = 'passport.qunar.com';")) failures.push("引擎侧：代码里的站点域名必须命中");
+  if (!engineRef("// 携程五轮取证")) failures.push("引擎侧：注释里的站点品牌词必须命中");
+  if (engineRef("// 移动站实测：自绘容器 + 隐藏 input")) failures.push("引擎侧：通用现象描述不得误报");
   return failures;
 }
 
@@ -253,17 +265,21 @@ if (has("--self-test")) {
     console.error(`site-knowledge-check --self-test: FAIL（${failures.length} 条）`);
     process.exit(1);
   }
-  console.log(`site-knowledge-check --self-test: OK（词表 ${SITE_WORDS.length + BUSINESS_WORDS.length} 词 / 白名单 ${WHITELIST.length} 条 / 断言 9 条）`);
+  console.log(`site-knowledge-check --self-test: OK（词表 ${SITE_WORDS.length + BUSINESS_WORDS.length} 词 / 白名单 ${WHITELIST.length} 条 / 引擎站点引用模式 ${ENGINE_SITE_REF_PATTERNS.length} 条 / 断言 13 条）`);
   process.exit(0);
 }
-const hits = scanRepo(rootArg());
+const root = rootArg();
+const hits = scanRepo(root);
+const engineHits = scanEngineRepo(root);
+const all = [...hits, ...engineHits];
 if (has("--json")) {
-  console.log(JSON.stringify({ ok: hits.length === 0, hits, whitelist: WHITELIST.length }, null, 2));
-} else if (hits.length === 0) {
-  console.log(`site-knowledge-check: OK（src/**/*.ts 零命中；词表 ${SITE_WORDS.length + BUSINESS_WORDS.length} 词，白名单 ${WHITELIST.length} 条）`);
+  console.log(JSON.stringify({ ok: all.length === 0, hits, engine_hits: engineHits, whitelist: WHITELIST.length }, null, 2));
+} else if (all.length === 0) {
+  console.log(`site-knowledge-check: OK（src/**/*.ts 零命中；引擎侧站点引用零命中；词表 ${SITE_WORDS.length + BUSINESS_WORDS.length} 词，白名单 ${WHITELIST.length} 条）`);
 } else {
   for (const h of hits) console.error(`${h.file}:${h.line} 命中站点/业务词 "${h.word}" —— ${h.text}`);
-  console.error(`site-knowledge-check: FAIL（${hits.length} 处命中；引擎不得认识具体站点/业务字段，`
+  for (const h of engineHits) console.error(`${h.file}:${h.line} 引擎侧出现具体站点（${h.word}）—— ${h.text}`);
+  console.error(`site-knowledge-check: FAIL（${all.length} 处命中；引擎不得认识具体站点/业务字段，`
     + "站点知识放数据源/应用配置；确需例外请登记 WHITELIST 并写理由）");
 }
-process.exit(hits.length === 0 ? 0 : 1);
+process.exit(all.length === 0 ? 0 : 1);

@@ -30,8 +30,8 @@ AmberFlow 是一个**可验证的浏览器执行内核**：流程先被冻结，
 
 - **一次录制，可重复回放**：演示一遍即可生成流程；规则档回放不通过就不会落盘。
 - **每一步都有依据**：完成由页面信号判定，失败给出结构化原因和下一步建议。
-- **列表/表格行也能定位**：同名按钮网格（订票/删除/加购）按行内容锚定（`in-row:<token>`，
-  如航班号/订单号），或按网格内顺序锚定（`row-index:N`——排序榜/"点第 N 行"的序号即语义
+- **列表/表格行也能定位**：同名按钮网格（查看/删除/加购）按行内容锚定（`in-row:<token>`，
+  如行标识/编号），或按网格内顺序锚定（`row-index:N`——排序榜/"点第 N 行"的序号即语义
   场景；组合守卫把序漂移变成显式落空），`inspect`/`ctx.observe` 直接给出可照抄的行锚候选；
   **行锚 fail-closed（多候选零动作）**：token 撞多行 = 结构化 `target_ambiguous` + 零执行，
   永不静默点第一行；失败 reason 列真实行词元。
@@ -72,7 +72,7 @@ node --experimental-strip-types src/cli/main.ts run 01-basic-step
 
 ```bash
 node --experimental-strip-types src/cli/main.ts apps new my-app \
-  --goal "把商品加入购物车" --url https://shop.example.com/p/1
+  --goal "把条目加入清单" --url https://shop.example.com/p/1
 node --experimental-strip-types src/cli/main.ts inspect --url https://shop.example.com/p/1 --json
 # 编辑 $AMBERFLOW_HOME/apps/my-app/app.mjs 后：
 node --experimental-strip-types src/cli/main.ts apps check my-app

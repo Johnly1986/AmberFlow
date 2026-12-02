@@ -126,7 +126,7 @@ export function expectedAriaRoles(e: Elem): string[] | null {
 /**
  * name 是否与池行 label 相容：完全相等优先；一方为空 = 无从反驳（空 label 的元素仍走
  * 既有的"采纳 aria name"分支）；都非空时要求**互相包含**——aria name 会把后代文本、
- * 徽标计数折进来（实测 `"商品卡片 Alpha" → "商品卡片 Alpha 加入购物车"`），而毫无重叠的
+ * 徽标计数折进来（实测 `"卡片 Alpha" → "卡片 Alpha 加入清单"`），而毫无重叠的
  * 两个非空 name 只能是两个不同的元素。
  */
 function nameCompatible(ours: string, ariaName: string): boolean {

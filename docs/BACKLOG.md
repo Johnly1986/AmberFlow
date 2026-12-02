@@ -210,14 +210,14 @@ executor.ts 头部注释区、类型区、纯函数区、报告尾（`runReportT
 | 4 | 桥 ElementView 透传 row_texts / row_index | 引擎 observe/inspect 面已产 `row_texts`（≤6 行 × ≤40，dup 门控）与 `row_index`（1-based 组序）——照抄入口走 hint_candidates 的 in-row/row-index 候选 | **批 3 已收口**：`element-view.ts` 白名单两键（`row_texts` ≤6×≤40 strArray、`row_index` num 透传；仅重复组元素携带，非重复组不出键——桥不补字段）；AGENT_INTERFACE ElementView 表同步 |
 | 5 | 词边界档位 / 多 token 组合（`in-row:a>b`） | row_texts 是已切分原子行、碰撞面小一个量级——有实测碰撞证据再议；`>` 词法已保留 | 批 3 首项（induceHint 行锚/桥透传/deny-list）已落地，本项仍开放（§2 非目标维持） |
 | 6 | NFKC 归一（全角 fail-closed 放行） | 两面新增归一层 = 纯漂移面（两轮架构评审仲裁否决）；等实站全角案例再议 | 方案 §8.8 |
-| 7 | OBSERVE_JS 大重复网格时延实测 | 100+ 同文按钮的 observe 爬升成本需 ctrip 实测一次；超标则 observe 侧爬升帽降 4 层（与 run 面 8 层不同帽需写入契约）或拆批 1b（同条目两步、不可跨迭代） | 方案 §8.10 / R9 |
+| 7 | OBSERVE_JS 大重复网格时延实测 | 100+ 同文按钮的 observe 爬升成本需真站实测一次；超标则 observe 侧爬升帽降 4 层（与 run 面 8 层不同帽需写入契约）或拆批 1b（同条目两步、不可跨迭代） | 方案 §8.10 / R9 |
 | 8 | deny-list 可配化 | SKU 恰似数字被护栏误杀的调优出口——词元启发式的放行表配置化 | **批 3 已收口**：`meta.policy.hint_token_allow`（≤16 项、每项非空无空白 ≤40 字符、小写折叠；非法 = config_error）——表内词元跳过价格/时段 deny 模式直接参与第 5 档生成（结构约束不退让）；缺省不写 = 逐字节不变；面覆盖 = run 面歧义 + ctx.observe，inspect/session/桥面缺省（F58 同款边界）；配置面选 meta.policy 的理由留档（站点内容特征 → per-app，全局键跨站点污染） |
 | 9 | 批 2/批 3 主链 | **row-index 顺序行锚（批 2 首项）——已实施**（`docs/ROW_INDEX_HINT_PLAN.md` v1.0 契约 c2ee024；a38e674）；**批 2 遗留收编——已实施**（13cd7ca + E 项流转修复：findByHint 行锚适配 / apps check hint-lint 行锚提醒 / 歧义证据 row_index 事实 / probe expect "failed" 类型联合收编 / 规划面诊断三案 additive 接线 + id 缺失命令不再静默丢弃）；**批 3 首项——induceHint 记忆产物带行锚（双参形态，复用 suggestHints 第 5/6 档）+ 桥 ElementView 透传 row_texts/row_index（#4 同批收口）+ deny-list 可配化（meta.policy.hint_token_allow，#8 同批收口）**；criteriaView [near] 演进（另议） | 方案 §5 |
 
-**示例（批 1 已收口的闭环）**：`订票 in-row:sc7960` 在 15 个同名订票按钮的列表页唯一命中
+**示例（批 1 已收口的闭环）**：`查看 in-row:t-1042` 在 15 个同名查看按钮的列表页唯一命中
 SC7960 那一卡的按钮——token 来自 `inspect`/`ctx.observe` 的 `hint_candidates`（同一 hintMatch
 自证「恰好唯一命中」），row_texts 由 dup 门控采集（≤6 行 × ≤40 字符、连续数字 ≥5 位行救援
-纯数字订单号）；token 无匹配时 reason 列真实行词元 ≤8，撞多行走 `target_ambiguous` 零动作。
+纯数字编号）；token 无匹配时 reason 列真实行词元 ≤8，撞多行走 `target_ambiguous` 零动作。
 
 ---
 
@@ -404,6 +404,8 @@ lowercase（`i` 旗标），`parseHint` 的 `frameChain` 归一为小写规范 o
 **状态**：**已实现（预算终态退出口径，非①/②）**｜ **优先级建议**：P2（已收口）
 
 > **实现**：`budget_exceeded` = **终态**——`pilot-entry` 驾驶循环在预算用尽后直接收尾（不再读兜底指令），`pilot-runtime.handleLine` 对所有续驾驶指令回 `code:"budget_exhausted"` 结构化拒绝；`unblockHintsFor` 文案改为「起新 pilot 并增大 --max-steps（本 run 不再接受 resume/redirect）」。验收：CLI 实测 `exit 3` + 单条 `pilot_end`、stdin 里的 resume 行未被消费；`verify:pilot` 预算场景断言 resume 被拒 + drive 仍终态。
+>
+> **收口（第二版）**：「预算终态」口径已被 `continue` 通道取代。根因是把「这一预算段的步数用完了」编码成了「这个 run 结束了」：`handoff()` 已经开了交接块，却被 `pilot-commands` 与 `session-driver` 两层的 terminal 判定抢先拒绝，唯一出口变成起新 session（证据链断裂，且两个本机 run 连 `pilot-end.json` 都没落盘）。现在：`budget_exceeded` 仍是停因、仍回 `budget_exhausted` 给 resume/redirect，但**不再是终态**——回执带 `terminal:false`/`can_continue:true`/`budget{...}`，`drive_command{cmd:"continue",extend_steps?}` 追加预算（缺省 32、单次 1..200、累计上限 400；越界 `config_error`、超上限 `budget_ceiling`）并接上同一驾驶段。§17 原来的「①redirect 带预算重开档 / ②保持死局」二选一不再需要：continue 只加预算，不换目标、不清步史。验收：`verify:pilot` 新增 `continue 接上同一驾驶段` 与 `continue 守卫` 两场景；`verify:session-drive` 预算场景断言 `handoff_open`（`terminal:false`/`can_continue`/`budget`）→ `continue` → 同一 runtime 步史延续。
 
 > **现状锚点**：`src/app/pilot-runtime.ts` drive 的预算门先于 resume/redirect 生效。混合臂实测：budget_exceeded 交接后 Agent 发 `resume`（hint 到位）被消费且回执 ok，但预算已花光，下一轮 drive 立即再次 budget_exceeded——兜底指令被「成功消费」却无效，纯烧一条指令；unblock 提示如实指向「新起 pilot / 增大 --max-steps」。
 >
@@ -437,7 +439,7 @@ lowercase（`i` 旗标），`parseHint` 的 `frameChain` 归一为小写规范 o
 >
 > **处置**：只重录 `tools/golden/offline/filter-bar.json`（其余 10 份原样还原），`verify-offline --check` **11/11 全绿**。**长期建议（未做）**：该 lane 的投影对位置性 ref 序敏感，后续可将 `ref_order` 改为按 `(tag,label)` 多重集比较，从根上消除这类环境敏感漂移。
 
-> **现象**：`tools/verify-offline.ts --check` 在**净树 HEAD**（`git worktree` 验证）亦失败：`filter-bar` 观测与金标不一致（首个差异为 `e20` vs `e22`：同 label 集、同 ref 集，仅 `订票` 按钮与筛选 `li` 的 ref↔label 映射互换了位置）。本批「提取面单元折叠」开关全量对照证明对该夹具**零影响**（折叠开/关两跑输出逐字节一致）。
+> **现象**：`tools/verify-offline.ts --check` 在**净树 HEAD**（`git worktree` 验证）亦失败：`filter-bar` 观测与金标不一致（首个差异为 `e20` vs `e22`：同 label 集、同 ref 集，仅 `查看` 按钮与筛选 `li` 的 ref↔label 映射互换了位置）。本批「提取面单元折叠」开关全量对照证明对该夹具**零影响**（折叠开/关两跑输出逐字节一致）。
 >
 > **判断**：金标记录于 `8bd7a35`（2026-11-19），此后无池构成源码提交（仅注释批）；怀疑为**环境相关**（Chromium/度量差异影响 prominence 排序平局）或更早未重录的运行期变更。不要盲目 `--record` 掩盖——先做一次双跑一致性 + 净树对照，确认是环境还是行为变更，再决定重录或修判据。
 >
@@ -481,3 +483,35 @@ lowercase（`i` 旗标），`parseHint` 的 `frameChain` 归一为小写规范 o
 >
 > **来源**：2026-11-24 审查驱动优化批遗留（`src/index.ts` barrel 与 `picker-server` 公开面删除
 > 原需产品决定，用户确认按语义化版本窗口处理）。
+
+## 22. `constraint-check` 去留：删除（2026-12-01），重开条件 = 先定名状处置语义
+
+**状态**：closed（删除 `src/app/constraint-check.ts` + `tools/verify-constraint-check.ts`）｜ **优先级建议**：P2
+
+> **现状锚点**：该模块是纯函数约束判定（`k=v` 事实串 + `gt/gte/lt/lte/eq/in`），全仓无运行时消费者
+> （只有自己的自测工具 import），工具也未注册进 `package.json` / `verify:lanes`；其 op 闭集与
+> `src/app/pilot-intent.ts` 的 probe 判定**各写一套**。
+>
+> **删除理由**：①无消费者 = 死代码（仓库纪律：不留未接线模块/裸 TODO）；②「模型只负责选、是否满足
+> 约束由代码判定」的**产品语义未定**——`violated` 之后是 retry、禁选还是只记证据，直接决定它该长在
+> 引擎阶梯还是驾驶面；③op 闭集两处各写一套会在两侧漂移。
+>
+> **重开条件**（三条同时满足才立项）：①先定 `violated` 的处置语义与消融验收（无解约束不再挑候选、
+> 不烧预算）；②op 闭集收成一个导出常量，`pilot-intent` 与事实判定共用；③facts 字段名归属
+> （应用声明 vs 端口实现）与 §16 的候选事实门禁同批对齐。
+
+## 23. 行事实端口的「取行文本」契约化：`[data-dshref]` 章不应是应用层依赖
+
+**状态**：open（`row-facts` 目前直接按 `data-dshref` 章尾段匹配 ref）｜ **优先级建议**：P2
+
+> **现状锚点**：`src/app/row-facts.ts` 的页内执行体查 `[data-dshref]` 章、按「最后一个 `-` 后的尾段」匹配
+> ref——该章是提取期内部句柄（`src/engine/pool-js.ts` 盖/清章），不是冻结契约。章值/编号/清章时机任一
+> 变更，端口就返回 null，表现为「模型突然没有事实了」，且没有任何结构化信号。
+>
+> **目标**：把「按 ref 取一行文本」收进候选生产者契约（`CandidateProducer` / `candidate-contract.ts`）：
+> 引擎负责 ref→节点（章或未来任何内部机制都收在引擎里），应用层只拿文本。端口不再认识 DOM 属性名。
+>
+> **验收**：①引擎换章/换编号（改 `pool-js` 内部实现）时端口行为不变（fixture lane 钉住）；②`row-facts.ts`
+> 不出现任何 DOM 属性名；③两份不同 `row_facts` 声明（如时刻行/条目行）复用同一机制各跑一次。
+>
+> **来源**：2026-12-01 批次 C 复审（R3）；同批已把字段名与抽取规则移出代码（声明面 = `row-facts-spec.ts`）。

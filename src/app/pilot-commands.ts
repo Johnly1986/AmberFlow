@@ -14,7 +14,7 @@ import { envelopeStopNow } from "./pilot-evidence.ts";
 import { settle } from "../engine/settle.ts";
 import type { PilotLedger } from "./pilot-ledger.ts";
 import {
-  PILOT_AGENT_COMMANDS,
+  PILOT_AGENT_COMMANDS, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
   type PilotAgentCommand, type PilotConsult, type PilotHandoff, type PilotOptions, type PilotProof, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { errMsg, isObj, nonEmpty } from "./session-runtime-contract.ts";
@@ -31,6 +31,8 @@ export interface PilotCommandTarget {
   readonly lastPool: ElemPool | null;
   readonly lastPickedRef: string | null;
   readonly stepCount: number;
+  /** 已授予的步预算；`continue` 追加它（预算段可变，驾驶循环每次读）。 */
+  maxSteps: number;
   handoffOpen: PilotHandoff | null;
   attestConsult: PilotConsult | null;
   resumeHint: string | null;
@@ -55,13 +57,20 @@ export interface PilotCommandTarget {
 /**
  * 兜底指令入口：空行/坏 JSON/未知指令都只是**单行失败**（回执已发、继续等下一条）。
  * 返回 "stay"（继续等）| "drive"（回驾驶轮）| "close"（收尾）。
+ *
+ * 预算停因（`budget_exceeded`）只认 `continue`：其余指令（含坏行）保持既有
+ * `budget_exhausted` 拒绝——"消费了却无效"是最坏形态，所以不做静默放行。
  */
 export async function handlePilotLine(target: PilotCommandTarget, line: string): Promise<"stay" | "drive" | "close"> {
-  if (target.stopCode === "budget_exceeded") {   // 预算终态：续驾驶指令一律结构化拒绝
-    target.respond({ type: "command_result", ok: false, code: "budget_exhausted", reason: "max steps reached — terminal" });
-    return "stay";
-  }
   const raw = line.charCodeAt(0) === 0xfeff ? line.slice(1) : line;
+  if (target.stopCode === "budget_exceeded") {
+    const cont = budgetContinueArgs(raw);
+    if (cont === null) {
+      target.respond({ type: "command_result", ok: false, code: "budget_exhausted", reason: "max steps reached — resume/redirect are refused; send continue to extend the budget" });
+      return "stay";
+    }
+    return await handlePilotCommand(target, "continue", cont);
+  }
   if (raw.trim() === "") return "stay";
   let req: Record<string, unknown>;
   try {
@@ -83,8 +92,18 @@ export async function handlePilotLine(target: PilotCommandTarget, line: string):
   return await handlePilotCommand(target, cmd as PilotAgentCommand, req);
 }
 
-function maskAnswerArgs(args: Record<string, unknown>): Record<string, unknown> {
-  return {
+/** 预算停因下唯一放行的行：`{"cmd":"continue",…}`；坏行或别的指令一律返回 null（保持既有拒绝）。 */
+function budgetContinueArgs(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObj(parsed)) return null;
+    return (parsed["cmd"] ?? parsed["type"]) === "continue" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function maskAnswerArgs(args: Record<string, unknown>): Record<string, unknown> {  return {
     ...args, ...(args["value"] === undefined ? {} : { value: "<已省略>" }),
     ...(typeof args["consult_id"] === "string" ? { consult_id: clipText(args["consult_id"], 200) } : {}),
     ...(typeof args["reason"] === "string" ? { reason: clipText(args["reason"], 300) } : {}),
@@ -145,6 +164,42 @@ async function answerConsult(target: PilotCommandTarget, args: Record<string, un
   }
   target.respond({ type: "command_result", ok: true, answer: "approved" });
   return "close";
+}
+
+/**
+ * `continue` 的实现（从分派 switch 拆出，守 150 行新函数上限）：预算停因专用，
+ * 追加步数并接上同一驾驶段（状态/账本/证据连续，不是新 pilot）。
+ */
+async function applyBudgetContinue(target: PilotCommandTarget, args: Record<string, unknown>): Promise<"stay" | "drive"> {
+  if (target.stopCode !== "budget_exceeded") {
+    target.respond({ type: "command_result", ok: false, code: "config_error", reason: `continue needs an open budget_exceeded stop (current: ${target.stopCode ?? "none"})` });
+    return "stay";
+  }
+  const rawExtend = args["extend_steps"];
+  const extend = rawExtend === undefined
+    ? PILOT_BUDGET_EXTEND_STEPS
+    : (typeof rawExtend === "number" && Number.isInteger(rawExtend) && rawExtend >= 1 && rawExtend <= 200 ? rawExtend : null);
+  if (extend === null) {
+    // 显式给值就按显式判定：拒绝而不是静默 clamp（静默改写调用方预算 = 无效消费）。
+    target.respond({
+      type: "command_result", ok: false, code: "config_error",
+      reason: `extend_steps must be an integer 1..200 (got ${JSON.stringify(rawExtend)})`,
+    });
+    return "stay";
+  }
+  if (target.maxSteps + extend > PILOT_BUDGET_TOTAL_CEILING) {
+    target.respond({
+      type: "command_result", ok: false, code: "budget_ceiling", can_continue: false,
+      reason: `granted ${target.maxSteps} + ${extend} exceeds the total ceiling ${PILOT_BUDGET_TOTAL_CEILING} — split the task instead of extending`,
+    });
+    return "stay";
+  }
+  target.maxSteps += extend;
+  target.handoffOpen = null;
+  target.stopCode = null;   // 预算停因解除：回到驾驶轮，下一轮从同一状态继续
+  target.inertRun = 0;
+  target.respond({ type: "command_result", ok: true, continued: true, extend_steps: extend, max_steps: target.maxSteps, step: target.stepCount });
+  return "drive";
 }
 
 /** 一条已校验指令的分派（resume/redirect/finish/abort 闭集）。 */
@@ -210,12 +265,10 @@ export async function handlePilotCommand(
       if (typeof hint === "string" && hint.trim() !== "") target.resumeHint = hint.trim();
       target.inertRun = 0;
       target.handoffOpen = null;
-      target.respond({
-        type: "command_result", ok: true, resumed: true, step: target.stepCount,
-        ...(skipped ? { skipped: target.lastPickedRef } : {}),
-      });
+      target.respond({ type: "command_result", ok: true, resumed: true, step: target.stepCount, ...(skipped ? { skipped: target.lastPickedRef } : {}) });
       return "drive";
     }
+    case "continue": return await applyBudgetContinue(target, args);
     case "redirect": {
       const url = args["url"];
       const goal = args["goal"];

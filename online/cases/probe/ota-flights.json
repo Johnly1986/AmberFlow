@@ -1,0 +1,10 @@
+{
+  "id": "ota-flights",
+  "site": "ota-probe",
+  "tier": "probe",
+  "goal": "观察行程列表在本环境能否被匿名访问（只记录 blocked/unreachable/login_required/captured，不作为通过标准）；纯观察探针（无 subgoals，expect_zero_actions 钉死“不点任何东西”）——原 in-row 行锚观察会经决策/命令面真实点击行内按钮（缺省 target_hint 走 widen 回退，风险高于 probe 定位），已移出本 case；行锚证据的可达性留在 app/plan 面用例验证，这里不绕风控",
+  "start_url": "https://flights.ctrip.com/online/list/oneway-kmg-bjs?depdate={{today+7d}}",
+  "expect": ["blocked", "unreachable", "login_required", "captured"],
+  "expect_zero_actions": true,
+  "tags": ["probe", "anti-bot", "zero-actions"]
+}

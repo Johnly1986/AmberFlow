@@ -37,12 +37,14 @@ export function abstainReasonOf(a: {
   observation: ObservationFacts | undefined;
   modelAbstained: boolean;
   hasPrecondition: boolean;
+  arrivalSuspected?: boolean;
 }): PilotAbstainReason | null {
   if (a.hasPrecondition) return null;
   if (a.stop === "needs_value") return "needs-human-value";
   if (a.stop !== "low_confidence") return null;
   if (a.observation !== undefined && a.observation.pool_size === 0) return "no-valid-target";
   if (a.modelAbstained) return "no-valid-target";
+  if (a.arrivalSuspected === true) return "arrival-suspected";
   return null;
 }
 
@@ -60,10 +62,12 @@ export function attributionFacts(a: {
   stop: PilotStopCode;
   modelAbstained: boolean;
   valueKey: string | null;
+  arrivalSuspected?: boolean;
 }): Record<string, unknown> {
   const precondition = modalPreconditionFromRejection(a.modal) ?? allForbiddenPrecondition(a.observation);
   const abstain = abstainReasonOf({
     stop: a.stop, observation: a.observation, modelAbstained: a.modelAbstained, hasPrecondition: precondition !== null,
+    arrivalSuspected: a.arrivalSuspected === true,
   });
   const unblock = unblockActionsOf({ stop: a.stop, valueKey: a.valueKey });
   return {

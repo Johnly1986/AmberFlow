@@ -7,7 +7,7 @@
  * and the hard part of a plan is not the prose, it is the completion signal (a DOM fact
  * that is false before the step and true after it) plus naming the target.
  *
- *   npm start -- --goal "把商品加入购物车" --url <页面>   # 演示一次 → 归纳信号+点名目标 → 直接执行
+ *   npm start -- --goal "把条目加入清单" --url <页面>   # 演示一次 → 归纳信号+点名目标 → 直接执行
  *   npm start -- --doctor                          # 只体检环境
  *
  * The second form WATCHES the transition instead of asking the user to predict it
@@ -167,7 +167,7 @@ export function doctorReport(p: Preflight): { ok: boolean; lines: string[] } {
   } else {
     lines.push("");
     if (!p.model) lines.push("规则模式也能跑：计划点名目标的步骤不需要模型权重。");
-    lines.push("现在就可以开始：npm start -- --goal \"把商品加入购物车\" --url <你的页面>");
+    lines.push("现在就可以开始：npm start -- --goal \"把条目加入清单\" --url <你的页面>");
     lines.push("               npm run test -- --tier smoke     # 先看真实站点是否可达");
   }
   return { ok, lines };
@@ -587,7 +587,7 @@ export async function main(argv: string[] = process.argv.slice(2), io: Io = defa
   }
   if (goal || url) {
     io.out("--goal 和 --url 要一起给，例如：");
-    io.out('  npm start -- --goal "把商品加入购物车" --url https://shop.example.com/p/1');
+    io.out('  npm start -- --goal "把条目加入清单" --url https://shop.example.com/p/1');
     return 2;
   }
   io.out(USAGE);
@@ -596,7 +596,7 @@ export async function main(argv: string[] = process.argv.slice(2), io: Io = defa
 
 export const USAGE = `npm start — 一条命令开始一项工作
 
-  npm start -- --goal "把商品加入购物车" --url <页面>   演示一次 → 归纳完成信号 + 点名目标 → 执行
+  npm start -- --goal "把条目加入清单" --url <页面>   演示一次 → 归纳完成信号 + 点名目标 → 执行
   npm start -- --doctor                            只体检环境（Node / chromium / 模型 / LLM）
   npm start -- --goal ... --url ... --dry-run      只生成计划，不执行
 

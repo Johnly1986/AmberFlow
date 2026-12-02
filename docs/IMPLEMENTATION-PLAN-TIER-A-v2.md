@@ -63,7 +63,7 @@
 node scripts/ref-stamp-collision.mjs
 npm run check
 ```
-真站复核（可选，记录证据）：Maps 酒店列表 `lead-scrollloop` 型临时应用，修复后同一锚点滚动 ≥50 卡（对照 R14 副本 22→50）；trace 无多命中。
+真站复核（可选，记录证据）：Maps 住宿列表 `lead-scrollloop` 型临时应用，修复后同一锚点滚动 ≥50 卡（对照 R14 副本 22→50）；trace 无多命中。
 
 ### 1.3 回滚
 - 单 commit revert；nonce 属性无外部契约。若性能异常，保留「提取前清章」即可（nonce 可退化为 `eN`）。

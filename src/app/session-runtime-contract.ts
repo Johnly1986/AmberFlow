@@ -6,6 +6,7 @@
  * 既有 importer（`src/cli/commands/session.ts` 等）零改动。
  */
 import { pilotIntentProblem } from "./pilot-intent.ts";
+import { rowFactsSpecProblem } from "./row-facts-spec.ts";
 import { sleepMs } from "../support/sleep.ts";
 import { SESSION_IDLE_TIMEOUT_MS } from "../support/tuning.ts";
 import type { ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
@@ -432,8 +433,10 @@ export async function tabTitleOf(p: AnyPage): Promise<string> {
 export const SESSION_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type SessionDriveDriver = (typeof SESSION_DRIVE_DRIVERS)[number];
 /** `driveCommand.cmd` 闭集（与 pilot 兜底指令同源，不在这里发明第二套指令）。 */
-export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
+export const SESSION_DRIVE_COMMANDS = ["resume", "continue", "redirect", "finish", "abort", "answer"] as const;
 export type SessionDriveCommand = (typeof SESSION_DRIVE_COMMANDS)[number];
+/** `continue.extend_steps` 边界（与 `drive.max_steps` 同界：单次能要多少，不等于能走多少）。 */
+export const SESSION_DRIVE_EXTEND_STEPS = { min: 1, max: 200 } as const;
 /** 驾驶步预算边界（与 pilot --max-steps 同口径）。 */
 export const SESSION_DRIVE_MAX_STEPS = { min: 1, max: 200 } as const;
 /**
@@ -450,6 +453,11 @@ export const SESSION_DRIVE_NOTE_MAX_CHARS = 300;
  */
 export function driveStartProblem(req: Record<string, unknown>): string | null {
   if (!nonEmpty(req["goal"])) return "drive needs a non-empty goal string";
+  // L1 候选事实声明：形状在开浏览器前校验（词汇闭集 + 正则可编译 + 有界），校验不过 = config_error。
+  if (req["row_facts"] !== undefined) {
+    const problem = rowFactsSpecProblem(req["row_facts"]);
+    if (problem !== null) return problem;
+  }
   const maxSteps = req["max_steps"];
   if (maxSteps !== undefined) {
     const { min, max } = SESSION_DRIVE_MAX_STEPS;
@@ -542,6 +550,14 @@ export function driveCommandProblem(req: Record<string, unknown>): string | null
     const problems = validateSignalSpec(signal, "driveCommand.signal");
     if (problems.length > 0) return signalProblemText(problems, "json");
   }
+  // `continue.extend_steps` 是显式预算授予：越界/非整数一律拒绝（不静默 clamp）。
+  const extend = req["extend_steps"];
+  if (extend !== undefined) {
+    if (typeof extend !== "number" || !Number.isInteger(extend)
+      || extend < SESSION_DRIVE_EXTEND_STEPS.min || extend > SESSION_DRIVE_EXTEND_STEPS.max) {
+      return `driveCommand.extend_steps must be an integer ${SESSION_DRIVE_EXTEND_STEPS.min}..${SESSION_DRIVE_EXTEND_STEPS.max} (got ${JSON.stringify(extend)})`;
+    }
+  }
   return null;
 }
 
@@ -560,6 +576,7 @@ export function driveCommandLine(req: Record<string, unknown>): string {
     ...(nonEmpty(req["goal"]) ? { goal: String(req["goal"]) } : {}),
     ...(nonEmpty(req["url"]) ? { url: String(req["url"]) } : {}),
     ...(req["skip"] === true ? { skip: true } : {}),
+    ...(typeof req["extend_steps"] === "number" ? { extend_steps: req["extend_steps"] } : {}),
     ...(nonEmpty(req["note"]) ? { note: String(req["note"]) } : {}),
     ...(isObj(req["signal"]) ? { signal: req["signal"] } : {}),
     ...(nonEmpty(req["consult_id"]) ? { consult_id: String(req["consult_id"]) } : {}),

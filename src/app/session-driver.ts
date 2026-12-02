@@ -18,13 +18,14 @@
  * 内生效；本层只做协议校验（契约面 helper）、生命周期状态机与响应投影。
  */
 import path from "node:path";
-import { amberflowHome } from "../support/amberflow-home.ts";
-import type { AnyPage, BrowserSession } from "../engine/executor.ts";
+import { amberflowHome } from "../support/amberflow-home.ts";import type { AnyPage, BrowserSession } from "../engine/executor.ts";
 import { urlOf } from "../engine/extraction.ts";
 import {
-  PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_DEFAULT_SUPERVISION, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
+  PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
+  PILOT_DEFAULT_SUPERVISION, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { PilotRuntime, type PilotSink } from "./pilot-runtime.ts";
+import { progressLineOf } from "./pilot-progress.ts";
 import { clipText } from "../support/text.ts";
 import { projectEffectivePolicy } from "./pilot-policy.ts";
 import { projectPilotIntent } from "./pilot-intent.ts";
@@ -32,6 +33,15 @@ import { PILOT_ABSTAIN_REASON_MAX_CHARS } from "../support/session-contract.ts";
 import {
   driveCommandLine, driveCommandProblem, driveStartProblem, errMsg, isObj, nonEmpty,
 } from "./session-runtime-contract.ts";
+
+/**
+ * `--record` 落点回执（open / drive 家族统一）：动作行是**追加写**，Agent 在 run 中途就该能
+ * 核对"记录往哪写、现在写了什么"，而不是等 close 才拿到路径——否则极易读错目录、把旁路
+ * 产物当成没写。没开记录 = 键不出现（旧响应形状逐字节不变）。
+ */
+export function withRecord(record: string | null | undefined, out: Record<string, unknown>): Record<string, unknown> {
+  return record === null || record === undefined ? out : { ...out, record: path.resolve(record) };
+}
 
 /** driver 的宿主面：由 SessionRuntime 注入（会话持有浏览器与 runId，本模块不另存一份）。 */
 export interface SessionPilotDeps {
@@ -49,6 +59,11 @@ export interface SessionPilotDeps {
   recordPilot?: (line: PilotRecordLine) => void;
   /** 会话开了 `--record` 才捕获 before/after 状态（导出归纳 done 的原料；缺省不捕获）。 */
   captureStates?: boolean;
+  /**
+   * 每步进度行出口（`type:"drive_progress"`，无 `id`）：桥据此续期静默看门狗。
+   * 缺省 = 不转出（纯 pilot/测试路径逐字节不变）。
+   */
+  emitProgress?: (line: Record<string, unknown>) => void;
 }
 
 /** 事件缓冲上限与单条上限（会话响应里的事件是**有界证据**，不是完整轨迹）。 */
@@ -80,6 +95,11 @@ function projectWeakPicks(picks: PilotHandoff["weak_picks"]): Array<Record<strin
 
 /** 交接事实（停因专属事实 + 现场定位键）的文本上限（与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同一界）。 */
 const MAX_HANDOFF_FACT_TEXT = 300;
+
+/** 低置信 top-k 的投影上界（条数 / ref / label；与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同界）。 */
+const MAX_HANDOFF_TOP_K = 5;
+const MAX_TOP_K_REF_CHARS = 24;
+const MAX_TOP_K_LABEL_CHARS = 40;
 
 /** 被排除 frame 的投影上界（条数 / 单条 origin 字符；与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同界）。 */
 const MAX_FRAME_EXCLUSIONS = 8;
@@ -114,6 +134,15 @@ function projectStopFacts(h: PilotHandoff): Record<string, unknown> {
     ...(typeof h.off_envelope === "string" ? { off_envelope: clip(h.off_envelope, MAX_HANDOFF_FACT_TEXT) } : {}),
     ...(isObj(h.model_abstain)
       ? { model_abstain: { pool_size: h.model_abstain.pool_size, asks: h.model_abstain.asks } } : {}),
+    ...(Array.isArray(h.top_k) && h.top_k.length > 0
+      ? {
+        top_k: h.top_k.slice(0, MAX_HANDOFF_TOP_K).map((p) => ({
+          ref: clip(p.ref, MAX_TOP_K_REF_CHARS),
+          label: clip(p.label, MAX_TOP_K_LABEL_CHARS),
+          score: Math.round(p.score * 1000) / 1000,
+        })),
+      }
+      : {}),
     ...(isObj(h.observation)
       ? { observation: { pool_size: h.observation.pool_size, forbidden: h.observation.forbidden, empty_labels: h.observation.empty_labels } }
       : {}),
@@ -301,10 +330,23 @@ function projectEvent(obj: Record<string, unknown>): Record<string, unknown> {
 /** 捕获式 sink：把 pilot 运行时写出的 JSONL 事件收成有界缓冲区（按拍取走给响应）。 */
 class CaptureSink implements PilotSink {
   private readonly buffer: Array<Record<string, unknown>> = [];
+  private readonly emit: ((line: Record<string, unknown>) => void) | undefined;
+
+  constructor(emit?: (line: Record<string, unknown>) => void) {
+    this.emit = emit;
+  }
 
   respond(obj: Record<string, unknown>): void {
-    this.buffer.push(projectEvent(obj));
+    const projected = projectEvent(obj);
+    this.buffer.push(projected);
     if (this.buffer.length > MAX_EVENT_COUNT) this.buffer.shift();
+    // 进度行立即转出（缓冲照旧）：让桥/人看见"这一步走完了"，而不是等 drive 返回。
+    if (this.emit !== undefined) {
+      const line = progressLineOf(obj);
+      if (line !== null) {
+        try { this.emit(line); } catch { /* 进度是旁路：转出失败不影响驾驶 */ }
+      }
+    }
   }
 
   /** 取走自上次取走以来的事件（响应里的事件是「本次调用产生的」，不是整段轨迹）。 */
@@ -372,7 +414,7 @@ export class SessionPilotDriver {
     const rt = this.rt;
     if (rt === null) return false;
     return rt.done || rt.aborted || rt.stopCode === "final_signal_held"
-      || rt.stopCode === "budget_exceeded" || rt.stopCode === "browser_dead";
+      || rt.stopCode === "browser_dead";
   }
 
   private statusName(): string {
@@ -449,7 +491,7 @@ export class SessionPilotDriver {
       const session = await this.deps.session();
       const page = session.page as AnyPage;
       const url = urlOf(page) || "about:blank";
-      const sink = new CaptureSink();
+      const sink = new CaptureSink(this.deps.emitProgress);
       this.sink = sink;
       const opts: PilotOptions = {
         url,
@@ -461,6 +503,7 @@ export class SessionPilotDriver {
         maxSteps: typeof req["max_steps"] === "number" ? req["max_steps"] : undefined,
         confFloor: typeof req["conf_floor"] === "number" ? req["conf_floor"] : undefined,
         policy: isObj(req["policy"]) ? req["policy"] as never : null,
+        rowFacts: isObj(req["row_facts"]) ? req["row_facts"] as never : null,
         driver: req["driver"] === "agent" ? "agent" : "model",
         slots: isObj(req["slots"]) ? { ...(req["slots"] as Record<string, string>) } : {},
         captureStates: this.deps.captureStates === true,
@@ -501,6 +544,23 @@ export class SessionPilotDriver {
       this.lastStatusName = "browser_dead";
       return { ok: false, session_id: this.sessionId, code: "browser_dead", reason: errMsg(e), out_dir: this.outDir };
     }
+  }
+
+  /**
+   * 预算停因的交接事实（**仅在** `budget_exceeded` 时出现；其它停因形状逐字节不变）。
+   * 引擎只陈事实与通道，不阻塞、不替人做决定——"要不要继续"由调用方/宿主问用户。
+   */
+  private budgetBody(rt: PilotRuntime): Record<string, unknown> {
+    return {
+      can_continue: rt.maxSteps < PILOT_BUDGET_TOTAL_CEILING,
+      budget: {
+        granted: rt.maxSteps,
+        used: rt.stepCount,
+        remaining: Math.max(0, rt.maxSteps - rt.stepCount),
+        extend_default: PILOT_BUDGET_EXTEND_STEPS,
+        ceiling: PILOT_BUDGET_TOTAL_CEILING,
+      },
+    };
   }
 
   /** 驾驶一步（一次 `PilotRuntime.drive()`：直到停因/交接/步间等待/终态）。 */
@@ -545,6 +605,7 @@ export class SessionPilotDriver {
       model_asks: askCountOf(rt),
       out_dir: rt.outDir,
       ...(rt.handoffOpen === null ? {} : { handoff: projectHandoff(rt.handoffOpen) }),
+      ...(stop === "budget_exceeded" ? this.budgetBody(rt) : {}),
       terminal: this.terminal,
       events: this.takeEvents(),
     };
@@ -571,15 +632,13 @@ export class SessionPilotDriver {
     }
     const cmd = String(req["cmd"]);
     // 终态短路（仅续跑类指令）：driver 已终态 = 本 run 不能再续驾驶，复用 start()/step() 的
-    // 同一分类；finish/abort 保持既有幂等收尾语义（不动收尾链）。
+    // 同一分类；finish/abort 保持既有幂等收尾语义（不动收尾链）。预算停因不是终态：
+    // 非 continue 指令由 pilot 分派面自己回 `budget_exhausted`，continue 直接续跑。
     if (this.terminal && (cmd === "resume" || cmd === "redirect")) {
-      const budget = rt.stopCode === "budget_exceeded";
       return {
         ok: false, session_id: this.sessionId, pilot: true, attached: true, cmd, outcome: "stay",
-        code: budget ? "budget_exhausted" : "drive_terminal",
-        reason: budget
-          ? "max steps reached — terminal; start a new session to drive again"
-          : "the pilot driver is terminal; start a new session to drive again",
+        code: "drive_terminal",
+        reason: "the pilot driver is terminal; start a new session to drive again",
         ...(rt.stopCode === null ? {} : { stop_code: rt.stopCode }),
         status: this.statusName(),
       };
@@ -623,6 +682,7 @@ export class SessionPilotDriver {
       ...(typeof result?.["reason"] === "string" ? { reason: result["reason"] } : {}),
       command: result,
       status: this.statusName(),
+      ...(rt.stopCode === null ? {} : { stop_code: rt.stopCode }),
       events: cmdEvents,
     };
   }
@@ -701,21 +761,31 @@ export class SessionPilotDriver {
     if (started["reused"] === true) {
       const open = rt === null ? null : rt.handoffOpen;
       if (rt !== null && open !== null) {
+        const budgetStop = rt.stopCode === "budget_exceeded";
         return {
           ok: false,
           session_id: this.sessionId,
           code: "handoff_open",
-          reason: "a handoff is open; use driveCommand resume|redirect|finish|abort to continue this run,"
-            + " or start a new session to drive a different goal",
+          reason: budgetStop
+            ? "the step budget is exhausted; use driveCommand continue to add steps and resume the same pilot"
+            : "a handoff is open; use driveCommand resume|redirect|finish|abort to continue this run,"
+              + " or start a new session to drive a different goal",
           pilot: true,
           attached: true,
           reused: true,
           ...(goalIgnored ? { goal_ignored: true } : {}),
           ...this.statusBody(rt),
-          next: [
-            "driveCommand resume|redirect|finish|abort continues the open handoff on this session",
-            "start a new session to drive a different goal",
-          ],
+          terminal: this.terminal,
+          ...(budgetStop ? this.budgetBody(rt) : {}),
+          next: budgetStop
+            ? [
+                `driveCommand continue extends the budget by ${PILOT_BUDGET_EXTEND_STEPS} steps and resumes the same pilot state`,
+                "ask the user before continuing; abort stops on the walked path (a new session breaks the evidence chain)",
+              ]
+            : [
+                "driveCommand resume|redirect|finish|abort continues the open handoff on this session",
+                "start a new session to drive a different goal",
+              ],
         };
       }
       const stepped = await this.step();

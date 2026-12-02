@@ -113,15 +113,17 @@ run 面的**决策语句步**（`ctx.step(goal, { done })`，无 `act`）早已�
 `ERR_UNSAFE_PORT`、畸形 URL、或原文不可得——改声明/改端口，不要重试）。
 
 终态语义（session 托管面，单源 `src/app/session-driver.ts`）：driver 到达
-`final_signal_held` / `budget_exceeded` / `aborted` / `browser_dead` 后**不可续驾驶**——
-终态后的 `drive` 回 `drive_terminal`（已 `drive_close` 则 `drive_closed`）；终态后的
-`drive_command{cmd:"resume"|"redirect"}` 回 `drive_terminal`（预算终态保留
-`budget_exhausted` 专属码），均带顶层 `reason` + `stop_code`；`next` = 起新 session
-（预算终态同时增大 `max_steps`）。`finish`/`abort` 在终态保持幂等收尾；单行拒绝
-（如 `signal_not_held`）同样把 `reason` 提升到顶层。参数形状错 = `config_error`（带
-`reason`，不消费会话）。**交接不是终态**：停在 `handoff_open` 时 session 的 `act/observe` 仍可用；
-再次 `drive` 不得静默续驾驶（那会重放同一交接、把新 goal 悄悄丢掉）——回执为显式
-`code:"handoff_open"` + `handoff_open` 回显 + `goal_ignored?` + `next`（继续用
+`final_signal_held` / `aborted` / `browser_dead` 后**不可续驾驶**——终态后的 `drive` 回
+`drive_terminal`（已 `drive_close` 则 `drive_closed`）；终态后的
+`drive_command{cmd:"resume"|"redirect"}` 回 `drive_terminal`，均带顶层 `reason` + `stop_code`。
+**预算用满不是终态**：`stop_code:"budget_exceeded"` 回执带 `terminal:false`、`can_continue:true`、
+`budget{granted,used,remaining,extend_default,ceiling}`；继续方式 = `drive_command{cmd:"continue",
+extend_steps?}`（追加 32 / 累计上限 400，接上同一驾驶段：步史/禁选/账本/trace/record 全保留），
+resume/redirect 在该停因上仍回 `budget_exhausted` 专属码。起新 session 会断开证据链，不是默认路径。
+`finish`/`abort` 在终态保持幂等收尾；单行拒绝（如 `signal_not_held`）同样把 `reason` 提升到顶层。
+参数形状错 = `config_error`（带 `reason`，不消费会话）。**交接不是终态**：停在 `handoff_open` 时
+session 的 `act/observe` 仍可用；再次 `drive` 不得静默续驾驶（那会重放同一交接、把新 goal 悄悄丢掉）
+——回执为显式 `code:"handoff_open"` + `handoff_open` 回显 + `goal_ignored?` + `next`（继续用
 `driveCommand`，换目标起新 session）。
 
 **结束态责任边界（evidence-only，不改引擎裁决）**：单步 `ok/changed` 只说明这一步执行成功，

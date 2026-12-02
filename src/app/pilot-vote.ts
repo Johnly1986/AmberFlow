@@ -17,6 +17,7 @@ import { WIDER_ELEMENTS } from "../engine/executor-pure.ts";
 import { gateOf, passesFloor } from "../engine/decision-ask.ts";
 import type { AnyPage, BrowserMiddleware } from "../engine/executor.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
+import type { PickProposal } from "../engine/executor-types.ts";
 import type { PilotAskAdapter } from "./pilot-ask-adapter.ts";
 
 export { gateOf, passesFloor };
@@ -62,10 +63,12 @@ export type PilotVote =
    * `abstained` = 模型**显式弃权**（看过候选说都不行），缺省不出现 = 引擎侧没拿到可用选择。
    * 两者同落 low_confidence 交 Agent 兜底，但前者是可归因的负面证据（调计策树的输入）。
    */
-  | { kind: "low_confidence"; asked: number; pool: ElemPool | null; abstained?: boolean }
+  | { kind: "low_confidence"; asked: number; pool: ElemPool | null; abstained?: boolean;
+    /** 最后一次真实询问的投票信号（top1/top2/margin/probs）；缺省 = 没有模型答复可归因。 */
+    signal?: PickProposal }
   | {
     kind: "picked"; asked: number; pool: ElemPool; ref: string;
-    conf: number; shape: string; via: "ask" | "reobserve";
+    conf: number; shape: string; via: "ask" | "discriminate" | "reobserve";
   };
 
 /** 阶梯入参（两条通道共用形状；`ask` 只由新路径消费）。 */
@@ -98,7 +101,7 @@ export async function modelVoteLegacy(a: ModelVoteArgs): Promise<PilotVote> {
     // 弃权与 run 的 abstain 判定同源（run 面弃权即停，不走宽扫）：直接交接。
     return { kind: "low_confidence", asked, pool: null };
   }
-  let via: "ask" | "reobserve" = "ask";
+  let via: "ask" | "discriminate" | "reobserve" = "ask";
   if (!passesFloor(proposal, confFloor)) {
     // 低置信回流（run 4d 同序，红线②「不提前弹人」）：gated 意见先付一次宽扫重问
     // （宽池真变大才重问；禁选集合按元素签名平移到宽视图）；仍不过闸才 low_confidence。
@@ -150,6 +153,7 @@ export async function modelVote(a: ModelVoteArgs & { ask?: PilotAskAdapter }): P
       return {
         kind: "low_confidence", asked: outcome.asked, pool: outcome.executionPool,
         ...(detail.startsWith("model-abstained") ? { abstained: true } : {}),
+        ...(outcome.signal === undefined ? {} : { signal: outcome.signal }),
       };
     }
     case "limit":

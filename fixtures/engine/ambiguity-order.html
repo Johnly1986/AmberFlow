@@ -5,7 +5,7 @@
 <title>F1 ambiguity-order — E2 歧义命中顺序 fixture</title>
 <!--
   E2 验收 fixture（批次一）。
-  - 12 个视觉/文案/类名完全相同的按钮「订票」，无 id/aria，DOM 顺序 1..12。
+  - 12 个视觉/文案/类名完全相同的按钮「查看」，无 id/aria，DOM 顺序 1..12。
   - data-marker="slot-N" 不参与 hint 匹配，仅供断言取值。
   - 无滚动、无懒加载、hydration 零漂移 —— 保证"同一页面状态"可复现。
   断言锚点: 同 hint 连续 N 次 act（on_ambiguous:"act"）命中 slot-1（DOM 序首个）。
@@ -21,25 +21,25 @@
 </style>
 </head>
 <body>
-<h1>订票列表（歧义顺序）</h1>
+<h1>查看列表（歧义顺序）</h1>
 <main>
-  <button class="btn btn-book" data-marker="slot-1">订票</button>
-  <button class="btn btn-book" data-marker="slot-2">订票</button>
-  <button class="btn btn-book" data-marker="slot-3">订票</button>
-  <button class="btn btn-book" data-marker="slot-4">订票</button>
-  <button class="btn btn-book" data-marker="slot-5">订票</button>
-  <button class="btn btn-book" data-marker="slot-6">订票</button>
-  <button class="btn btn-book" data-marker="slot-7">订票</button>
-  <button class="btn btn-book" data-marker="slot-8">订票</button>
-  <button class="btn btn-book" data-marker="slot-9">订票</button>
-  <button class="btn btn-book" data-marker="slot-10">订票</button>
-  <button class="btn btn-book" data-marker="slot-11">订票</button>
-  <button class="btn btn-book" data-marker="slot-12">订票</button>
+  <button class="btn btn-open" data-marker="slot-1">查看</button>
+  <button class="btn btn-open" data-marker="slot-2">查看</button>
+  <button class="btn btn-open" data-marker="slot-3">查看</button>
+  <button class="btn btn-open" data-marker="slot-4">查看</button>
+  <button class="btn btn-open" data-marker="slot-5">查看</button>
+  <button class="btn btn-open" data-marker="slot-6">查看</button>
+  <button class="btn btn-open" data-marker="slot-7">查看</button>
+  <button class="btn btn-open" data-marker="slot-8">查看</button>
+  <button class="btn btn-open" data-marker="slot-9">查看</button>
+  <button class="btn btn-open" data-marker="slot-10">查看</button>
+  <button class="btn btn-open" data-marker="slot-11">查看</button>
+  <button class="btn btn-open" data-marker="slot-12">查看</button>
 </main>
 <script>
   // 点击后在标题侧记录命中（断言可用 data-hit 序列或读取 __hits）。
   window.__hits = [];
-  document.querySelectorAll(".btn-book").forEach(function (b) {
+  document.querySelectorAll(".btn-open").forEach(function (b) {
     b.addEventListener("click", function () {
       window.__hits.push(b.getAttribute("data-marker"));
       var out = document.getElementById("hit-log");

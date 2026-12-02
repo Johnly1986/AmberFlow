@@ -42,8 +42,8 @@ export const ELEMENT_EVAL_TIMEOUT_MS = 1500;
 /**
  * 默认元素池名额（每页 64）：`extraction.MAX_ELEMENTS` 与 `executor.actPoolCap` 缺省值共用。
  * 档位依据（公理 0）：一个真人浏览一屏会扫过 60+ 个控件，窗口应覆盖"一屏 + 邻近"；
- * 40 帽在长列表页会把主目标挤到窗口外（flights.ctrip.com 列表页 scrollTop=0 实测 40 帽
- * 只剩 2 个订票候选，64 帽 + 一区域一候选后 7 个全入池）。
+ * 40 帽在长列表页会把主目标挤到窗口外（scrollTop=0 实测 40 帽
+ * 只剩 2 个目标候选，64 帽 + 一区域一候选后 7 个全入池）。
  */
 export const POOL_CAP_ELEMENTS = 64;
 
@@ -64,6 +64,16 @@ export const SETTLE_TIMEOUT_MS = 5000;
 
 /** `stateText` 状态压缩的字符预算（默认值；调用方可用 budget 参数覆盖）。 */
 export const STATE_TEXT_BUDGET_CHARS = 320;
+
+/**
+ * L1 候选事实的单条字符上限（DC1.3 分层预算）：引擎只做有界性，内容归端口实现。
+ * 唯一消费点 = `decision-ask.budgetCandidateFacts`（`decision-ask-contract` 的
+ * `CANDIDATE_FACT_MAX_CHARS_PER_ITEM` 从本值转出，不写第二份字面量）。
+ */
+export const DECISION_CTX_FACT_ITEM_CHARS = 80;
+
+/** L1 候选事实的整次询问总字符上限（超出即停并如实回执 `truncated`）。 */
+export const DECISION_CTX_FACT_TOTAL_CHARS = 2048;
 
 /**
  * laya 序列证据的字符预算折算：每个 token 名额允许的保守字符数。
@@ -99,6 +109,8 @@ export const TUNING_VALUES = {
   SETTLE_QUIET_MS,
   SETTLE_TIMEOUT_MS,
   STATE_TEXT_BUDGET_CHARS,
+  DECISION_CTX_FACT_ITEM_CHARS,
+  DECISION_CTX_FACT_TOTAL_CHARS,
   LAYA_EVIDENCE_CHARS_PER_TOKEN,
   TOOL_STDERR_TAIL_CAP_CHARS,
   SESSION_IDLE_TIMEOUT_MS,

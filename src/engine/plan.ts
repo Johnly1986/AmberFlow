@@ -27,7 +27,7 @@ import { buildPlanRulesPrompt } from "../prompts/agent-prompts.ts";
  * 将来若要"动作后额外校验"，那是一个**新原语**（见 §4 的 undo 约束），不是把这个键加回来。
  */
 export interface StepEffect {
-  /** 执行后会不会留下不可撤回的后果（提交订单、发消息、删除…）。 */
+  /** 执行后会不会留下不可撤回的后果（提交表单、发消息、删除…）。 */
   irreversible?: boolean;
 }
 

@@ -95,6 +95,11 @@ export interface ChoiceRequest {
    * 池是否变化 / flags），**不是建议、更不是动作**——模型仍只在一组 ref 里投票。
    */
   state_digest?: StateDigestPayload;
+  /**
+   * L1 候选事实（**引擎预算后的 ref → 一行文本**；领域无关，provider 不解析、不改写）。
+   * 渲染进候选视图（criteria 行尾），不是独立协议键；缺省不出现 ⇒ 默认档逐字节不变。
+   */
+  facts?: Record<string, string>;
 }
 
 /** 一次"选元素"的完整结果：选择 + 所有可用信号 + 这次问的是什么形状。 */

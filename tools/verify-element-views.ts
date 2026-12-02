@@ -179,18 +179,18 @@ check("align name 冲突只在有错位证据时判错配", () => {
   const selfDrawn = pool([elem("div", "保存")]);
   const selfDrawnOrdered = Object.entries(selfDrawn).sort((a, b) => a[1].scan! - b[1].scan!);
   assert.equal(ariaLinesAligned(selfDrawnOrdered, [["button", "删除"]]), false);
-  // aria name 会把后代文本折进来（实测 "商品卡片 Alpha" -> "商品卡片 Alpha 加入购物车"）：
+  // aria name 会把后代文本折进来（实测 "卡片 Alpha" -> "卡片 Alpha 加入清单"）：
   // 互相包含仍算同一元素，否则这类页面的模型面会整体退化。
-  const card = pool([elem("div", "商品卡片 Alpha", { role: "button" })]);
+  const card = pool([elem("div", "卡片 Alpha", { role: "button" })]);
   const cardOrdered = Object.entries(card).sort((a, b) => a[1].scan! - b[1].scan!);
-  assert.equal(ariaLinesAligned(cardOrdered, [["button", "商品卡片 Alpha 加入购物车"]]), true);
+  assert.equal(ariaLinesAligned(cardOrdered, [["button", "卡片 Alpha 加入清单"]]), true);
 });
 
 check("align 自绘容器不猜 role（只校验 name）", () => {
-  const p = pool([elem("div", "确认订单", { ...{ } })]);
+  const p = pool([elem("div", "确认", { ...{ } })]);
   const ordered = Object.entries(p).sort((a, b) => a[1].scan! - b[1].scan!);
   assert.deepEqual(expectedAriaRoles(p["e0"]!), null, "div 无 role 属性时映射不出 role");
-  assert.equal(ariaLinesAligned(ordered, [["link", "确认订单"]]), true, "自绘容器只按 name 校验");
+  assert.equal(ariaLinesAligned(ordered, [["link", "确认"]]), true, "自绘容器只按 name 校验");
 });
 
 check("align 显式 role 优先于 tag", () => {
@@ -214,8 +214,8 @@ check("align input 类型映射到 aria role", () => {
 check("align 空 label 仍可采纳 aria name（既有行为）", () => {
   const p = pool([elem("div", "", { role: "button" })]);
   const ordered = Object.entries(p).sort((a, b) => a[1].scan! - b[1].scan!);
-  assert.equal(ariaLinesAligned(ordered, [["button", "加入购物车"]]), true);
-  assert.deepEqual(criteriaView(p, new Set(), [["button", "加入购物车"]]), { e0: 'button "加入购物车"' });
+  assert.equal(ariaLinesAligned(ordered, [["button", "加入清单"]]), true);
+  assert.deepEqual(criteriaView(p, new Set(), [["button", "加入清单"]]), { e0: 'button "加入清单"' });
 });
 
 check("align select 的 [now=] 分支保持不变", () => {

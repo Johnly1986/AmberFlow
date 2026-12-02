@@ -7,18 +7,18 @@
   "timeout_ms": 30000,
   "subgoals": [
     {
-      "desc": "点击航空公司筛选",
-      "signal": { "css_exists": "#filter_item_airline.active" },
+      "desc": "点击分组筛选",
+      "signal": { "css_exists": "#filter_item_group.active" },
       "start_url": "{ENTRY}",
-      "target_hint": "#filter_item_airline"
+      "target_hint": "#filter_item_group"
     }
   ],
   "invariants": [
     {
       "id": "filter-active",
       "desc": "筛选已选中",
-      "signal": { "css_exists": "#filter_item_airline.active" }
+      "signal": { "css_exists": "#filter_item_group.active" }
     }
   ],
-  "oracle": { "kind": "css_count", "selector": "#filter_item_airline.active", "min": 1, "max": 1 }
+  "oracle": { "kind": "css_count", "selector": "#filter_item_group.active", "min": 1, "max": 1 }
 }

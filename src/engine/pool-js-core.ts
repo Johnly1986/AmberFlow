@@ -299,7 +299,7 @@ export const ANCHOR_JS = String.raw`  const anchorIdsOf = (el) => {
  * 字节纪律：`out` 累加器（near）的行过滤链、去重与推进序**逐字符**保持 NEAR_JS 原实现；
  * break 取 `out.length>=3`（rows 另行计算，不再与 near 共用 break 条件）⇒ out 前缀稳定
  * （层只增不减、逐层同序）⇒ near = out.slice(0,3) 逐字节相等（结构性证明，R1）。rows 的行
- * 过滤 = 现行过滤 **OR 连续数字 ≥5 位**（救援纯数字订单号 20240101；时刻 "20:20"、短价格段
+ * 过滤 = 现行过滤 **OR 连续数字 ≥5 位**（救援纯数字标号 20240101；时刻 "20:20"、短价格段
  * 维持剔除）；泄漏的长数字/价格行无害——价格词元由 suggestHints 生成期硬拒兜底，匹配面不挑词。
  *
  * R2（行容器口径）：rows 取**行容器**——爬升途中第一个「与兄弟同构」的祖先（签名 tag+id+class

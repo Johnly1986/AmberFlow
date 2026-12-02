@@ -25,6 +25,8 @@ export interface ChoiceRequestInput {
   k: number;
   /** 可选结构化状态摘要（仅在调用方显式传入时出现；缺省 = 不带该键）。 */
   stateDigest?: StateDigestPayload | null;
+  /** 可选 L1 候选事实（ref → 一行文本；缺省 = 不带该键，请求体逐字节不变）。 */
+  facts?: Record<string, string> | null;
 }
 
 /** 组装 choice 请求：`state_digest` 缺省不出现（与既有请求体逐字节一致）。 */
@@ -39,6 +41,8 @@ export function buildChoiceRequest(input: ChoiceRequestInput): ChoiceRequest {
     k: input.k,
     ...(input.stateDigest === undefined || input.stateDigest === null
       ? {} : { state_digest: input.stateDigest }),
+    ...(input.facts === undefined || input.facts === null || Object.keys(input.facts).length === 0
+      ? {} : { facts: input.facts }),
   };
 }
 
@@ -70,6 +74,9 @@ export function effectiveNotes(
 }
 
 /** notes 是否已带 site-facts（端口/执行器只注入一次）。 */
+/** 页面级保留注记键：**不按位置键**落地（不是池内某行的事实，ref 过滤不得丢）——`site_facts`。 */
+export const RESERVED_NOTE_KEYS: ReadonlySet<string> = new Set(["site_facts", "last_action"]);
+
 export function hasSiteFactsNotes(notes: Record<string, string> | null | undefined): boolean {
   if (notes === null || notes === undefined) return false;
   const text = notes["site_facts"];

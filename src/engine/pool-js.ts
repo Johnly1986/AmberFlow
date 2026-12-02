@@ -167,7 +167,7 @@ ${DEDUP_HELPERS_JS}
     }
     if (!vis) {
       // R1b：不可见的表单控件不直接入池，但记下来——后置为它找「可见 label wrapper」代理
-      //（携程式「可见自绘 div + 隐藏 input 存值」：人点的是 div，input 自己 0x0）。
+      //（可见自绘容器 + 隐藏 input 存值：人点的是容器，input 自己 0x0）。
       const tg0 = e.tagName.toLowerCase();
       if (tg0 === 'input' || tg0 === 'select' || tg0 === 'textarea') hiddenCtrls.push(i);
       continue;
@@ -815,7 +815,7 @@ export const FN_WRAPPER = compile("e", String.raw`const own = (e.value || '').tr
 /**
  * R2 启发式伪按钮（可见 + 有文本的自绘控件）：**只服务低置信失败路径的宽扫通道**
  * （executor.ts WIDER pass），主池永不收——"池=模型的全部世界，宁缺勿滥"不破。
- * 动机（m.ctrip 实证）：零 ARIA 的 SPA 自绘控件（div 文本按钮、事件委托在根节点）
+ * 动机（移动站实测）：零 ARIA 的 SPA 自绘控件（div 文本按钮、事件委托在根节点）
  * 结构白名单与 CDP listener 探针都收不进来，模型世界缺失 → 盲选漂移。
  * 判据：div/span/li/td/article + 可见非零盒 + 自文本 1..60 字 + 非容器
  * （内部无原生交互元素）+ 非 nav/aside/footer/header + 未在主池（无 data-dshref）。
@@ -834,8 +834,8 @@ export const HEURISTIC_WIDGET_JS = String.raw`(arg) => {
     if (cands.length >= 400) break;
     if (e.getAttribute('data-dshref')) continue;
     // R2c：容器排除只针对含**可见**交互后代的容器——"可见 div + 隐藏 input 存值"的
-    // 表单容器本身就是人点的伪按钮（m.ctrip City_city-wrap 实证：textContent
-    // "北京上海"，内含 0x0 隐藏 input，被旧过滤器整枝丢掉）。全部交互后代都不可见
+    // 表单容器本身就是人点的伪按钮（实测：textContent 是一对地名，内含 0x0 隐藏 input，
+    // 被旧过滤器整枝丢掉）。全部交互后代都不可见
     // 时，容器按伪按钮候选保留。
     let hasVisibleCtrl = false;
     for (const c of e.querySelectorAll('a, button, input, select, textarea, label')) {

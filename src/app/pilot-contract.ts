@@ -14,6 +14,7 @@
  * 只有 `final_signal_held` 是 pilot 收尾语义（正因，不是失败）。
  */
 import type { PilotIntentSpec } from "./pilot-intent.ts";
+import type { RowFactsSpec } from "./row-facts-spec.ts";
 // 会话注入 seam 的类型面走 type-only import：契约叶子不得因这一字段把执行器/决策/浏览器
 // 那一串运行期模块拖进加载图（pilot-contract 被 CLI/导出面单独加载时也要能零副作用）。
 import type { BrowserSession } from "../engine/executor.ts";
@@ -43,7 +44,7 @@ export type PilotProof = (typeof PILOT_PROOFS)[number];
 /** 驾驶停止原因闭集（引擎既有停因码 + pilot 收尾正因）。 */
 export const PILOT_STOP_CODES = [
   "final_signal_held", // 声明的最终信号被 checkSignal 验证成立（正因收尾）
-  "budget_exceeded",   // --max-steps 用满（与 run 同名同义）
+  "budget_exceeded",   // 步预算用满（可 continue 追加预算续跑；与 run 面同名同义）
   "off_task_page",     // 当前 URL 不含发起方声明的 --expect-url（页面漂移的确定性停因）
   "host_not_allowed",  // 当前 URL 越出 hosts 信封（与 run 面 hostGate / session 同一判定）
   "unreachable",       // 落在 Chrome 错误页且原文是连接/DNS/超时类（站点此刻不可达，不是越界）
@@ -61,11 +62,12 @@ export type PilotStopCode = (typeof PILOT_STOP_CODES)[number];
  * Agent 兜底指令闭集（stdin JSONL；观察类指令复用 session 请求面）。形状：
  *   resume { hint?, value?, target?, skip? }（value 对象 = 多槽 k:v；字符串 = 单值，键序
  *     target → needs_value 记录的目标键 → "resumed"；带 hint 时值跟着 hint 目标走）｜
+ *   continue { extend_steps? }（预算停因专用：追加步数并接上同一驾驶段，状态全保留）｜
  *   redirect { url? | goal? }（步史/禁选清段重新累计，预算不清零）｜
  *   finish { signal }（或复用预声明的 --final-signal；checkSignal 验证成立才记 held）｜
  *   abort {}。
  */
-export const PILOT_AGENT_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
+export const PILOT_AGENT_COMMANDS = ["resume", "continue", "redirect", "finish", "abort", "answer"] as const;
 export type PilotAgentCommand = (typeof PILOT_AGENT_COMMANDS)[number];
 
 /**
@@ -131,6 +133,13 @@ export interface ModelAbstainFacts {
   asks: number;
 }
 
+/** 低置信时模型实际给了分的候选（有界：最多前 5 个；只带 ref/label/score，不带正文）。 */
+export interface PilotHandoffTopPick {
+  ref: string;
+  label: string;
+  score: number;
+}
+
 /**
  * 停因专属的现场事实（**只在对应停因出现**）：同一个对象既进 `why_stuck.evidence`，
  * 也展开进交接块顶层。桥面整体丢弃 evidence（只投影交接块白名单字段），只放 evidence
@@ -141,6 +150,8 @@ export interface PilotHandoffStopFacts {
   observation?: ObservationFacts;
   /** 模型显式弃权（仅 `low_confidence` 且真弃权）。 */
   model_abstain?: ModelAbstainFacts;
+  /** 低置信时模型给出的前若干候选（有界；交接面据此判断“差在哪、该补什么题面”）。 */
+  top_k?: PilotHandoffTopPick[];
   /** 导航失败原文（仅 `unreachable`/`config_error`）：错误页事后读不到，这是唯一原文来源。 */
   nav_error?: string;
   /** 走出 hosts 信封的落地 URL（仅 `host_not_allowed`）：「该加 host 还是换入口」的唯一判据。 */
@@ -170,7 +181,7 @@ export interface PilotPolicyRefused {
  * `blocking-precondition` 在 v1 没有生产者：弹层/全排除由 `precondition_named` 命名，
  * 两者互斥；保留该值给 P1 未命名阻塞前置条件。
  */
-export const PILOT_ABSTAIN_REASONS = ["no-valid-target", "blocking-precondition", "needs-human-value"] as const;
+export const PILOT_ABSTAIN_REASONS = ["no-valid-target", "blocking-precondition", "needs-human-value", "arrival-suspected"] as const;
 export type PilotAbstainReason = (typeof PILOT_ABSTAIN_REASONS)[number];
 
 /** 结构化解锁动作：`what_would_unblock` 的字符串兼容面之外的 additive 面。 */
@@ -317,7 +328,7 @@ export interface PilotStepRecord {
     shape: string;
     pool_size: number;
     /** 票来自首轮问句还是低置信后的宽扫重问（run 4d 的 reobserve 同款）。 */
-    via?: "ask" | "reobserve";
+    via?: "ask" | "discriminate" | "reobserve";
   };
   /** 本步是 retry 的替代执行（additive；普通步不出现）。 */
   retried?: true;
@@ -428,6 +439,12 @@ export interface PilotOptions {
   slots?: Record<string, string>;
   /** 声明式意图约束（W-INTENT-1a；缺省 = 不判、不出现 `intent`）。 */
   intent?: PilotIntentSpec | null;
+  /**
+   * L1 候选事实的**声明**（缺省 null = 不注册端口 = 今天没有 facts 的行为）。
+   * 字段名与抽取词汇全在声明里（`row-facts-spec.ts`），共享适配器不认识任何业务字段；
+   * 声明了也只在「同质候选」或「闸门低置信」时由引擎取一次。
+   */
+  rowFacts?: RowFactsSpec | null;
   /** 调用方声明的策略（与 engine/app 单调 merge；缺省 = 不出现 effective_policy）。 */
   policy?: PilotPolicy | null;
   /** app/engine 授权层（内部 seam；只有这一层能授予 waiver/handoff）。 */
@@ -465,7 +482,11 @@ export interface PilotOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-export const PILOT_DEFAULT_MAX_STEPS = 12;
+export const PILOT_DEFAULT_MAX_STEPS = 32;
+/** `continue` 的缺省追加步数（与默认预算同值：一次续跑 = 一个完整预算段）。 */
+export const PILOT_BUDGET_EXTEND_STEPS = 32;
+/** `continue` 的累计上限：预算是成本护栏，不是难度计分——超过它基本该拆任务而不是加预算。 */
+export const PILOT_BUDGET_TOTAL_CEILING = 400;
 /** 连续 inert 判定阈值（与执行器 maxEffectiveRepeats 缺省同源的驾驶面口径）。 */
 export const PILOT_INERT_LIMIT = 3;
 /** 同一元素（按 esig）被驱动达上限而最终信号仍未成立 = 死目标（run 面 `maxEffectiveRepeats`
@@ -522,8 +543,9 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
       ];
     case "budget_exceeded":
       return [
-        "起新 pilot 并增大 --max-steps（预算用尽即终态：本 run 不再接受 resume/redirect）",
-        "把这次已走轨迹（record）当输入：换更小的 --goal 或先修入口页",
+        `continue 追加 ${PILOT_BUDGET_EXTEND_STEPS} 步并接上同一驾驶段（步史/禁选/账本/证据都不丢）`,
+        `要加多少步显式给 continue{extend_steps:N}（1..200，累计上限 ${PILOT_BUDGET_TOTAL_CEILING}）`,
+        "不值得继续就 abort 停在已走轨迹：起新 session 会断开证据链，别默认这么做",
       ];
     case "off_task_page":
       return [
@@ -556,7 +578,7 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
  * 停因 → 解锁建议闭集（确定性生成；≤3 条）。
  *
  * frame 排除只在「候选面可能因此残缺」的停因上当根因级解锁项（low_confidence /
- * target_ambiguous / needs_value / stuck_inert）——budget_exceeded 是已走了 N 步的终态，
+ * target_ambiguous / needs_value / stuck_inert）——budget_exceeded 是"这一预算段走满"，
  * 把 frame 建议放它前面会误导（实测 Maps 页常驻一个与任务无关的 ogs launcher frame）。
  */
 export function unblockHintsFor(stop: PilotStopCode, ctx?: PilotUnblockContext): string[] {

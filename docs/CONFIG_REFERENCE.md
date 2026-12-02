@@ -11,7 +11,7 @@
 - **空串语义**：`""` = 自动/不覆盖（不是「关闭」）。
 - **作用点**是人工维护的导航提示（解析结果以代码为准）；它不属于 schema 字段。
 
-本表覆盖 **34 个配置键 / 8 组**；另有 11 个 provider-only 键见文末例外段（**不属于配置面**）。
+本表覆盖 **35 个配置键 / 8 组**；另有 11 个 provider-only 键见文末例外段（**不属于配置面**）。
 
 ## 决策模型产物（4 键）
 
@@ -22,7 +22,7 @@
 | `HF_HOME` | `""`（自动/不覆盖） | HuggingFace 根目录；空 = 默认缓存位置 | `src/model/laya-onnx.ts`（HF 缓存根） |
 | `HF_HUB_CACHE` | `""`（自动/不覆盖） | HuggingFace hub 缓存；空 = 默认位置 | `src/model/laya-onnx.ts`（HF hub 缓存） |
 
-## 决策服务（统一配置）（10 键）
+## 决策服务（统一配置）（11 键）
 
 | 键 | 内建默认 | 说明 | 作用点 |
 | --- | --- | --- | --- |
@@ -36,6 +36,7 @@
 | `AMBERFLOW_DECISION_STATE_CONTEXT` | `1` | 1 = choice 题带 url/title/正文；0 = 只带 goal | `src/model/decision-service.ts`（choice 题上下文） |
 | `AMBERFLOW_DECISION_MIN_OPTIONS` | `1` | choice 选项下限；自托管 JevK5 用 2 | `src/model/decision-service.ts`（choice 选项下限） |
 | `AMBERFLOW_DECISION_HEADERS` | `""`（自动/不覆盖） | 额外请求头（JSON 对象，如 {"x-opencode-session":"…"}）；空/坏 JSON = 不带头。路由头与 Authorization 分开：前者路由，后者身份 | `src/model/decision-service.ts`（额外请求头） |
+| `AMBERFLOW_DECISION_LOG` | `""`（自动/不覆盖） | 决策上下文日志落点（JSONL）：配置后把每次询问的线请求（state/questions/criteria）与答复投影追加进去；空 = 不记录。含页面文本，落点不要放进仓库 | `src/support/decision-log.ts`（决策上下文调试日志） |
 
 ## 外层 LLM（事后审计）（3 键）
 

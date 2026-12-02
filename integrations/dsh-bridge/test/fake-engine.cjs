@@ -34,6 +34,22 @@ const reply = (req, obj) => {
   process.stdout.write(line + '\n')
 }
 
+// 静默档：整条进程不回应任何请求（看门狗用例：引擎"不再说话"）。
+const silentAll = scenario.silent === true
+// 进度档：定期吐无 id 的 unsolicited 行（看门狗续期用例；桥必须忽略不认识的 type 且照样复位）。
+const progress = scenario.progress
+if (progress !== undefined && progress !== null) {
+  const everyMs = Number(progress.everyMs ?? 25)
+  const lines = Array.isArray(progress.lines) ? progress.lines : [{ type: 'drive_progress', step: 1 }]
+  let i = 0
+  const timer = setInterval(() => {
+    const line = lines[i % lines.length]
+    i += 1
+    process.stdout.write(JSON.stringify(line) + '\n')
+  }, everyMs)
+  timer.unref?.()
+}
+
 process.stdin.setEncoding('utf8')
 let buf = ''
 process.stdin.on('data', (chunk) => {
@@ -45,9 +61,14 @@ process.stdin.on('data', (chunk) => {
     if (line === '') continue
     let req
     try { req = JSON.parse(line) } catch { continue }
+    if (silentAll) continue
     const route = routes.find((r) => matches(r, req, line))
-    if (route !== undefined) reply(req, route.respond)
-    else reply(req, { ok: true })
+    if (route !== undefined) {
+      if (route.silent === true) continue
+      const delay = Number(route.delayMs ?? 0)
+      if (delay > 0) setTimeout(() => reply(req, route.respond), delay)
+      else reply(req, route.respond)
+    } else reply(req, { ok: true })
   }
 })
 process.stdin.on('end', () => { /* 桥 dispose 关 stdin：自然退出 */ })

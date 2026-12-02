@@ -15,7 +15,8 @@ import { PROBE_EXPECT_MEMBERS } from "./types.ts";
 import type { OnlineBundle, OnlineCase, OnlineOracle, OnlineSite, OnlineTier } from "./types.ts";
 
 const TIERS: readonly OnlineTier[] = ["smoke", "core", "deep", "probe"];
-const FORBIDDEN_URL = /(^|[/:])(testpages|bench\/fixtures|transfer\/site|ctrip\/site|semantic\/site|qunar\/results)(\/|$)|^file:/i;
+/** 用例必须是真实 http(s) URL：`file:` 协议与相对路径（含已删除的本地夹具目录）加载期拒绝。 */
+const FORBIDDEN_URL = /^file:|^\.{0,2}\//i;
 
 export function onlineRoot(root: string = REPO): string {
   return path.join(root, "online");
@@ -133,7 +134,7 @@ function checkUrl(url: string, site: OnlineSite, where: string): string[] {
     problems.push(`${where}: start_url 必须是 http(s) URL（收到 ${JSON.stringify(url)}）`);
     return problems;
   }
-  if (FORBIDDEN_URL.test(url)) problems.push(`${where}: start_url 引用了已删除的离线夹具：${url}`);
+  if (FORBIDDEN_URL.test(url)) problems.push(`${where}: start_url 必须是真实 http(s) URL（不接受 file:/相对路径/本地夹具）：${url}`);
   let host = "";
   try { host = new URL(url).hostname.toLowerCase(); } catch { problems.push(`${where}: 不是合法 URL：${url}`); return problems; }
   if (!site.hosts.map((h) => h.toLowerCase()).includes(host)) {

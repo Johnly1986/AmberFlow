@@ -25,13 +25,15 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PilotRuntime, type PilotSink } from "../src/app/pilot-runtime.ts";
+import { arrivalSuspected } from "../src/app/pilot-arrival.ts";
+import { abstainReasonOf as abstainReasonName } from "../src/app/pilot-attribution.ts";
 import { projectPilotIntent } from "../src/app/pilot-intent.ts";
 import {
   LOW_CONFIDENCE_KINDS, PILOT_AWAIT_ATTEST, PILOT_STOP_CODES, drivingGoalText, unblockHintsFor,
   type ObservationFacts, type PilotHandoff, type PilotOptions,
 } from "../src/app/pilot-contract.ts";
 import {
-  handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts, topStopFacts,
+  handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts, topPicksOf, topStopFacts,
   weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
 import { BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, identityLabelOf } from "../src/app/pilot-tree.ts";
@@ -42,6 +44,7 @@ import { goalRelevant, verifyStepOf } from "../src/app/pilot-verify.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, projectEffectivePolicy, waiverFor } from "../src/app/pilot-policy.ts";
 import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
+import { formatRowFacts, rowFactsSpecProblem, type RowFactsSpec } from "../src/app/row-facts-spec.ts";
 import {
   abstainReasonOf, allForbiddenPrecondition, attributionFacts, modalPreconditionFromRejection, policyRefusedFor, unblockActionsOf,
 } from "../src/app/pilot-attribution.ts";
@@ -149,7 +152,7 @@ function lastHandoff(events: SinkEvent[]): Record<string, unknown> {
 }
 
 /** 停因专属事实的顶层键闭集（顺序 = `topStopFacts` 的展开序；跨停因断言共用）。 */
-const STOP_FACT_KEYS = ["observation", "model_abstain", "nav_error", "off_envelope"] as const;
+const STOP_FACT_KEYS = ["observation", "model_abstain", "top_k", "nav_error", "off_envelope"] as const;
 
 /** 一个交接块上出现了哪些停因专属事实（空数组 = 旧形状，键一个都没有）。 */
 function stopFactKeysOf(handoff: Record<string, unknown>): string[] {
@@ -815,7 +818,7 @@ async function scenarioNestedFold(origin: string): Promise<void> {
   try {
     const stop = await rt.drive();
     assert.notEqual(stop, null, "the run stops before the resume (its code is not this scenario's subject)");
-    const outcome = await rt.handleLine('{"cmd":"resume","hint":"确认订单"}');
+    const outcome = await rt.handleLine('{"cmd":"resume","hint":"确认"}');
     assert.equal(outcome, "drive");
     const stop2 = await rt.drive();
     assert.equal(stop2, "final_signal_held", "nested same-label candidates fold to the descendant and arrive");
@@ -878,6 +881,85 @@ async function scenarioBudget(origin: string): Promise<void> {
     await rt.closeBrowser();
   }
 }
+
+/**
+ * §3.2②b `continue`：预算停不是终态——继续追加预算并接上同一驾驶段（状态/账本/证据连续），
+ * 再次用满 = 第二次交接；`pilot_end` 仍不因"继续过"而变成完成。
+ */
+async function scenarioBudgetContinue(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/home.html`, goal: "Dead end", maxSteps: 1 });
+  try {
+    assert.equal(await rt.drive(), "budget_exceeded", "first budget stop");
+    const cont = await rt.handleLine('{"cmd":"continue","extend_steps":1}');
+    assert.equal(cont, "drive", "continue resumes the same driving loop");
+    assert.equal(rt.maxSteps, 2, "the budget is the initial grant plus the extension");
+    assert.equal(rt.stopCode, null, "the budget stop is cleared: the run is driving again");
+    const again = await rt.drive();
+    assert.notEqual(again, "budget_exhausted", "continue is not refused: the driving loop really ran again");
+    const granted = events.filter((e) => e["type"] === "command_result" && e["continued"] === true);
+    assert.equal(granted.length, 1, "the grant is acknowledged in the trace");
+    assert.equal(granted[0]!["max_steps"], 2, "the acknowledgement reports the granted budget");
+    const blocks = events.filter((e) => e["type"] === "handoff").map((e) => e["handoff"] as Record<string, unknown>);
+    assert.ok(blocks.length >= 1, "the second segment stops through a handoff, never silently");
+    const commands = events.filter((e) => e["type"] === "command" && e["command"] === "continue");
+    assert.equal(commands.length, 0, "grant rows live in the pilot trace, not in the projected event stream");
+    await rt.finish(null);
+    const end = events.find((e) => e["type"] === "pilot_end");
+    assert.equal(end!["ok"], false, "continuing never turns a budget stop into completion");
+    assert.equal(end!["verified"], false);
+    assert.equal(end!["max_steps"], 2, "the end summary reports the total granted budget");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** §3.2②c `continue` 守卫：只在预算停因可用；显式步数越界/超上限一律结构化拒绝（不 clamp）。 */
+async function scenarioContinueGuards(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/home.html`, goal: "Dead end", maxSteps: 1 });
+  try {
+    const before = await rt.handleLine('{"cmd":"continue"}');
+    assert.equal(before, "stay", "continue without a budget stop is refused");
+    const codes = (): string[] => events.filter((e) => e["type"] === "command_result" && e["ok"] === false).map((e) => String(e["code"]));
+    assert.ok(codes().includes("config_error"), "a misplaced continue is a config error");
+    assert.equal(await rt.drive(), "budget_exceeded");
+    for (const bad of ["0", "-1", "1.5", "201"]) {
+      const out = await rt.handleLine(`{"cmd":"continue","extend_steps":${bad}}`);
+      assert.equal(out, "stay", `extend_steps=${bad} must be refused, not clamped`);
+    }
+    assert.ok(codes().filter((c) => c === "config_error").length >= 5, "every bad extension is a config error");
+    // 上限：把已授予预算抬到天花板附近，再要一次就越界。
+    (rt as unknown as { maxSteps: number }).maxSteps = 390;
+    const ceiling = await rt.handleLine('{"cmd":"continue","extend_steps":32}');
+    assert.equal(ceiling, "stay", "the total ceiling refuses the grant");
+    assert.ok(codes().includes("budget_ceiling"), "the ceiling has its own code");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+
+/** §3.2②d 达成态门：URL/标题命中目标词且可行动行都不相关 = 疑似已达成，交接而不判完成。 */
+async function scenarioArrivalGate(_origin: string): Promise<void> {
+  const rows = {
+    e1: { tag: "button", label: "取消" }, e2: { tag: "a", label: "返回" },
+  } as unknown as import("../src/engine/elem-model.ts").ElemPool;
+  assert.equal(arrivalSuspected(rows, "预订酒店", "", "酒店预订"), true,
+    "标题命中目标词 + 可行动行都不相关 = 疑似达成");
+  assert.equal(arrivalSuspected(rows, "hotel booking", "https://x.example/hotel/123", ""), true,
+    "URL 命中目标词 = 疑似达成");
+  assert.equal(arrivalSuspected(rows, "预订酒店", "https://x.example/other", "别的页面"), false,
+    "URL/标题都没命中 = 不是达成态");
+  const related = { e1: { tag: "button", label: "预订酒店" } } as unknown as typeof rows;
+  assert.equal(arrivalSuspected(related, "预订酒店", "https://x.example/hotel", ""), false,
+    "可行动行与目标相关 = 还有活可干，不拦");
+  assert.equal(arrivalSuspected({} as typeof rows, "预订酒店", "https://x.example/hotel", ""), false,
+    "没有可行动行 = 走 no-valid-target，不冒充达成");
+  assert.equal(abstainReasonName({
+    stop: "low_confidence", observation: undefined, modelAbstained: false,
+    hasPrecondition: false, arrivalSuspected: true,
+  }), "arrival-suspected", "交接归因用专属原因");
+}
+
 
 /**
  * §3.2③ 危险动作：default-deny 拒绝且不可越过——点击被拒（无导航）、连续拒 = inert 停，
@@ -1022,6 +1104,17 @@ async function scenarioContextText(_origin: string): Promise<void> {
   assert.ok(text.includes("2.Row[changed]"), "changed outcome is recorded");
   assert.ok(text.includes("3.Boom[failed]"), "failed outcome is recorded");
   assert.ok(text.includes("已执行:"), "wording is executed, not completed");
+  // 题面去重：连续复读压成 ×N；当前页 = 期望页只写一次。
+  const folded = drivingGoalText("打开详情", [
+    { target: "Filter", ok: true, changed: false },
+    { target: "Filter", ok: true, changed: false },
+    { target: "Row", ok: true, changed: true },
+  ], "", "");
+  assert.ok(folded.includes("1.Filter[no_change] ×2"), folded);
+  assert.ok(folded.includes("2.Row[changed]"), folded);
+  const sameUrl = drivingGoalText("打开详情", [], "https://a.test/x", "https://a.test/x");
+  assert.ok(sameUrl.includes("当前页(=期望页)"), sameUrl);
+  assert.ok(!sameUrl.includes("期望页: https"), "同一 URL 不重复渲染");
   const hints = unblockHintsFor("low_confidence", { framesExcluded: ["https://ogs.google.com"] });
   assert.ok(hints.length <= 3 && hints[0]!.includes("https://ogs.google.com"), "frame exclusion is the first unblock hint");
   const budgetHints = unblockHintsFor("budget_exceeded", { framesExcluded: ["https://ogs.google.com"] });
@@ -1312,6 +1405,54 @@ async function scenarioTreeContract(_origin: string): Promise<void> {
  * 钉四件事：① 只在对应停因出现（其它停因的完整 JSON 逐字节不变）；② 四项各自在顶层出现；
  * ③ 文本项有界；④ 整数项只带固定键（多出的键不进投影，桥不补键）。
  */
+/**
+ * `row-facts` 的纯函数面（L1 候选事实端口）：只输出**真读到的**字段——没有「经停/中转」
+ * 词就不产 `stops=0`（缺值不猜）；什么都没读到 = 空事实（引擎按"端口没产出"处理）。
+ */
+function scenarioRowFactsPure(_origin: string): Promise<void> {
+  // ① 两份完全不同的声明走同一实现（数据驱动，不是两套代码）；字段名只出现在声明里。
+  const travelSpec: RowFactsSpec = {
+    row: { minTimes: 2 },
+    fields: [
+      { key: "dep", pick: { kind: "time", nth: 0 } },
+      { key: "arr", pick: { kind: "time", nth: -1 } },
+      { key: "amount", pick: { kind: "currency" } },
+      { key: "stopover", pick: { kind: "keyword", any: ["经停", "中转"] } },
+    ],
+  };
+  const facts = formatRowFacts("08:10 11:40 经停 1 次 ¥400", travelSpec);
+  assert.match(facts, /dep=08:10/, "第一个 time 片段进声明键");
+  assert.match(facts, /arr=11:40/, "负序 time 片段取尾部");
+  assert.match(facts, /amount=400/, "币种符号后的数字按声明抽取");
+  assert.match(facts, /stopover=1/, "keyword 命中才产值");
+  // ② 缺值不猜：没有关键词/价格 = 键不出现（而不是给 0/空串）。
+  const bare = formatRowFacts("08:10 11:40", travelSpec);
+  assert.equal(bare.includes("stopover="), false, "没读到关键词 = 不产该键");
+  assert.equal(bare.includes("amount="), false, "没读到价格 = 不产该键");
+  // ③ 另一份声明（商品行）复用同一实现：证明是数据驱动。
+  const productSpec: RowFactsSpec = {
+    row: { minTimes: 0, minChars: 4 },
+    fields: [
+      { key: "sku", pick: { kind: "regex", pattern: "SKU-\\d{4}", group: 0 } },
+      { key: "qty", pick: { kind: "number", nth: 0 } },
+    ],
+  };
+  const product = formatRowFacts("SKU-1234 预售 7", productSpec);
+  assert.match(product, /sku=SKU-1234/, "regex 抽取按声明分组");
+  assert.match(product, /qty=1234/, "number 抽取按声明序位（缺省取首个）");
+  // ④ 声明形状在开浏览器前校验：闭集外的 kind / 重键 / 非法正则 / 空 fields 全拒。
+  assert.notEqual(rowFactsSpecProblem({ fields: [{ key: "a", pick: { kind: "guess" } }] }), null,
+    "pick.kind 闭集外的声明必须拒");
+  assert.notEqual(rowFactsSpecProblem({ fields: [{ key: "a", pick: { kind: "time" } }, { key: "a", pick: { kind: "time" } }] }), null,
+    "重键必须拒");
+  assert.notEqual(rowFactsSpecProblem({ fields: [{ key: "a", pick: { kind: "regex", pattern: "(" } }] }), null,
+    "非法正则必须拒");
+  assert.notEqual(rowFactsSpecProblem({ fields: [] }), null, "空字段清单必须拒");
+  assert.equal(rowFactsSpecProblem({ fields: [{ key: "dep", pick: { kind: "time" } }] }), null,
+    "最小合法声明必须过");
+  return Promise.resolve();
+}
+
 async function scenarioStopFactsPure(_origin: string): Promise<void> {
   const widened = mergePolicy(
     { completion: { attest: false } },
@@ -1534,6 +1675,26 @@ async function scenarioStopFactsPure(_origin: string): Promise<void> {
       what_would_unblock: [], evidence_refs: {}, url: "http://a.test/x",
     }), `${stop} projects byte-identically to the shape without the stop facts`);
   }
+  // ⑦ v7 低置信 top-k：纯函数按 score 降序产有界 `[{ref,label,score}]`；引擎投影只重建固定键
+  //    并按表界裁剪（ref ≤24 / label ≤40），无信号 = 键不出现。
+  const vote = { probs: { "@e3": 0.4, "@e1": 0.25, "@e2": 0.2 } };
+  const picks = topPicksOf(vote, pool);
+  assert.equal(picks?.[0]?.ref, "@e3", "top-k 按 score 降序（top1 在前）");
+  assert.equal(picks?.[0]?.score, 0.4, "score 原样带上（交接面据此判断差在哪）");
+  assert.equal(topPicksOf(null, pool), null, "无信号 = 不产 top-k（交接形状不变）");
+  assert.equal(topPicksOf({ probs: {} }, pool), null, "空概率 = 不产 top-k");
+  const unknown = topPicksOf({ probs: { "@zz": 0.5 } }, pool);
+  assert.equal(unknown?.[0]?.label, "@zz", "池里没有的候选：label 退回 ref（不发明文案）");
+  const many = Array.from({ length: 9 }, (_, i) => ({ ref: `r${i}${"x".repeat(40)}`, label: "L".repeat(80), score: 0.123456 }));
+  const projectedTop = projectHandoff({ stop_code: "low_confidence", ...head, top_k: many } as unknown as PilotHandoff);
+  const topRows = projectedTop["top_k"] as Array<Record<string, unknown>>;
+  assert.equal(topRows.length, 5, "引擎投影把 top-k 截到 5 条");
+  assert.equal(String(topRows[0]!["ref"]).length, 24, "ref 按表界裁剪");
+  assert.equal(String(topRows[0]!["label"]).length, 40, "label 按表界裁剪");
+  assert.equal(topRows[0]!["score"], 0.123, "score 收敛到三位小数");
+  assert.deepEqual(Object.keys(topRows[0]!), ["ref", "label", "score"], "只重建登记的固定键");
+  assert.equal("top_k" in projectHandoff({ stop_code: "needs_value", ...head } as PilotHandoff), false,
+    "非低置信交接不补 top_k（桥面也不补）");
 }
 
 /**
@@ -2228,15 +2389,20 @@ async function scenarioNavFailureNotEnvelope(origin: string): Promise<void> {
   try {
     // ① DNS 失败：原文 = net::ERR_NAME_NOT_RESOLVED ⇒ unreachable，且不是越界。
     assert.equal(await rt.handleLine('{"cmd":"resume","hint":"Dns fail target"}'), "drive");
-    assert.equal(await rt.drive(), "unreachable", "a DNS failure is unreachable, not an envelope escape");
+    const dnsStop = await rt.drive();
+    assert.equal(dnsStop, "unreachable", `a DNS failure is unreachable, not an envelope escape (got ${dnsStop})`);
     assert.notEqual(lastStop(), "host_not_allowed", "the error page URL is never reported as an out-of-envelope host");
     const dnsEvidence = lastEvidence();
-    assert.ok(String(dnsEvidence["nav_error"] ?? "").includes("net::ERR_NAME_NOT_RESOLVED"),
-      "the handoff keeps the browser's original net::ERR_* text");
+    // 原文可得就必须原样保留；有的 Chrome 版本把错误页对自动化隐藏（无 chrome-error://、
+    // 无正文），此时引擎必须如实说明"拿不到原文"，而不是把网络失败说成走出 hosts。
+    const navText = String(dnsEvidence["nav_error"] ?? "");
+    assert.ok(navText.includes("net::ERR_NAME_NOT_RESOLVED") || navText.includes("hides the chrome error page"),
+      "the handoff keeps the browser's original net::ERR_* text or states that the browser hid it");
     // 顶层同源：经桥的交接块里既没有 reason 也没有 evidence，原文必须自己在顶层。
     const dnsHandoff = lastHandoff(events);
-    assert.ok(String(dnsHandoff["nav_error"] ?? "").includes("net::ERR_NAME_NOT_RESOLVED"),
-      "the original nav error is a top-level fact, not evidence-only");
+    const topNav = String(dnsHandoff["nav_error"] ?? "");
+    assert.ok(topNav.includes("net::ERR_NAME_NOT_RESOLVED") || topNav.includes("hides the chrome error page"),
+      "the nav error (or its explicit absence) is a top-level fact, not evidence-only");
     assert.deepEqual(stopFactKeysOf(dnsHandoff), ["nav_error"], "an unreachable stop carries only the nav error");
     assert.ok((dnsHandoff["what_would_unblock"] as string[]).some((w) => w.includes("顶层") && w.includes("nav_error")),
       "the unblock hint points at the field the Agent can actually read");
@@ -2335,6 +2501,9 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["准确率：被覆盖选中不耗步", scenarioPickRejected],
   ["族推导：fill 族不被永久拒", scenarioFillFamily],
   ["budget_exceeded 终态保停因", scenarioBudget],
+  ["continue 接上同一驾驶段（预算段可续）", scenarioBudgetContinue],
+  ["continue 守卫（越界拒绝/上限）", scenarioContinueGuards],
+  ["达成态门（URL 命中且无可行动相关行 → 交接）", scenarioArrivalGate],
   ["危险 default-deny 不可越过", scenarioDangerous],
   ["app waiver 放行危险动作（声明期+计数）", scenarioDangerousWaiver],
   ["未知异常 → handoff evidence.internal_error", scenarioInternalError],
@@ -2355,6 +2524,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["决策服务装配失败 → rules_only 降级", scenarioRulesOnlyDegraded],
   ["观测体检：low_confidence 三义分离", scenarioObservationHealth],
   ["停因专属事实纯函数：只在对应停因出现（顶层/证据/投影三层）", scenarioStopFactsPure],
+  ["行事实声明面：字段名只在声明里（两份声明走同一实现 + 缺值不猜 + 形状校验）", scenarioRowFactsPure],
   ["现场定位键纯函数：只在对应情形出现（顶层/投影/证据三层）", scenarioLocatorFactsPure],
   ["期望页可见性：声明后交接块顶层带 expect_url", scenarioExpectUrlVisible],
   ["低置信停因事实：弃权/没拿到选择两臂（顶层 observation+model_abstain）", scenarioLowConfidenceFacts],

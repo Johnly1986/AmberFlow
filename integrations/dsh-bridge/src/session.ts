@@ -27,6 +27,7 @@ import {
   BRIDGE_ACT_OPS, BRIDGE_AMBIGUITY_MODES, BRIDGE_DRIVE_COMMANDS, BRIDGE_DRIVE_DRIVERS,
   BRIDGE_DRIVE_LIMITS, BRIDGE_OP_ENGINE_TYPE, BRIDGE_READ_WHATS,
   BRIDGE_SESSION_CONCURRENCY, BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_SESSION_TIMEOUTS,
+  BRIDGE_SESSION_WATCHDOG,
   BRIDGE_TAB_ACTIONS, BRIDGE_WINDOW_MODES,
   type BridgeAmbiguousMode, type BridgeDriveCommand, type BridgeDriveDriver, type BridgeReadWhat,
   type BridgeScrollTarget, type BridgeTabAction, type BridgeWindowMode } from './session-contract.generated.ts'
@@ -48,10 +49,8 @@ export const DEFAULT_SESSION_IDLE_MS = BRIDGE_SESSION_IDLE.defaultMs
 export const DEFAULT_MAX_SESSIONS = BRIDGE_SESSION_CONCURRENCY.defaultMaxSessions
 /** CLI 侧的孤儿兜底（缺省 TTL × orphanFactor；显式 ttl 按生成物里的区间钳制）。 */
 export const CLI_ORPHAN_IDLE_MS = BRIDGE_SESSION_IDLE.orphanDefaultMs
-/** 单 op 读超时缺省。 */
-export const DEFAULT_OP_TIMEOUT_MS = BRIDGE_SESSION_TIMEOUTS.opDefaultMs
-/** `open` 的读超时（首次启动浏览器 + 导航）。 */
-export const DEFAULT_OPEN_TIMEOUT_MS = BRIDGE_SESSION_TIMEOUTS.openDefaultMs
+/** 引擎 stdio 静默看门狗缺省（超时=真故障判定，不是预算；每来一行都复位）。 */
+export const DEFAULT_ENGINE_SILENT_MS = BRIDGE_SESSION_WATCHDOG.engineSilentMs
 /** 返回体有界裁剪（与设计 §6 一致）。observe 的元素行 cap/截断合同在 `./element-view.ts`。 */
 export const EXTRACT_MAX_ROWS = 20
 /** P1-B：observe `format:"tree"` 的模型可见文本上限（字符；行数上限仍由 `max` 决定）。 */
@@ -94,10 +93,11 @@ export interface SessionManagerOptions {
   idleMs?: number
   /** 同时在册会话上限（缺省 2）。 */
   maxSessions?: number
-  /** 单 op 读超时（缺省 60s；open 用 openTimeoutMs）。 */
-  opTimeoutMs?: number
-  /** open 读超时（缺省 120s）。 */
-  openTimeoutMs?: number
+  /**
+   * 引擎 stdio 静默看门狗阈值（缺省 600s）：连续这么久一行都没有 = 引擎不再说话（真故障）。
+   * 只在测试里调小；不是"读超时"，也不接受调用方逐次覆盖。
+   */
+  watchdogMs?: number
   /** 证据根（测试可注入；缺省 `$AMBERFLOW_HOME/session`）。 */
   evidenceRoot?: string
   /**
@@ -114,7 +114,6 @@ export interface SessionManagerOptions {
 interface Pending {
   resolve(value: Record<string, unknown>): void
   reject(error: Error): void
-  timer: ReturnType<typeof setTimeout>
 }
 
 interface SessionState {
@@ -128,8 +127,12 @@ interface SessionState {
   nextId: number
   queue: Promise<unknown>
   lastActivity: number
+  /** stdio 静默看门狗：每来一行复位；到期 = 引擎不再说话（真故障，kill + 留证）。 */
+  watchdog?: ReturnType<typeof setTimeout> | undefined
   /** F80：本会话的 idle TTL（open 的 idle_timeout_ms；undefined = 管理器缺省，`0` = reaper 跳过）。 */
   idleMs?: number
+  /** 本会话的 `--record` 落点（open 时算好；`record:false` = null）。回执里回传，drive 家族共用。 */
+  recordPath: string | null
   url: string
   title?: string | undefined
   actions: number
@@ -228,6 +231,8 @@ export interface SessionToolArgs {
   final_signal?: Record<string, unknown>
   policy?: Record<string, unknown>
   intent?: Record<string, unknown>
+  /** drive：L1 候选事实声明（封闭词汇；未声明 = 不注册端口，请求体与今天逐字节一致）。 */
+  row_facts?: Record<string, unknown>
   /** drive：驾驶步预算 1..200（缺省引擎缺省）。 */
   max_steps?: number
   /** drive：置信下限 [0,1]（缺省引擎/provider 口径）。 */
@@ -244,6 +249,8 @@ export interface SessionToolArgs {
   hint?: string
   /** drive_command resume.skip：把最近一次驾驶选中的目标加入禁选后继续（不点名换目标的兜底）。 */
   skip?: boolean
+  /** drive_command continue：追加的步数（1..200；缺省 = 引擎的 PILOT_BUDGET_EXTEND_STEPS）。 */
+  extend_steps?: number
   /** drive_command：备注（finish/abort 的收尾说明）。 */
   note?: string
   /**
@@ -361,7 +368,7 @@ export function sessionGoneMessage(id: string, deadReason?: string): string {
 }
 
 export class SessionManager {
-  private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'opTimeoutMs' | 'openTimeoutMs' | 'reaperMs'>> & SessionManagerOptions
+  private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
   private readonly evidenceRoot: string
   private readonly spawnCountRef: { count: number } = { count: 0 }
@@ -373,8 +380,7 @@ export class SessionManager {
       ...options,
       idleMs: Math.max(BRIDGE_SESSION_IDLE.minExplicitMs, options.idleMs ?? DEFAULT_SESSION_IDLE_MS),
       maxSessions: Math.max(BRIDGE_SESSION_CONCURRENCY.configMinSessions, options.maxSessions ?? DEFAULT_MAX_SESSIONS),
-      opTimeoutMs: Math.max(BRIDGE_SESSION_TIMEOUTS.timeoutFloorMs, options.opTimeoutMs ?? DEFAULT_OP_TIMEOUT_MS),
-      openTimeoutMs: Math.max(BRIDGE_SESSION_TIMEOUTS.timeoutFloorMs, options.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS),
+      watchdogMs: Math.max(BRIDGE_SESSION_WATCHDOG.floorMs, options.watchdogMs ?? DEFAULT_ENGINE_SILENT_MS),
       reaperMs: Math.max(BRIDGE_SESSION_TIMEOUTS.reaperFloorMs, options.reaperMs ?? BRIDGE_SESSION_TIMEOUTS.reaperDefaultMs),
     }
     this.evidenceRoot = options.evidenceRoot
@@ -442,6 +448,12 @@ export class SessionManager {
     // F80：idle_timeout_ms 是 open 专属参数——其他 op 传入 = config_error（不静默忽略）。
     if (op !== 'open' && args.idle_timeout_ms !== undefined) {
       throw new SessionToolError('config_error', `idle_timeout_ms is open-only; op ${JSON.stringify(op)} does not accept it`)
+    }
+    // 读超时已移除：`timeout_ms` 只剩 `wait_for` 的 poll window 一个消费者；其余 op 传入 = config_error。
+    if (op !== 'wait_for' && args.timeout_ms !== undefined) {
+      throw new SessionToolError('config_error',
+        `timeout_ms is only accepted by wait_for (poll window); op ${JSON.stringify(op)} waits for a result or a real engine failure`,
+        { removed_param: 'timeout_ms' })
     }
     if (op === 'list') return { ok: true, op, sessions: this.list() }
     if (op === 'open') return await this.openSession(args)
@@ -598,6 +610,7 @@ export class SessionManager {
       lastActivity: Date.now(),
       // F80：显式给的会话级 TTL 才写入（缺省不出现 = 管理器缺省，reap/list 行为逐字节不变）。
       ...(idleTtl === undefined ? {} : { idleMs: idleTtl }),
+      recordPath,
       url,
       actions: 0,
       requests: 0,
@@ -608,6 +621,7 @@ export class SessionManager {
     }
     this.wire(state)
     this.sessions.set(id, state)
+    this.armWatchdog(state)
     try {
       const ready = await this.waitReady(state)
       if (ready['ok'] !== true) {
@@ -677,16 +691,7 @@ export class SessionManager {
   private async gotoOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
     if (!nonEmpty(args.url)) throw new SessionToolError('config_error', 'goto needs a url')
     const url = this.validateUrl(args.url)
-    if (args.timeout_ms !== undefined
-      && (typeof args.timeout_ms !== 'number' || !Number.isInteger(args.timeout_ms)
-        || args.timeout_ms < BRIDGE_SESSION_TIMEOUTS.gotoMinMs || args.timeout_ms > BRIDGE_SESSION_TIMEOUTS.gotoMaxMs)) {
-      throw new SessionToolError('config_error',
-        `goto timeout_ms must be an integer in [${BRIDGE_SESSION_TIMEOUTS.gotoMinMs}, ${BRIDGE_SESSION_TIMEOUTS.gotoMaxMs}] (got ${JSON.stringify(args.timeout_ms)})`)
-    }
-    const response = await this.request(state, {
-      type: BRIDGE_OP_ENGINE_TYPE.goto, url,
-      ...(args.timeout_ms === undefined ? {} : { timeoutMs: args.timeout_ms }),
-    })
+    const response = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.goto, url })
     if (response['ok'] !== true) return this.engineFailure(response, 'goto')
     if (typeof response['url'] === 'string' && response['url'] !== '') state.url = response['url']
     if (typeof response['title'] === 'string' && response['title'] !== '') state.title = response['title']
@@ -781,6 +786,8 @@ export class SessionManager {
   }
 
   private onLine(state: SessionState, line: string): void {
+    // 任意一行（含进度行/不可解析行）都证明引擎还活着：先复位看门狗，再解析。
+    this.armWatchdog(state)
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
@@ -805,9 +812,8 @@ export class SessionManager {
     const id = parsed['id']
     if (typeof id === 'number') {
       const pending = state.pending.get(id)
-      if (pending === undefined) return // 超时后的迟到响应：丢弃（超时语义已如实报 uncertain）
+      if (pending === undefined) return // 迟到响应（理论上不会：只有 kill 之后才没有 pending）
       state.pending.delete(id)
-      clearTimeout(pending.timer)
       state.lastActivity = Date.now()
       pending.resolve(parsed)
       return
@@ -830,24 +836,57 @@ export class SessionManager {
       state.readyLine = undefined
       return Promise.resolve(line)
     }
+    // 不再有独立读超时：等待由看门狗兜底（引擎静默 = 真故障），或 exit/session_end 结算。
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        state.readyWaiter = undefined
-        reject(new SessionToolError('bridge_timeout', `engine session did not report open within ${this.options.openTimeoutMs}ms`, {
-          uncertain: true,
-          stderr_tail: this.tail(state),
-        }))
-      }, this.options.openTimeoutMs)
-      state.readyWaiter = {
-        resolve: (v) => { clearTimeout(timer); resolve(v) },
-        reject: (e) => { clearTimeout(timer); reject(e) },
-      }
+      state.readyWaiter = { resolve, reject }
     })
+  }
+
+  /**
+   * 复位看门狗：每来一行都重新计时。到期 = 引擎不再说话（真故障）：
+   * 落 `<evidence_dir>/session-stalled.json` → 杀进程树 → 在途请求全部回 `engine_unresponsive`。
+   * 它**不产生 `stop_code`**：预算只由回执表达（`stop_code:"budget_exceeded"`），静默永远不是预算。
+   */
+  private armWatchdog(state: SessionState): void {
+    if (state.watchdog !== undefined) clearTimeout(state.watchdog)
+    if (state.dead || this.disposed) return
+    state.watchdog = setTimeout(() => { void this.onEngineSilent(state) }, this.options.watchdogMs)
+    state.watchdog.unref?.()
+  }
+
+  private async onEngineSilent(state: SessionState): Promise<void> {
+    if (state.dead) return
+    state.dead = true
+    state.deadReason = 'engine_unresponsive'
+    const silentMs = this.options.watchdogMs
+    const evidence = path.join(this.evidenceRoot, state.id, 'session-stalled.json')
+    try {
+      fs.mkdirSync(path.dirname(evidence), { recursive: true })
+      fs.writeFileSync(evidence, JSON.stringify({
+        session_id: state.id, url: state.url, silent_ms: silentMs,
+        pending_requests: state.pending.size, stderr_tail: this.tail(state),
+        at: new Date().toISOString(),
+      }, null, 2), 'utf8')
+    } catch { /* 证据落盘失败不掩埋故障本身 */ }
+    const err = new SessionToolError(
+      'engine_unresponsive',
+      `the engine emitted no protocol line for ${silentMs}ms and was terminated`,
+      {
+        silent_ms: silentMs, session_alive: false, evidence, stderr_tail: this.tail(state),
+        next: [
+          'the engine stopped responding and was killed — open a new session',
+          'read the session evidence directory for the partial pilot trace',
+        ],
+      },
+    )
+    this.rejectAll(state, err)
+    state.readyWaiter?.reject(err)
+    state.readyWaiter = undefined
+    await this.terminate(state).catch(() => undefined)
   }
 
   private rejectAll(state: SessionState, error: Error): void {
     for (const [, pending] of state.pending) {
-      clearTimeout(pending.timer)
       pending.reject(error)
     }
     state.pending.clear()
@@ -862,7 +901,6 @@ export class SessionManager {
   private request(
     state: SessionState,
     body: Record<string, unknown>,
-    timeoutMs = this.options.opTimeoutMs,
   ): Promise<Record<string, unknown>> {
     const run = async (): Promise<Record<string, unknown>> => {
       if (state.dead) {
@@ -873,16 +911,10 @@ export class SessionManager {
       state.requests += 1
       state.lastActivity = Date.now()
       const line = JSON.stringify({ id, ...body })
+      // 没有读超时：一次 op 一直等到引擎给出事实；引擎长时间不发任何行由看门狗判死。
+      this.armWatchdog(state)
       const result = new Promise<Record<string, unknown>>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          state.pending.delete(id)
-          reject(new SessionToolError('bridge_timeout', `no response to ${JSON.stringify(body['type'])} within ${timeoutMs}ms`, {
-            uncertain: true,
-            session_id: state.id,
-            stderr_tail: this.tail(state),
-          }))
-        }, timeoutMs)
-        state.pending.set(id, { resolve, reject, timer })
+        state.pending.set(id, { resolve, reject })
       })
       state.child.stdin?.write(`${line}\n`)
       const response = await result
@@ -1445,7 +1477,6 @@ export class SessionManager {
     const response = await this.request(
       state,
       { type: BRIDGE_OP_ENGINE_TYPE.wait_for, signal: args.signal, timeoutMs },
-      Math.max(this.options.opTimeoutMs, timeoutMs + BRIDGE_SESSION_TIMEOUTS.waitDefaultMs),
     )
     if (response['ok'] !== true) return this.engineFailure(response, 'wait_for')
     return {
@@ -1464,7 +1495,7 @@ export class SessionManager {
       type: BRIDGE_OP_ENGINE_TYPE.snapshot,
       // 设计 Q4：桥缺省不截图（模型面只看路径）；显式 screenshot:true 才截。
       screenshot: args.screenshot === true,
-    }, Math.max(this.options.opTimeoutMs, 90_000))
+    })
     if (response['ok'] !== true) return this.engineFailure(response, 'snapshot')
     // §15：windowAudit 证据（引擎有才有——doSnapshot additive；缺键 = 旧快照响应形状不变）。
     const window = this.windowAuditEvidence(response['window'])
@@ -1574,6 +1605,11 @@ export class SessionManager {
       if (!isObj(args.policy)) throw new SessionToolError('config_error', 'policy must be a JSON object when present')
       body['policy'] = args.policy
     }
+    // L1 候选事实声明：桥只验"是对象"（深校验在引擎，开浏览器前 config_error 拒）。
+    if (args.row_facts !== undefined) {
+      if (!isObj(args.row_facts)) throw new SessionToolError('config_error', 'row_facts must be a JSON object when present')
+      body['row_facts'] = args.row_facts
+    }
     if (args.conf_floor !== undefined) {
       if (typeof args.conf_floor !== 'number' || !Number.isFinite(args.conf_floor)
         || args.conf_floor < BRIDGE_DRIVE_LIMITS.confFloorMin || args.conf_floor > BRIDGE_DRIVE_LIMITS.confFloorMax) {
@@ -1602,6 +1638,12 @@ export class SessionManager {
         throw new SessionToolError('config_error', 'slots must be an object of string values (the bridge never invents values)')
       }
       body['slots'] = slots
+    }
+    // `timeout_ms` 已从 drive 面移除：一次 drive 会一直跑到停因；预算用 max_steps / continue。
+    if (args.timeout_ms !== undefined) {
+      throw new SessionToolError('config_error',
+        'drive no longer accepts timeout_ms (the call waits for a stop code); use max_steps or drive_command{cmd:"continue"} to change the step budget',
+        { removed_param: 'timeout_ms' })
     }
     const response = await this.request(state, body)
     return this.driveResult(state, 'drive', response)
@@ -1647,6 +1689,15 @@ export class SessionManager {
       if (typeof args.skip !== 'boolean') throw new SessionToolError('config_error', 'skip must be a boolean when present')
       body['skip'] = args.skip
     }
+    // `continue.extend_steps`：显式预算授予，1..200 整数；越界/非整数 = config_error（不静默 clamp）。
+    if (args.extend_steps !== undefined) {
+      const extend = args.extend_steps
+      if (typeof extend !== 'number' || !Number.isInteger(extend) || extend < 1 || extend > 200) {
+        throw new SessionToolError('config_error',
+          `extend_steps must be an integer 1..200 (got ${JSON.stringify(extend)})`)
+      }
+      body['extend_steps'] = extend
+    }
     if (args.consult_id !== undefined) {
       if (!nonEmpty(args.consult_id)) throw new SessionToolError('config_error', 'consult_id must be a non-empty string when present')
       body['consult_id'] = args.consult_id
@@ -1685,6 +1736,8 @@ export class SessionManager {
     const out: SessionToolResult = ok
       ? { ok: true, op, session_id: state.id }
       : { ...this.engineFailure(response, op), op, session_id: state.id }
+    // record 落点：drive 家族每个回执都带（动作行是追加写，Agent 中途就能核对往哪写、写了什么）。
+    if (state.recordPath !== null) out['record'] = state.recordPath
     // 桥层兜底：引擎失败回执的顶层 reason 为空时回落到单行回执（command.reason）——
     // 渲染只读顶层 reason，嵌套 reason 到不了调用方。
     if (out['ok'] === false && out['reason'] === '' && isObj(response['command'])
@@ -1696,8 +1749,19 @@ export class SessionManager {
       const v = response[key]
       if (typeof v === 'string' || typeof v === 'number') out[key] = v
     }
-    for (const key of ['pilot', 'verified', 'attached', 'terminal', 'active', 'closed', 'already', 'reused', 'goal_ignored'] as const) {
+    for (const key of ['pilot', 'verified', 'attached', 'terminal', 'active', 'closed', 'already', 'reused', 'goal_ignored', 'can_continue'] as const) {
       if (response[key] === true || response[key] === false) out[key] = response[key]
+    }
+    // 预算停因的授予事实（仅引擎给这个键时出现；其它停因形状逐字节不变）。
+    if (isObj(response['budget'])) {
+      const b = response['budget']
+      out['budget'] = {
+        granted: typeof b['granted'] === 'number' ? b['granted'] : null,
+        used: typeof b['used'] === 'number' ? b['used'] : null,
+        remaining: typeof b['remaining'] === 'number' ? b['remaining'] : null,
+        extend_default: typeof b['extend_default'] === 'number' ? b['extend_default'] : null,
+        ceiling: typeof b['ceiling'] === 'number' ? b['ceiling'] : null,
+      }
     }
     // `drive_close` 的两种无驾驶面形态：从未驾驶带 `note`（解释为什么没关闭）、重复关闭
     // 带 `already:true`。两者都是驾驶面生命周期事实，不能因为「没起过驾驶」就丢掉。
@@ -1791,6 +1855,15 @@ export class SessionManager {
       if (typeof ab['pool_size'] === 'number' && typeof ab['asks'] === 'number') {
         out['model_abstain'] = { pool_size: ab['pool_size'], asks: ab['asks'] }
       }
+    }
+    // 低置信 top-k（引擎只在有模型信号时给）：最多 5 条，ref/label 有界，score 原样。
+    if (Array.isArray(raw['top_k'])) {
+      const picks = (raw['top_k'] as unknown[]).filter(isObj).slice(0, 5).map((p) => ({
+        ref: typeof p['ref'] === 'string' ? clip(p['ref'], 24) : '',
+        label: typeof p['label'] === 'string' ? clip(p['label'], 40) : '',
+        score: typeof p['score'] === 'number' ? p['score'] : 0,
+      })).filter((p) => p.ref !== '')
+      if (picks.length > 0) out['top_k'] = picks
     }
     if (isObj(raw['observation'])) {
       const ob = raw['observation']
@@ -2253,7 +2326,7 @@ export class SessionManager {
     if (!state.dead && !state.closing) {
       state.closing = true
       try {
-        summary = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.close }, 10_000)
+        summary = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.close })
       } catch {
         // close 失败不影响"会话必须结束"：走 kill 树兜底。
       }

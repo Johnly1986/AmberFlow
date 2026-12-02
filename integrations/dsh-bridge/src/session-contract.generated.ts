@@ -45,7 +45,7 @@ export const BRIDGE_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type BridgeDriveDriver = (typeof BRIDGE_DRIVE_DRIVERS)[number];
 
 /** drive_command 的兜底指令闭集。 */
-export const BRIDGE_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
+export const BRIDGE_DRIVE_COMMANDS = ["resume", "continue", "redirect", "finish", "abort", "answer"] as const;
 
 /** 兜底指令。 */
 export type BridgeDriveCommand = (typeof BRIDGE_DRIVE_COMMANDS)[number];
@@ -109,18 +109,19 @@ export const BRIDGE_SESSION_CONCURRENCY = {
   configMaxSessions: 8,
 } as const;
 
-/** 读超时缺省与工具面数值界（goto / wait_for）。 */
+/** idle reaper 与 `wait_for` poll window（读超时已移除：超时只表示真故障）。 */
 export const BRIDGE_SESSION_TIMEOUTS = {
-  opDefaultMs: 60000,
-  openDefaultMs: 120000,
   reaperDefaultMs: 5000,
-  timeoutFloorMs: 1000,
   reaperFloorMs: 50,
-  gotoMinMs: 1,
-  gotoMaxMs: 120000,
   waitMinMs: 0,
   waitMaxMs: 120000,
   waitDefaultMs: 15000,
+} as const;
+
+/** 引擎 stdio 静默看门狗（真故障判定，不是预算）。 */
+export const BRIDGE_SESSION_WATCHDOG = {
+  engineSilentMs: 600000,
+  floorMs: 2000,
 } as const;
 
 /** 交接块桥面 cap（`bridge` 列；字段×各层全表见 src/support/session-contract.ts 的 SESSION_HANDOFF_CAP_TABLE）。 */

@@ -379,7 +379,7 @@ export async function runInspect(args: string[], ctx: CliContext): Promise<numbe
       screenshot(opts: { path: string; fullPage?: boolean }): Promise<unknown>;
     };
     await page.goto(url, { waitUntil: "domcontentloaded", timeout });
-    // R2c：迟水合盲区——m.ctrip 实证 domcontentloaded+500ms 时表单未渲染
+    // R2c：迟水合盲区——移动站实测 domcontentloaded+500ms 时表单未渲染
     // （City_city-wrap textContent 空），约 2s 后 "北京上海" 才出现。等 load 完成
     // + 交互元素计数连续 3 次读数稳定（上限 3s）再抽取：观察工具没有预算压力，
     // 正确性优先；不等待时主池/宽池都可能在"半渲染"页面上扫描。

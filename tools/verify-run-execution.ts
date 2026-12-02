@@ -126,11 +126,16 @@ const LOCAL_RE = /http:\/\/127\.0\.0\.1:\d+/g;
 /** 递归归一：端口/仓库根/工作目录/临时目录 → 稳定占位；对象键排序（同内容 = 同字节）。 */
 function normalize(value: unknown, workDir: string): unknown {
   if (typeof value === "string") {
-    return value
+    const withPlaceholders = value
       .replace(LOCAL_RE, "<LOCAL>")
       .replaceAll(REPO, "<REPO>")
       .replaceAll(workDir, "<WORK>")
-      .replaceAll(os.tmpdir(), "<TMP>")
+      .replaceAll(os.tmpdir(), "<TMP>");
+    // 以路径占位开头的字符串统一成 `/` 分隔：golden 是跨平台基线，Windows 的 `\` 不该算差异。
+    const unified = /^<(?:REPO|WORK|TMP)>/.test(withPlaceholders)
+      ? withPlaceholders.replace(/\\/g, "/")
+      : withPlaceholders;
+    return unified
       // 状态指纹的内容/结构 hash 由页面文本与盖章属性算出（与 URL/时序相关），只留形状：
       // 纯 hash（`c895b40f`）与「元素数:hash」（`40:f390c967`）归一成可跨运行比较的形状。
       .replace(/^[0-9a-f]{8}$/, "<HASH>")

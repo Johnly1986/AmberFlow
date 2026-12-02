@@ -34,7 +34,7 @@
         "reobserve": 0,
         "total_steps": 1
       },
-      "goal": "到达筛选页，点击航空公司筛选并验收 active 状态",
+      "goal": "到达筛选页，点击分组筛选并验收 active 状态",
       "invariants": [
         {
           "desc": "筛选已选中",
@@ -52,14 +52,14 @@
       "sources": [],
       "step_traces": [
         {
-          "desc": "点击航空公司筛选",
+          "desc": "点击分组筛选",
           "descs": [
-            "click li \"航空公司\""
+            "click li \"分组\""
           ],
           "hows": [
             "clicked"
           ],
-          "id": "filter-airline",
+          "id": "filter-group",
           "index": 0,
           "methods": [
             "rule:match"
@@ -94,7 +94,7 @@
       "subgoals": [
         {
           "attempts": 1,
-          "desc": "点击航空公司筛选",
+          "desc": "点击分组筛选",
           "obstacle": null,
           "status": "done"
         }

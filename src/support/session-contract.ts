@@ -76,7 +76,7 @@ export const SESSION_DRIVE_DRIVERS = ["model", "agent"] as const;
 export type SessionDriveDriver = (typeof SESSION_DRIVE_DRIVERS)[number];
 
 /** drive_command 的兜底指令闭集（与 pilot 面同一套指令）。 */
-export const SESSION_DRIVE_COMMANDS = ["resume", "redirect", "finish", "abort", "answer"] as const;
+export const SESSION_DRIVE_COMMANDS = ["resume", "continue", "redirect", "finish", "abort", "answer"] as const;
 export type SessionDriveCommand = (typeof SESSION_DRIVE_COMMANDS)[number];
 
 /** `drive` 请求的形状边界。`maxStepsMin/Max` 与引擎 `SESSION_DRIVE_MAX_STEPS`、pilot `--max-steps` 同口径。 */
@@ -130,23 +130,32 @@ export const SESSION_CONCURRENCY = {
   configMaxSessions: 8,
 } as const;
 
-/** 桥会话管理器的读超时缺省与工具面数值界（goto / wait_for）。 */
+/**
+ * 桥会话管理器的超时面：**只剩两类真实语义**——
+ * - idle reaper：会话"真的空闲"（无在途请求）才回收；
+ * - `wait_for` 的 poll window：调用方声明的"等多久"。
+ *
+ * 读超时（`timeout_ms`）已移除：一次 op/drive 会一直等到引擎给出事实；引擎 stdio 长时间
+ * 无任何行则由 `SESSION_WATCHDOG` 判为真故障（kill + 留证），不是"预算/时长"。
+ */
 export const SESSION_TIMEOUTS = {
-  /** 单 op 读超时缺省。 */
-  opDefaultMs: 60_000,
-  /** `open` 读超时缺省（首次启动浏览器 + 导航）。 */
-  openDefaultMs: 120_000,
   /** idle reaper 扫描间隔缺省。 */
   reaperDefaultMs: 5_000,
-  /** 管理器对 op/open 读超时的下界（低于它的配置值被抬到该值）。 */
-  timeoutFloorMs: 1_000,
   /** reaper 间隔下界（测试可调小，但不低于该值）。 */
   reaperFloorMs: 50,
-  gotoMinMs: 1,
-  gotoMaxMs: 120_000,
   waitMinMs: 0,
   waitMaxMs: 120_000,
   waitDefaultMs: 15_000,
+} as const;
+
+/**
+ * 引擎静默看门狗：stdio 上连续无任何行超过 `engineSilentMs` = 引擎不再说话（真故障），
+ * 桥 kill 进程树并回 `engine_unresponsive`；每来一行（含进度行/不可解析行）都复位计时器。
+ * 它与"预算"无关：预算只由 `stop_code:"budget_exceeded"` 表达，且一定以回执形式出现。
+ */
+export const SESSION_WATCHDOG = {
+  engineSilentMs: 600_000,
+  floorMs: 2_000,
 } as const;
 
 /* ------------------------------------------------------ handoff 投影 cap（三层） */
@@ -179,6 +188,9 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   { field: "nav_error", exposed: "nav_error", bridgeKey: "navErrorMaxChars", producer: 300, engine: 300, bridge: 300, note: "导航失败原文（字符；仅 unreachable/config_error 出现）" },
   { field: "off_envelope", exposed: "off_envelope", bridgeKey: "offEnvelopeMaxChars", producer: 300, engine: 300, bridge: 300, note: "走出信封的落地 URL（字符；仅 host_not_allowed 出现）" },
   { field: "model_abstain", exposed: "model_abstain", producer: 2, engine: 2, bridge: 2, note: "模型显式弃权的键数（pool_size/asks 两个整数；仅 low_confidence 且真弃权时出现）" },
+  { field: "top_k", exposed: "top_k", producer: 5, engine: 5, bridge: 5, note: "低置信 top-k 条数（≤5；仅 low_confidence 且有模型信号时出现）" },
+  { field: "top_k[].ref", exposed: "top_k", producer: 24, engine: 24, bridge: 24, note: "单条候选 ref（字符）" },
+  { field: "top_k[].label", exposed: "top_k", producer: 40, engine: 40, bridge: 40, note: "单条候选 label（字符）" },
   { field: "observation", exposed: "observation", producer: 3, engine: 3, bridge: 3, note: "观测体检的键数（pool_size/forbidden/empty_labels 三个整数；仅 low_confidence 出现）" },
   // 现场定位键（期望页 / 值需求 / 落空点名）：与停因专属事实同一顶层纪律——只在对应情形出现、
   // 桥面不补键；文本项 300 三层同界（producer 界 = `topLocatorFacts`），对象登记**键数**界。

@@ -181,7 +181,7 @@ export async function runRun(args: string[], ctx: CliContext): Promise<number> {
   }
   if (goal && !url) {
     throw usageError("--goal 需要同时给 --url", {
-      next: ['amber run --goal "把商品加入购物车" --url https://shop.example.com/p/1'],
+      next: ['amber run --goal "把条目加入清单" --url https://shop.example.com/p/1'],
     });
   }
   if (url && !goal) {

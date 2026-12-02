@@ -11,6 +11,25 @@
 > 请求在同一 page 上跑 pilot（`pilot:true`/`attached:true`）——驾驶停在交接处后可用
 > act/observe 人工补一步再 resume，这就是「切换互证」。两面的证据与可复现口径各自独立
 > （session 的请求记录 vs pilot 的驾驶轨迹 + trace），互不借道、互不冒充。
+>
+> **记录口径（两条流，互不冒充）**：`--record` 写**会话动作流**——`open`/`mark`/手写 act 与
+> **pilot 驾驶步**统一平铺；pilot 步以 `type:"drive"` + 顶层 `op` 落行（`session export`
+> 只认这一种格式），pilot 自己的 `pilot-trace.jsonl` / `pilot-end.json` 仍是完整证据。
+> 记录是**追加写**：会话进行中就能读到已发生的动作，不必等 `close`；`open` 与 `drive` 家族
+> 的回执都带 `record` 落点（绝对路径），中途核对直接用它，别按目录名猜。
+>
+> **超时口径**：会话 op **没有读超时**——一次 `drive` 会一直跑到停因，其它 op 等到引擎给出结果。
+> `timeout_ms` 只被 `wait_for` 接受（poll window：调用方声明的"等多久"）。引擎 stdio 连续
+> 600s 没有任何行 = 真故障：桥 kill 进程树、落 `session-stalled.json`、回
+> `engine_unresponsive`（`session_alive:false`，**无 `stop_code`**）。每步进度行
+> （`drive_progress`，无 `id`）会复位这个计时器。真网络失败由浏览器原文（`nav_error`）或
+> 决策服务超时（`model_timeout`）表达；`bridge_timeout` 已移除。
+>
+> **行事实声明（L1 候选事实）**：`drive.row_facts` 是一条**声明**，不是开关——
+> `{row?:{minTimes?,minChars?,maxChars?,climb?}, fields:[{key, pick}]}`，`pick.kind` 闭集
+> `time|currency|number|keyword|regex`。未声明 = 不注册端口（请求体与没有该功能时逐字节一致）；
+> 声明后也只在「同质候选」或闸门低置信时取一次。业务字段名（时刻/金额/关键词）只出现在声明
+> 里——引擎与共享适配器不认识任何业务键；形状不合法在开浏览器前 `config_error`。
 
 ## 什么时候用
 
@@ -281,7 +300,7 @@ task-34 的回显是弱档旁路诊断（照旧执行 `refs[0]`）；A2 起，�
 | `candidates[]` | 池内**同档**候选（`hintCandidates` 的 quiet 读法，≤5；`ref,tag,label≤40`） |
 | `near[]` | 池内**词面近似**候选（token 对 `label`/`full_label`/`data_test`/`id`/`name`/`href` 做前缀/包含，≤5；另有 `why` 如 `label 前缀`） |
 | `rejected[]` | 池外回退扫描到、但被可见性过滤的近似行（≤3；`why:"not visible"`，措辞与 `observe` 的 `why_not_admitted` 同源） |
-| `shape_problem` | **形状可疑**时的独立判别（只在可疑形态出现）：`{kind:"tag-plus-text"\|"role-word-plus-text"\|"selector-syntax", reason, suggestion}`——`button 搜索`（角色词后接文本）、`div 价格评分时间所有过滤条件`（标签后接文本）、`#outer input`（id 里带组合符）这类写法在闭集里是**合法裸词**，零命中时把它点出来并给可抄的改法；判定 `hint.ts` 的 `hintShapeProblem`，**只陈述不改写、不新增停因** |
+| `shape_problem` | **形状可疑**时的独立判别（只在可疑形态出现）：`{kind:"tag-plus-text"\|"role-word-plus-text"\|"selector-syntax", reason, suggestion}`——`button 搜索`（角色词后接文本）、`div 筛选 排序 时间 全部条件`（标签后接文本）、`#outer input`（id 里带组合符）这类写法在闭集里是**合法裸词**，零命中时把它点出来并给可抄的改法；判定 `hint.ts` 的 `hintShapeProblem`，**只陈述不改写、不新增停因** |
 
 - **不污染歧义回显**：`candidates` 用 `hintCandidates(..., { diag:false })` 的 quiet 读法——那次
   查询**不写** B1 弱档旁路模块态，task-34 的 `ambiguous`/`matched_others` 回显仍是本条 target

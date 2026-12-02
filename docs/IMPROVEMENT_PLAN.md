@@ -353,7 +353,7 @@ touch-count 只作**方向性参考**：真实判据是「同一语义实现份�
 | W3-1（P0 0.2） | 修 4 处已实测不一致；`.env.example` 与 CONFIG_REFERENCE 键表由 schema 生成（含键数自动计算）；`config:docs:check` 三向键集校验 | `npm run check` + 新门禁 |
 | W3-2（P1 1.1） | 建 `tuning.ts`，收拢 11 个概念；不建通用字面量 gate；仅对这 11 个 token 做「tuning 外出现即 warn」 | `typecheck` + 11 概念单源断言 |
 | W3-3（P1 1.2） | typed getter + **全量白名单**：先列 33 处/19 变量/10 文件的例外（平台变量 PATH/NO_COLOR/LOCALAPPDATA/VITEST/GITHUB_SHA、`{{env:}}` 占位符、legacy LAYA_\*/OPENAI_* 审计点、bridge 进程环境、`process.env[...]` 动态读取）；收编 `AMBERFLOW_RESCUE_SHADOW`、`AMBERFLOW_BROWSER_CHANNEL` 或登记例外；bridge `DECISION_ENV` 镜像改共享 contract | `env-literal-gate`=0（白名单外） |
-| W3-4（P1–P2） | 站点/业务知识出引擎：`datasource.ts` 航班字段、`report-view.ts` 默认 `price` 改配置/字段映射；恢复「引擎无站点知识」扫词门禁（用现有 datasource.ts:7 声明的口径，必要时修正该注释） | 扫词 gate=0 |
+| W3-4（P1–P2） | 站点/业务知识出引擎：`datasource.ts` 条目字段、`report-view.ts` 默认 `price` 改配置/字段映射；恢复「引擎无站点知识」扫词门禁（用现有 datasource.ts:7 声明的口径，必要时修正该注释） | 扫词 gate=0 |
 | W3-5（降级/不做） | 帮助文案从 schema 渲染、`ACT_POOL_CAP` 默认补齐等小项并入 1.1；无独立批次 | 快照/示例一致 |
 
 ### 4.4 W4 提示词单源与预算
@@ -906,7 +906,7 @@ interface PromptSpec {
 | F5 `validatePack` 拆段 | W1-b（P1，保顺序/文案） |
 | C4 typed getter | W3-3（P1，全量白名单） |
 | C3 合并语义单源剩余 | W3-2/W3-3 |
-| F7 datasource 剩余（航班字面量） | W3-4（P1–P2） |
+| F7 datasource 剩余（条目字面量） | W3-4（P1–P2） |
 | L2/L3 分层收敛 | W5-3（降级：契约下沉 + 例外收缩） |
 | BACKLOG #2（候选契约）/ #3（窗口递增） | 先决策，W5-3 只消费候选契约；不另造 TargetResolutionPort |
 | BACKLOG #4（RunCtx/evidence collector/九阶段） | W1-c 的唯一实施依据（2.0 前置） |

@@ -95,7 +95,7 @@ export function affordanceRule(
       continue;
     }
     const labWords = e.label.toLowerCase().split(/\s+/);
-    // multi-word labels ("Apply coupon") are also one matchable phrase
+    // multi-word labels ("Apply filter") are also one matchable phrase
     const labPhrases = new Set(labWords);
     for (let i = 0; i + 1 < labWords.length; i++) labPhrases.add(`${labWords[i]} ${labWords[i + 1]}`);
     if ([...toks].some((t) => labPhrases.has(t))) {
@@ -274,8 +274,8 @@ function boundaryHit(label: string, token: string): boolean {
 
 /* ---- 弱档命中的**旁路**诊断（不改任何公开签名与选择语义） ----
  * bare 与 attrSubstr 的弱档胜出（词前缀/词包含/loose 子串）是"误点容器/同缀元素"的高发
- * 形状——实测现场：裸词"价格"前缀命中 label="价格评分时间所有过滤条件…" 的整块结果容器
- * （class Vo5ZAe），reason 只有 step_timeout，靠人工比对 URL 才定位。这里在解析时把
+ * 形状——实测：裸词前缀命中 label 是一整串筛选文案的结果容器，reason 只有
+ * step_timeout，靠人工比对 URL 才定位。这里在解析时把
  * 全部撞词候选记进模块态，执行器在自己的解析调用后 take 走、写成 step warning
  * matched_others。返回值/sink/选择语义逐字节不变；hintMatchImpl 是纯同步函数，
  * "最后写入者 = 最后一次解析"，执行器配 hint 相等性校验消费，无陈旧风险。 */
@@ -422,7 +422,7 @@ function hintMatchImpl(
   /**
    * F82/F83 评审收口（P0）：**行锚声明 = 多候选零动作**。行身份是"哪一行"，不是可互换的
    * 重复元素——同签名合并（`firstIfSame`）在这里恰恰是错的：11 个同文案 "Add to basket"
-   * 按钮签名相同，但点错行就是买错商品。所以声明了 `in-row:` 或 `row-index:` 时，限定后
+   * 按钮签名相同，但点错行就是选错对象。所以声明了 `in-row:` 或 `row-index:` 时，限定后
    * 候选 >1 一律判**歧义**（返回 null，`sink.refs` 保留全部候选供 `target_ambiguous` 证据
    * 与 `skipped_actions`），绝不取首行、绝不交给 `firstIfSame` 合并。未声明行锚 =
    * `firstIfSame` 既有语义逐字节不变（bbc 两条相同 /news 链接那类"任选其一等价"不受影响）。
@@ -571,7 +571,7 @@ function hintMatchImpl(
       // F82/F83 收口：行锚声明下多候选 = 零动作（同 emit 的 decide 口径）。
       const decided = decide(refs);
       // 弱档（词前缀 t=3 / 词包含 t=4）胜出 = 容器撞车/同缀误中的高发形状（实测：
-      // 裸词"价格"前缀命中整块结果容器 div.Vo5ZAe）。记录不改返回值/选择语义。
+      // 裸词前缀命中整块结果容器）。记录不改返回值/选择语义。
       if (recordDiag) {
         lastHintOthersDiag = {
           hint, kind: "bare", tier: t, suspicious: t >= 3, decided,
@@ -652,7 +652,7 @@ export function hintCandidates(
  *
  * F84 批 3（deny-list 可配化）：第 5 档词元护栏（tokenOk）的**放行词元表**可由调用方注入
  * ——`opts.tokenAllow`（小写折叠比较；缺省 undefined = 既有护栏行为逐字节不变）。目的：
- * SKU 恰似数字被价格/时段 deny 模式误杀时的外科调优出口（deny 追加不解决误杀，放行才
+ * 纯数字标号被数值/时段 deny 模式误杀时的外科调优出口（deny 追加不解决误杀，放行才
  * 解决——按语义命名 `tokenAllow` 不按"deny-list"代号，实施记录报备）。结构约束（非空/
  * 禁 `>`/≤40 字符）不受放行表影响（词法卫生不退让）。
  */
@@ -750,7 +750,7 @@ export function suggestHints(
     // F82 第 5 档（in-row 建议闭环）：within 全部落空后，从 `row_texts` 逐行取词元生成
     // `<label> in-row:<token>`——同一个 push → hintMatch 自证（恰好唯一命中才保留），命中
     // 即停。词元启发式是**生成期护栏**（R4）：优先"类标识符"词元（字母+数字混合，如
-    // `sc7960`、`order-1042`），跳过纯价格/货币/百分比词元与时段词元——带 unstable 警告的
+    // `t-1042`、`t-2048`），跳过纯价格/货币/百分比词元与时段词元——带 unstable 警告的
     // 候选是半成品承诺，作者会照抄且警告没人读，宁可不产出交回人（不产 unstable 标记机制）。
     // 无 row_texts（非重复组）时此档天然不产出（fail-closed 与匹配面同一对称）。
     // F84 批 3（deny-list 可配化）：opts.tokenAllow 在场的词元**跳过价格/时段 deny 模式**

@@ -23,13 +23,13 @@
         },
         {
           "attempts": 1,
-          "desc": "点击航空公司筛选",
+          "desc": "点击分组筛选",
           "signal": {
-            "css_exists": "#filter_item_airline.active"
+            "css_exists": "#filter_item_group.active"
           },
           "start_url": "<LOCAL>/filter-bar.html",
           "status": "done",
-          "target_hint": "#filter_item_airline"
+          "target_hint": "#filter_item_group"
         },
         {
           "attempts": 1,
@@ -54,7 +54,7 @@
         "conf": 1,
         "confirmed": false,
         "decision_kind": "rule",
-        "desc": "click li \"航空公司\"",
+        "desc": "click li \"分组\"",
         "executed": true,
         "how": "clicked",
         "inert": false,

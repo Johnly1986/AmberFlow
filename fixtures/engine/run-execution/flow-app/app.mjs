@@ -11,11 +11,11 @@
 export const meta = (kit) => ({
   id: "run-execution-flow",
   label: "runExecution lane · flow",
-  goal: "到达筛选页，点击航空公司筛选并验收 active 状态",
+  goal: "到达筛选页，点击分组筛选并验收 active 状态",
   hosts: ["127.0.0.1"],
   slots: { entry: "" },
   invariants: [
-    { id: "filter-active", desc: "筛选已选中", signal: kit.judge.exists("#filter_item_airline.active") },
+    { id: "filter-active", desc: "筛选已选中", signal: kit.judge.exists("#filter_item_group.active") },
   ],
 });
 
@@ -23,13 +23,13 @@ export async function flow(ctx) {
   const arrived = await ctx.arrive(ctx.slots.entry, {
     id: "arrive-entry",
     desc: "到达夹具筛选页",
-    done: ctx.judge.exists("#filter_item_airline"),
+    done: ctx.judge.exists("#filter_item_group"),
   });
   if (!arrived.ok) ctx.fail(arrived.stopCode ?? "arrive_failed", arrived.reason);
-  const stepped = await ctx.step("点击航空公司筛选", {
-    id: "filter-airline",
-    act: ctx.hint("#filter_item_airline"),
-    done: ctx.judge.exists("#filter_item_airline.active"),
+  const stepped = await ctx.step("点击分组筛选", {
+    id: "filter-group",
+    act: ctx.hint("#filter_item_group"),
+    done: ctx.judge.exists("#filter_item_group.active"),
   });
   if (!stepped.ok) ctx.fail(stepped.stopCode ?? "step_failed", stepped.reason);
   await ctx.done();

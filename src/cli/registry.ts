@@ -59,7 +59,7 @@ ${OVERVIEW_TEXT}
 
 示例：
   amber test --tier smoke
-  amber run --goal "把商品加入购物车" --url https://shop.example.com/p/1
+  amber run --goal "把条目加入清单" --url https://shop.example.com/p/1
   amber record https://shop.example.com --name add-to-cart
   amber doctor
 
@@ -87,7 +87,7 @@ export const COMMANDS: readonly CommandSpec[] = [
 amber run --plan [文件] [选项]
 amber run --goal "<目标>" --url <页面> [--save-plan <文件>] [选项]`,
     examples: [
-      'amber run --goal "把无线鼠标加入购物车" --url https://shop.example.com/p/1',
+      'amber run --goal "把条目加入清单" --url https://shop.example.com/p/1',
     ],
     flags: [
       "--headful / --headless    显示 / 不显示浏览器窗口（run 默认 headless）",
@@ -132,7 +132,7 @@ amber run --goal "<目标>" --url <页面> [--save-plan <文件>] [选项]`,
     usage: "amber record [页面] [选项]",
     examples: [
       "amber record https://shop.example.com --name add-to-cart",
-      'amber record --cdp ws://127.0.0.1:9222 --goal "把商品加入购物车"',
+      'amber record --cdp ws://127.0.0.1:9222 --goal "把条目加入清单"',
       "amber record https://shop.example.com --script ./demo-actions.json --yes --json",
     ],
     flags: [
@@ -168,8 +168,8 @@ amber plan check [--plan <文件>] [--probe]
 amber plan reset [--plan <文件>]
 amber plan run [--plan <文件>] [--reset] [--confirm allow|ask|deny] [--escalate]`,
     examples: [
-      'amber plan new "把商品加入购物车" --url https://shop.example.com/p/1',
-      'amber plan add "打开购物车" --signal url_contains=cart.html --target "#cart-link"',
+      'amber plan new "把条目加入清单" --url https://shop.example.com/p/1',
+      'amber plan add "打开清单" --signal url_contains=cart.html --target "#cart-link"',
       "amber plan check",
     ],
     flags: [
@@ -207,7 +207,7 @@ amber apps path <应用> [--json]
 amber apps remove <应用> [--yes] [--force]`,
     examples: ["amber apps list", "amber apps check $AMBERFLOW_HOME/apps/my-app/app.mjs",
       "amber apps explain $AMBERFLOW_HOME/apps/my-app/app.mjs",
-      "amber apps new my-app --url https://shop.example.com/ --goal \"把商品加入购物车\""],
+      "amber apps new my-app --url https://shop.example.com/ --goal \"把条目加入清单\""],
     flags: [
       "--goal <一句话>            apps new 的目标",
       "--host HOST                apps new 的允许主机；可重复（缺省从 --url 推断）",
@@ -239,7 +239,7 @@ amber apps remove <应用> [--yes] [--force]`,
     examples: [
       "amber inspect --url https://books.toscrape.com/ --json",
       'amber inspect --url https://quotes.toscrape.com/login --text',
-      'amber inspect --url https://books.toscrape.com/ --probe h1 --probe .price_color --json',
+      'amber inspect --url https://example.com/ --probe h1 --json',
     ],
     flags: [
       "--url <URL>               必填；只接受 http(s)",

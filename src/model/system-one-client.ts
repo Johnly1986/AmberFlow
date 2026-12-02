@@ -17,11 +17,20 @@ import type {
   ChoiceOutcome, ChoiceRequest, ClosedSetChoice, ClosedSetRequest, DecisionProvider, ProviderCapabilities,
 } from "./decision-provider.ts";
 import { DECISION_REQUEST_TIMEOUT_MS } from "../support/tuning.ts";
+import { appendDecisionLog } from "../support/decision-log.ts";
 import { ariaInteractiveLines, criteriaView } from "../engine/extraction.ts";
+import { RESERVED_NOTE_KEYS } from "../engine/decision-request.ts";
+
+/**
+ * 弃权保留槽位：不是池内 ref（池里永远不会出现这个键），只用于让打分头表达"都不行"。
+ * instructions 早就允许 `answer none`，但概率只在 criteria 上归一——没有槽位就只能硬选一个。
+ */
+export const DECISION_ABSTAIN_REF = "<none>";
+/** 弃权行的模型可见文本（中性、不含站点词）。 */
+export const DECISION_ABSTAIN_HINT = "以上都不能推进目标（弃权）";
 
 /** SystemOne 的一个答案（choice/noul/score 共用一个形状，字段按类型出现）。 */
-export interface SystemOneAnswer {
-  type?: "choice" | "noul" | "score";
+export interface SystemOneAnswer {  type?: "choice" | "noul" | "score";
   choice?: string;
   noul?: number;
   score?: number;
@@ -157,7 +166,33 @@ async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
   } catch {
     criteria = Object.fromEntries(refs.map((r) => [r, String(req.elems[r]?.["label"] ?? r)]));
   }
+  // L1 候选事实（引擎已按预算裁剪）：渲染进候选行尾——只在这里落地，criteriaView 保持
+  // 单一职责（候选身份与注记），不因新档位改变既有渲染签名。
+  if (req.facts !== undefined && req.facts !== null) {
+    for (const [ref, fact] of Object.entries(req.facts)) {
+      const base = criteria[ref];
+      if (base !== undefined && fact !== "") criteria[ref] = `${base} ${fact}`;
+    }
+  }
+  // 弃权槽位：instructions 允许 "answer none"，但打分头只在 criteria 上归一——没有槽位，
+  // 模型在"这些都不行"时也只能给某个候选分概率（实测已达成页/死路上全线乱选）。
+  // 追加一条保留行（不是池内元素）：答复映射回 abstained，引擎侧仍按"没拿到选择"处理。
+  criteria[DECISION_ABSTAIN_REF] = DECISION_ABSTAIN_HINT;
+  // 注记按 ref 落地，而 ref 是**位置键**（每次抽取重编号、且可能被聚合容器过滤掉）：指不到
+  // 本次候选的注记一律不带上 wire——一行"已试 N 次"落在不存在的元素上只会被模型当成某行的证据。
+  // `site_facts` 是页面级事实，不受位置键影响，原样保留。
+  let wireNotes = req.notes;
+  if (wireNotes !== null && wireNotes !== undefined) {
+    const kept: Record<string, string> = {};
+    for (const [key, note] of Object.entries(wireNotes)) {
+      if (RESERVED_NOTE_KEYS.has(key) || criteria[key] !== undefined) kept[key] = note;
+    }
+    wireNotes = Object.keys(kept).length === 0 ? null : kept;
+  }
   const state = p.stateBuilder ? await p.stateBuilder(req) : { goal: req.goal };
+  // 决策元信息：让模型知道这一问有多少个**真实候选**（47 个选项与 3 个选项不是一个难度，
+  // 旧题面两者长得一样）。只报规模，不携带引擎内部状态；`<none>` 不计入。
+  state["decision"] = { options: refs.length };
   // S5b：结构化状态摘要挂在 state 包内的可选键上（不并入正文、不改 questions、不发明协议字段）。
   // 只有 profile 声明 stateDigest 才会走到这里；执行器端已按能力过滤，双保险。
   if (req.state_digest !== undefined && p.stateDigest === true) {
@@ -166,11 +201,11 @@ async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
   // notes 通用上 wire：普通负面注记（已试/无变化）与 L4 site-facts 都经这里挂到不透明
   // state；旧服务忽略未知键即向后兼容（与 state_digest 同一条先例）。空对象/缺省 = 不出现
   // 键（请求体形状不变）；此前只在含 `site_facts` 时挂载，普通负面注记被静默丢弃。
-  if (req.notes !== null && req.notes !== undefined && Object.keys(req.notes).length > 0) {
-    state["notes"] = req.notes;
+  if (wireNotes !== null && wireNotes !== undefined && Object.keys(wireNotes).length > 0) {
+    state["notes"] = wireNotes;
   }
   return {
-    asked: refs,
+    asked: [...refs, DECISION_ABSTAIN_REF],
     body: {
       ...p.extraBody(),
       state,
@@ -194,6 +229,8 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
   async function ask(body: object): Promise<SystemOneReply> {
     const url = p.resolveEndpoint();
     if (!url) throw new Error(`${p.label} 缺端点：${p.endpointHint}`);
+    // 调试旁路：`AMBERFLOW_DECISION_LOG` 在场才落盘（请求体是模型实际收到的全量上下文）。
+    appendDecisionLog("request", { provider: p.name, url, body });
     // 认证在 fetch 之前解析：缺 key 时不该去敲门（测试据此断言"根本没发请求"）。
     const auth = p.resolveAuth?.();
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -212,6 +249,13 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
     const raw = await res.text().catch(() => "");
     let json: SystemOneReply | null = null;
     try { json = raw === "" ? null : (JSON.parse(raw) as SystemOneReply); } catch { /* 非 JSON：走下方透传 */ }
+    appendDecisionLog("response", {
+      provider: p.name, url, status: res.status,
+      answers: json?.answers ?? null,
+      usage: json?.usage ?? null,
+      latency_ms: json?.latency_ms ?? null,
+      ...(json === null ? { raw_tail: raw.trim().slice(0, 500) } : {}),
+    });
     if (!res.ok) throw new Error(`${p.label} 返回 ${res.status}：${systemOneErrorText(json ?? {}, res.status, raw)}`);
     if (json === null) {
       throw new Error(`${p.label} 返回 ${res.status}，但响应体不是 JSON：${raw.trim().slice(0, 200) || "（空 body）"}`);
@@ -245,7 +289,8 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
       const sorted = Object.values(probs).sort((x, y) => y - x);
       // 显式弃权：模型按 instructions 回答 `none`（池外值，永远不会是一个合法 ref）。
       // 与"答复在池外被判无效"区别开——后者是引擎侧的校验结果，前者是模型侧的判断。
-      const saidNone = typeof a.choice === "string" && a.choice.trim().toLowerCase() === "none";
+      const saidNone = typeof a.choice === "string"
+        && (a.choice.trim().toLowerCase() === "none" || a.choice.trim() === DECISION_ABSTAIN_REF);
       const chosen = !saidNone && a.choice
         && (!p.validateChoiceInPool || built.asked.includes(a.choice)) ? a.choice : null;
       return {

@@ -20,13 +20,13 @@
 > "目标必须能通过稳定句柄（id / data-test / 唯一 class / role / aria-label）从元素池唯一解析出来，
 > 这本身就是错误的契约——**子元素一定不可能仅凭借自身信息定位**。"
 
-即：hint 契约必须允许**关系型定位**。列表/表格场景里，行的唯一可靠身份是**内容**（航班号、订单号、
-商品名），不是结构（id）——现有两类关系锚全部押在结构身份上（within=祖先 id、frame=帧 origin），
+即：hint 契约必须允许**关系型定位**。列表/表格场景里，行的唯一可靠身份是**内容**（行标识、编号、
+条目名），不是结构（id）——现有两类关系锚全部押在结构身份上（within=祖先 id、frame=帧 origin），
 内容身份没有通路。
 
-### 1.2 实测证据（2026-11-16 携程机票列表走查，全部有池内数据）
+### 1.2 实测证据（2026-11-16 某 OTA 站点行程列表走查，全部有池内数据）
 
-列表 15 个航班卡片各有"订票"按钮：class=`btn btn-book`、无 id/data-test/aria-label、label 全同。
+列表 15 个条目卡片各有"查看"按钮：class=`btn btn-book`、无 id/data-test/aria-label、label 全同。
 
 | # | 通路 | 结果 | 证据 |
 |---|---|---|---|
@@ -44,7 +44,7 @@
 
 1. 爬升窗口 ≤3 行、从直接父容器起——价格/舱位行先挤满窗口；
 2. 挑选规则"跨池唯一者优先"——价格每行必唯一，永远赢过身份行；
-3. 行过滤剔除纯数字行（`/^[£€$\d.,x%*\s]+$/`）与无字母行——**纯数字订单号被剔，电商/订单场景致命**。
+3. 行过滤剔除纯数字行（`/^[£€$\d.,x%*\s]+$/`）与无字母行——**纯数字编号被剔，长编号场景致命**。
 
 ## 2. 目标 / 非目标
 
@@ -79,7 +79,7 @@
   **匹配面**做（§3.3），不进 parseHint；
 - 示例：
   ```
-  订票 in-row:sc7960
+  查看 in-row:t-1042
   button[near~add] in-row:order-1042 within:#modal
   删除 in-row:1042 frame:https://shop.example.com
   ```
@@ -123,7 +123,7 @@
   容器持有 >1 个同文案交互控件即停 = 行边界），但两个累加器独立：
   - `out`（near）：累加序、行过滤（纯数字/无字母剔除）、3 行窗口**逐字符不动**；
   - `rows`（row_texts）：**独立行过滤（row 视图）**——现行过滤 **OR 连续数字 ≥5 位**（救援纯数字
-    订单号 20240101；时刻 "20:20"、短价格段维持剔除）；泄漏的长数字/价格行无害——价格词元由
+    标号 20240101；时刻 "20:20"、短价格段维持剔除）；泄漏的长数字/价格行无害——价格词元由
     生成期硬拒兜底（§3.6），匹配面不挑词；窗口 6 行；
   - NEAR_JS break 条件取**并集** `(out.length>=3 && rows.length>=6)`——新循环永不早于旧条件退出、
     out 累加序前缀稳定 ⇒ `near = out.slice(0,3)` **逐字节相等可证**（结构性证明；near pick 消费面
@@ -153,8 +153,8 @@
 - 现有顺序：身份（data-test/id/name/href）→ 唯一 label → frame → within 链生长。追加**第 5 档**：
   within 全部落空后，从 `row_texts` 逐行取词元生成 `<label> in-row:<token>`，逐个走同一个
   push → hintMatch 自证（恰好唯一命中才保留），命中即停；`out.slice(0,4)` cap 不动
-  （R-10：链候选与 frame 候选互不挤占的顺序纪律不变；携程场景 within 恒空故 in-row 拿得到槽位）；
-- 词元启发式（**生成期护栏**）：优先"类标识符"词元（字母+数字混合，如 `sc7960`、`order-1042`）；
+  （R-10：链候选与 frame 候选互不挤占的顺序纪律不变；某 OTA 站点场景 within 恒空故 in-row 拿得到槽位）；
+- 词元启发式（**生成期护栏**）：优先"类标识符"词元（字母+数字混合，如 `t-1042`、`t-2048`）；
   跳过纯价格/货币/百分比词元（`^[¥$€£\d.,%*\s]+$`）与时段词元（`^\d{1,2}:\d{2}$`）。
   **理由（产品裁决）**：带 unstable 警告的候选是半成品承诺，作者会照抄且警告没人读——宁可不产出交回人。
   不做 unstable 标记机制（hint_candidates 本来只承诺当页自证唯一，APP_SCRIPT_AUTHORING.md:270）；
@@ -178,7 +178,7 @@
   dup 键函数（tag+label，与宿主 addNearContext 同口径）收进共享 helper 单一出处，防页内计数与
   宿主 map 漂移；
 - `observe.ts` `syntheticElem` 透传 row_texts（observe.ts:183 anchor_ids 先例）→ suggestHints 在
-  observe 自证池自动闭环；observe 准入=suggestHints 非空（observe.ts:283-292），不采集则 ctrip 类
+  observe 自证池自动闭环；observe 准入=suggestHints 非空（observe.ts:283-292），不采集则该类站点
   页面按钮在 inspect 仍不可准入——半链上线会重演 frame: 教训（F70 数据面全链一次到位）；
 - `whyNotAdmitted`（observe.ts:212-215）**同批改写**：追加指向 in-row 的可行动指引 + observe 面边界
   声明——旧文案"add id/name/data-test"在无 id 页面是主动误导（架构硬条件）；
@@ -272,18 +272,18 @@ hint）、`hint_token_allow` 下传到记忆生成面、桥 ElementView 透传 r
    test:validate）——本仓无 *.test.ts，此为唯一 PR 门禁；
 2. 离线纯函数断言（一次性证据脚本/工具语料）：in-row × 六形状 × fail-closed（无 row_texts 恒不命中）
    × 三尾缀组合与次序无关 × 整组回退（双 in-row / 含 ">" / 空 / >40 / 属性值内伪尾缀）×
-   全角落空断言（fail-closed 正向证明）× bare 限定后空不跨档 × 纯数字订单号行可命中；
+   全角落空断言（fail-closed 正向证明）× bare 限定后空不跨档 × 纯数字编号行可命中；
 3. near 对拍：固定 DOM 语料双累加器断言 + smoke/core 真站前后跑，traces 中 near 值 diff = 空；
    golden 三件全等：hintMatch/hintCandidates/suggestHints 旧四档输出、Elem.near 全量、
    无 dup 页 observe JSON；
 4. 实站回归（`npm run test`）：core 增一条"重复按钮网格 + `<label> in-row:<token>` 声明 hint +
    结束态不变量"；probe 增一条"token 页面缺失 ⇒ target_not_found"（fail-closed 正向证明）；
-   `probe/ctrip-flights` 扩 in-row 用例（命中正确卡的 DOM 证据断言航班号；撞多行 target_ambiguous
+   真站 probe 用例（`online/cases/probe/`）扩 in-row 用例（命中正确卡的 DOM 证据断言行标识；撞多行 target_ambiguous
    按行分组证据；inspect/observe 产出 in-row 候选且 admitted=true）；均不绕风控、证据出仓库；
 5. 用户故事级验收（产品）：
-   - **US1 携程**：inspect 候选含自证唯一的 `订票 in-row:sc7960`；run 3/3 命中对应行 +
+   - **US1 某 OTA 站点**：inspect 候选含自证唯一的 `查看 in-row:t-1042`；run 3/3 命中对应行 +
      rules-only 消融通过 + 零 on_ambiguous/ambiguity 停；
-   - **US2 购物车**：多行同名"删除"，指定行删除、其余行 done 负向断言原样、token 撞两行时
+   - **US2 清单**：多行同名"删除"，指定行删除、其余行 done 负向断言原样、token 撞两行时
      零动作否定用例通过；
    - **US3 落空一次改对**：漂移 token 失败 reason 列真实行词元、无模型回退、单点改后重跑
      verified=true。
@@ -303,7 +303,7 @@ hint）、`hint_token_allow` 下传到记忆生成面、桥 ElementView 透传 r
 8. 全角/NFKC 归一：fail-closed 放行（§3.3 仲裁），等实站案例再议；
 9. FW8/DRF/F64/A3 声明行锚的恢复路径——**已收口**（本次 review：四面统一 fail-closed、不参与
    恢复，落空 = `target_not_found` + 行锚证据）；池外行锚恢复（Phase 2）仍不做；
-10. OBSERVE_JS 大重复网格（100+ 同文按钮）时延需 ctrip 实测一次；超标则 observe 侧爬升帽降 4 层
+10. OBSERVE_JS 大重复网格（100+ 同文按钮）时延需真站实测一次；超标则 observe 侧爬升帽降 4 层
     （与 run 面 8 层不同帽需写入契约）；
 11. 多 token 组合行锚（`in-row:a>b`）：单尾缀已覆盖实测案例（`>` 已在词法保留），等真实案例再议。
 
@@ -315,7 +315,7 @@ hint）、`hint_token_allow` 下传到记忆生成面、桥 ElementView 透传 r
   文档结构清单；US1-3。
 - **架构裁决一（b13f715f）**：批准 R 方案为第三尾缀（三角补全定位契约）；双累加器 + break 并集的
   near 逐字节结构性证明；回捞行补 row_texts 必须同批且命中收集期设门（封顶 120）；row_texts 独立
-  宽松行过滤（纯数字订单号必须可锚）；不进模型面（guard+解构双写）；建议 2d observe Phase 2 附
+  宽松行过滤（纯数字编号必须可锚）；不进模型面（guard+解构双写）；建议 2d observe Phase 2 附
   whyNotAdmitted 硬条件；风险表 R1-R8。
 - **架构裁决二（e42c3e1d，独立重派复核）**：确认 R 方案与三正交维度定位（含 pool-view.ts:31 extras
   白名单佐证 near 是唯一进模型面的行文本）；observe 同批**论证 Phase 2 不成立**（半链重演 frame: 教训、
@@ -328,7 +328,7 @@ hint）、`hint_token_allow` 下传到记忆生成面、桥 ElementView 透传 r
     降级预案（1a/1b 同条目两步、不可跨迭代）作为时延超阈值时的退出通道；
   - NFKC：两轮架构正面冲突 → **采纳第二轮（仅小写折叠 + 全角 fail-closed）**，理由：两面归一是
     新漂移面，照抄词元消除全角需求，与 within/frame 归一口径一致；
-  - 行过滤：采用架构二的"现行过滤 OR 连续数字≥5 位"（最小 delta 救援订单号场景），架构一的
+  - 行过滤：采用架构二的"现行过滤 OR 连续数字≥5 位"（最小 delta 救援编号场景），架构一的
     全宽松版降为备选（若实站出现被剔的有效行再放宽）；
   - 其余全部收敛，无未决分歧。
 
@@ -358,8 +358,8 @@ hint）、`hint_token_allow` 下传到记忆生成面、桥 ElementView 透传 r
 
 **未落地项与降级结论**：
 
-- §7.4 的 ctrip 断言（"命中正确卡时断言航班号 / 撞多行按行分组证据"）**未实现**，只保留
-  observe/run 观察；ctrip probe 用例按真实可达面观测，不作本批验收硬门（降级为观察项）。
+- §7.4 的真站断言（"命中正确卡时断言行标识 / 撞多行按行分组证据"）**未实现**，只保留
+  observe/run 观察；该 probe 用例按真实可达面观测，不作本批验收硬门（降级为观察项）。
 - 规划面可达面矩阵**已由 `a1dd95f` 接线**（规划链停因点复用 `frameHintFailureEvidence`
   单点证据，stopCode 不变、无行锚声明时 reason 逐字节不变）——本方案与 ROW_INDEX 方案里
   历史"规划面不保证/属后续项"的表述统一为**已收口（a1dd95f）**，证据单点
