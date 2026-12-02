@@ -77,6 +77,10 @@ export const ENV_ONLY_KEYS = [
     key: "AMBERFLOW_DECISION_LADDER",
     description: "选择段执行臂 A/B 对照（仅 phase = 对照臂）；实验/lane 开关，不在配置面",
   },
+  {
+    key: "AMBERFLOW_BROWSER_PROXY",
+    description: "浏览器出网代理（http://host:port）；部署/CI 的机器级覆盖（Playwright 缺省直连），不在配置面",
+  },
 ] as const;
 
 for (const spec of ENV_ONLY_KEYS) {

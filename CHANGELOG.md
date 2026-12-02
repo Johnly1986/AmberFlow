@@ -12,6 +12,8 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 
 ### 变更
 
+- 浏览器出网代理 `AMBERFLOW_BROWSER_PROXY`（env-only，部署/CI 级）：Playwright 缺省给 Chromium
+  直连（不读系统/环境代理），要经代理出网必须显式传；空串/未设 = 不设代理（缺省路径逐字节不变）。
 - 页面级**步注记** `last_action`（`DecisionAskPorts.stepNotes` 端口）：把"上一步：点了 X → changed/
   no_change/failed"作为保留注记上 wire，模型才不会把已试过的动作当进展复读；pilot 侧由
   `pilot-step-note.ts` 从驾驶步史生成（挂不到候选行，故不按 ref 落地）。

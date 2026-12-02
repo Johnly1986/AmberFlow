@@ -116,6 +116,16 @@ export function lastBrowserLaunchFacts(): BrowserLaunchFacts | null {
 
 export type BrowserChannel = "chrome" | "headless-shell";
 
+/**
+ * 出网代理（env-only，部署/CI 的机器级覆盖）：Playwright 缺省给 Chromium 直连
+ * （`--proxy-server` 由启动参数决定，**不读**系统/环境代理），所以走代理必须显式传。
+ * 空串/未设 = 不设代理（缺省路径逐字节不变）。
+ */
+export function proxyFromEnv(): { server: string } | null {
+  const v = readString("AMBERFLOW_BROWSER_PROXY").trim();
+  return v === "" ? null : { server: v };
+}
+
 /** env 层通道（未设/未知值 = null——未知值不炸，走缺省链；apps check 面的闭集只管 meta）。 */
 export function channelFromEnv(): BrowserChannel | null {
   const v = readString("AMBERFLOW_BROWSER_CHANNEL");
@@ -135,6 +145,9 @@ export function launchKwargs(
   windowMode: LaunchWindowMode | null = null,
 ): LaunchOptions {
   const kw: LaunchOptions = { headless };
+  // 出网代理：env-only 的部署级覆盖（Playwright 不读系统/环境代理，缺省即直连）。
+  const proxy = proxyFromEnv();
+  if (proxy !== null) kw.proxy = proxy;
   if (typeof process.getuid === "function" && process.getuid() === 0) {
     kw.args = ["--no-sandbox", "--disable-dev-shm-usage"];   // containers
   }
