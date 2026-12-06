@@ -7,7 +7,7 @@
  * 内容与搬移前逐字节一致。
  */
 import type { AppRunResult } from "./app-runner.ts";
-import { REFUSAL_LABELS } from "./app-runner.ts";
+import { REFUSAL_LABELS } from "./app-runner-types.ts";
 import { STOP_ESCALATION_TEXT } from "../engine/planning-playbook.ts";
 
 /**

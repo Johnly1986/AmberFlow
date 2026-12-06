@@ -2,8 +2,8 @@
  * `amber session` 运行时的**契约面**（选项/输出/退出码/小工具函数）。
  *
  * 从 session-runtime.ts 纯搬移（本轮大文件拆分）：类型与纯 helper 独立成模块后，
- * 运行时类、入口（runSession）与证据 helper 共用同一份声明；原文件 re-export，
- * 既有 importer（`src/cli/commands/session.ts` 等）零改动。
+ * 运行时类、入口（runSession）与证据 helper 共用同一份声明面；入口本体在
+ * `session-runtime-entry.ts`，CLI 直接从那里 import（运行时不 re-export 入口，避免反向依赖）。
  */
 import { pilotIntentProblem } from "./pilot-intent.ts";
 import { rowFactsSpecProblem } from "./row-facts-spec.ts";

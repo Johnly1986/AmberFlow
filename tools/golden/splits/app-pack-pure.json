@@ -1,7 +1,7 @@
 {
   "_doc": "纯搬移等价 manifest（tools/split-check.ts）：files→symbols→源码文本 sha256。拆分 PR 只许改 files 路径，hash 必须不变。文件名以 _ 开头的被 --check 跳过。",
   "id": "app-pack-pure",
-  "note": "app-pack 稳定纯区拆分：40 个顶层符号逐字节搬迁（pack-policy 11 / pack-expand 10 / validate-pack 1 / app-pack 保留 18；hash 全部与搬移前一致）。非纯搬移符号（已从 manifest 移除）：substitute（validate-pack 复用它，需加 export 前缀）、validatePack（拆成 8 组子校验以过 150 行函数上限）、isDict（改用 support/pystr.ts 既有单源）；validateSiteBlock 随 validate-pack 搬迁、hash 一致。；W3-4 字段映射配置化：resolveSourceSlots/rowMainValue 有意非纯搬移（移出 price→id→name 业务默认）；P1-1 DRF 缺省翻转：PackPolicy/POLICY_KEYS 的 target_resolution 注释与缺省语义改写（缺省 declared + off opt-out），有意非纯搬移——两符号已按 split-check 文档纪律从 manifest 删除（其余符号恢复原 hash 钉子）；死代码清理：pack-expand 的 placeholders 零引用删除（非纯搬移，符号已从 manifest 移除）；非纯搬移：删除未用绑定/参数（本轮 unused 清理）；符号移出纯搬移清单",
+  "note": "app-pack 稳定纯区拆分：40 个顶层符号逐字节搬迁（pack-policy 11 / pack-expand 10 / validate-pack 1 / app-pack 保留 18；hash 全部与搬移前一致）。非纯搬移符号（已从 manifest 移除）：substitute（validate-pack 复用它，需加 export 前缀）、validatePack（拆成 8 组子校验以过 150 行函数上限）、isDict（改用 support/pystr.ts 既有单源）；validateSiteBlock 随 validate-pack 搬迁、hash 一致。；W3-4 字段映射配置化：resolveSourceSlots/rowMainValue 有意非纯搬移（移出 price→id→name 业务默认）；P1-1 DRF 缺省翻转：PackPolicy/POLICY_KEYS 的 target_resolution 注释与缺省语义改写（缺省 declared + off opt-out），有意非纯搬移——两符号已按 split-check 文档纪律从 manifest 删除（其余符号恢复原 hash 钉子）；死代码清理：pack-expand 的 placeholders 零引用删除（非纯搬移，符号已从 manifest 移除）；非纯搬移：删除未用绑定/参数（本轮 unused 清理）；符号移出纯搬移清单；B2 拆分二次搬迁：SPEC_VERSION/PACK_KEYS/DEVICE_KEYS/appStepKeys（app-pack→pack-schema）与 adapterKind/PLACEHOLDER/RUNTIME_PLACEHOLDERS/stepKind/substitute（pack-expand→pack-schema）逐字节搬移，hash 原样带过（同一 manifest 只改 files 路径）。",
   "files": {
     "src/app/app-pack.ts": {
       "symbols": {
@@ -12,29 +12,33 @@
         "AppPack": "a463f409805cd8d66d9aa94ac3e95a5993e821c8a9d2598ba36e342c4187831d",
         "APPS_DIR": "a1a89478f880a12a4a2eeea6a8f1fc77d643345cfe68af8c3ab728adab570ee9",
         "appScriptFile": "541ce031d6488fd1bc25404fff9412bbe004cd25ec8dfd5935ff50a2360e70ea",
-        "appStepKeys": "b9a4036f61cba2e5be5c7e756f7ef61f1271abc99dab6ca87decd9e20cc3407a",
-        "DEVICE_KEYS": "4d96b40bb3e6f427be8ca432ebcb79b2b49cddc49cca6a6bc6fa9022ef7c7e8d",
         "ExpandedStep": "8ac2cc0f8e089423bb5713d0e3e72cada1fd28a287a037fb51dac899ff1dc5b8",
         "listAppDirs": "d04bb23ea0cd6099b60c7fa27266d2ea08dd71a02d97b01936581ed822ba84cb",
-        "PACK_KEYS": "c41fd148b19f829b09b9fd224933e2bf6dcf6a067d17eeef8ae115d33d7b1028",
         "PackPace": "a67e295f6b5b3962d77835eb69032ed64162896c89036a4881985e4b9ba596d6",
         "PackSite": "01b26f7fd53eadef9e50d86f7f8b6755cf67fd89b12c3e6afa1ec9fe43e4f908",
         "SourceObservation": "f01fa8ed36c6cca9c7201d3d7059348b009788ba152aba4925b81d79c373bab8",
         "SourceSlotBinding": "cc57e0323c05ca3893d483867eab115f16574384f364482293811539d96db4d8",
-        "SPEC_VERSION": "b386fd22ca68c920beb8680c4e0f5a3fa26efe9f49d03ef2ea44741481e4b418",
         "STEP_KEYS": "baa8cabfeebdb64277608fd46446b654d57d9fe36cdfc0e2ae01473af7f925f3"
       }
     },
     "src/app/pack-expand.ts": {
       "symbols": {
-        "adapterKind": "00a90d34c9feadc47233769fe10fff413e000567b526442610427613f94b06a2",
         "ExpandedPack": "31b05e9ba707ccd7dc37562c45bfe22f1f1fcd131324399d9b5706e7b79d0333",
         "expandPack": "16c89246d1007551c0a62f4a103c12908e20f724671a0bf6a1f4fb5cb1688561",
         "expandStep": "a602de3b224c602b889e636ebd9a43908a18ccc2ceee89c29b0226eaef2defd0",
-        "PLACEHOLDER": "d395a9a55ec9604a73048742ea1b0502635b6f810cd2fd414ce8e60e9e6b6881",
         "resolveSourceSlots": "7933c4facef23c681c276d62fd71f6dccbd0e9033914df6f65d57d741ef8b9cf",
-        "rowMainValue": "e0114df34fb203a0b37b31c117b24fec6701c834bf1d82530717bcc3131036d6",
+        "rowMainValue": "e0114df34fb203a0b37b31c117b24fec6701c834bf1d82530717bcc3131036d6"
+      }
+    },
+    "src/app/pack-schema.ts": {
+      "symbols": {
+        "adapterKind": "00a90d34c9feadc47233769fe10fff413e000567b526442610427613f94b06a2",
+        "appStepKeys": "b9a4036f61cba2e5be5c7e756f7ef61f1271abc99dab6ca87decd9e20cc3407a",
+        "DEVICE_KEYS": "4d96b40bb3e6f427be8ca432ebcb79b2b49cddc49cca6a6bc6fa9022ef7c7e8d",
+        "PACK_KEYS": "c41fd148b19f829b09b9fd224933e2bf6dcf6a067d17eeef8ae115d33d7b1028",
+        "PLACEHOLDER": "d395a9a55ec9604a73048742ea1b0502635b6f810cd2fd414ce8e60e9e6b6881",
         "RUNTIME_PLACEHOLDERS": "40e1fcffb6e873eba5d215ab73c800c26861f3725cf0534c8e9fa32031df9426",
+        "SPEC_VERSION": "b386fd22ca68c920beb8680c4e0f5a3fa26efe9f49d03ef2ea44741481e4b418",
         "stepKind": "f8d34affd73f2ef65f31f6e58201a6eeec439e83649d79903add3d4d85bf836e",
         "substitute": "81831a8a018e0ba6ea9e297a2ea93a7024cad515c1c3fc6c03788138413901e3"
       }

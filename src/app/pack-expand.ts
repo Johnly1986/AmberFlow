@@ -11,22 +11,11 @@ import type { Subgoal } from "../engine/plan.ts";
 import { getAppAdapter, listAppAdapterObjects } from "./app-adapters.ts";
 import type { AppPack, ExpandedStep, AppInvariant, SourceObservation } from "./app-pack.ts";
 import { validatePack } from "./validate-pack.ts";
+// 展开/校验共用的纯 helper 已下沉 pack-schema（拆 validate-pack ↔ pack-expand 值环）；
+// 在本模块 re-export 维持既有导出面（app-pack 也照旧从本模块转出这几个名字）。
+import { RUNTIME_PLACEHOLDERS, adapterKind, substitute } from "./pack-schema.ts";
+export { RUNTIME_PLACEHOLDERS, adapterKind, stepKind, substitute } from "./pack-schema.ts";
 
-/**
- * **运行期占位符**：由运行器提供，不属于计划的数据袋（值是"写到哪儿"，不是业务数据）。
- * 目前只有 `{out_dir}`（本次运行的输出目录）——不可逆动作的产物几乎总要落到一个运行期目录里，
- * 写死绝对路径会让应用包换台机器就不可跑。
- */
-export const RUNTIME_PLACEHOLDERS: Readonly<Record<string, string>> = {
-  out_dir: "{out_dir}",
-  /**
-   * G-K：**每次运行唯一**的标识。`{out_dir}` 是跨运行复用的，所以把"跨调用的状态"（重试计数、
-   * 临时锁、一次性令牌）写在 out_dir 里会让**第二次运行的行为与第一次不同**——实测：
-   * `cli-report` 的"前两次失败"在同一条命令第二次执行时第一次尝试就通过了，验收变成了
-   * 不可复现。要跨调用有状态又不想污染运行之间，就用 `{run_id}`。
-   */
-  run_id: "{run_id}",
-};
 
 /** 行里的"主值"的**通用回退**：行内首个非空值（不点名任何业务字段）。 */
 function rowMainValue(row: Record<string, string> | null): string {
@@ -40,27 +29,6 @@ function rowMainValue(row: Record<string, string> | null): string {
 
 /* ------------------------------------------------------------------ 占位符 */
 
-const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
-
-/** 只替换**已声明**的槽位，其余花括号原样保留（工具参数/JSON 里到处是花括号）。 */
-export function substitute(value: unknown, slots: Record<string, unknown>, out: string[]): unknown {
-  if (typeof value === "string") {
-    return value.replace(PLACEHOLDER, (m, k: string) => {
-      if (!(k in slots)) {
-        out.push(`unknown slot placeholder {${k}}`);
-        return m;
-      }
-      return String(slots[k]);
-    });
-  }
-  if (Array.isArray(value)) return value.map((v) => substitute(v, slots, out));
-  if (isDict(value)) {
-    const o: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) o[k] = substitute(v, slots, out);
-    return o;
-  }
-  return value;
-}
 
 /* ------------------------------------------------------------------ 展开 */
 
@@ -85,19 +53,6 @@ export interface ExpandedPack {
  * 这一步属于哪种应用类型：显式 `adapter` 优先；否则按既有推断（有 `source` ⇒ cli，否则 web）。
  * **未知类型不在这里炸**——加载期校验会红并列出已知项；这里只回答"类型名是什么"。
  */
-export function adapterKind(step: Record<string, unknown>): string {
-  const explicit = step["adapter"];
-  if (explicit !== undefined && explicit !== null) return String(explicit).trim().toLowerCase();
-  return step["source"] === undefined ? "web" : "cli";
-}
-
-/**
- * 兼容视图（既有消费者按 `"browser" | "tool"` 读 `ExpandedStep.kind`）。
- * 未知类型返回 "browser"（加载期必红，跑到这里之前就失败了）。
- */
-export function stepKind(step: Record<string, unknown>): "browser" | "tool" {
-  return getAppAdapter(adapterKind(step))?.legacyKind ?? "browser";
-}
 
 /** 展开一步：角色模板 + 内联覆盖 + 槽位替换（两种步型共用）。 */
 function expandStep(

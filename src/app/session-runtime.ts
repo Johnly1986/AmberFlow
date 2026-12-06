@@ -56,7 +56,6 @@ import { actAmbiguity, actPostProblem, ambiguityMode, ambiguityRecord, displayHo
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
 import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
-export { runSession } from "./session-runtime-entry.ts";
 
 export class SessionRuntime {
   readonly runId: string;

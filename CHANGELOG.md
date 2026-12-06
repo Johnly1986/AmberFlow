@@ -4,6 +4,25 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 结构收口（拆 app-runner/session-runtime/app-pack 值环 + 全图 SCC 门禁）
+
+> 高内聚低耦合整改第二批：只搬常量/纯 helper、改 import、删 re-export、补静态门禁，运行行为逐字节不变。
+
+### 变更
+
+- `app-report-view.ts` 的 `REFUSAL_LABELS` 改从 `app-runner-types.ts` 取值；`USAGE` 常量搬到
+  `app-runner-cli.ts`，`app-runner.ts` 保留 `export { USAGE }` 转出（3 节点值环消解）。
+  `app-runner.ts` 直跑守卫改守卫内懒加载 CLI 入口（静态 import 回边归零，行为不变）。
+- `session-runtime.ts` 删除 `runSession` 的 re-export；`src/cli/commands/session.ts` 直接从
+  `session-runtime-entry.ts` import（运行时不反向依赖入口）。
+- 新增叶子 `src/app/pack-schema.ts`：`SPEC_VERSION`/`PACK_KEYS`/`DEVICE_KEYS`/`appStepKeys`
+  与展开/校验共用的纯 helper（`RUNTIME_PLACEHOLDERS`/`substitute`/`adapterKind`/`stepKind`）
+  原样搬入；`app-pack.ts` 改 `export *` 保面，`validate-pack.ts` 直接读叶子（值环消解）。
+  `tools/golden/splits/app-pack-pure.json` 按纯搬移纪律把这些符号的 manifest 条目改挂新叶子
+  （hash 原样不变）。
+- `verify:import-graph` 扩展**全图值 SCC** 断言：SCC 集合 ⊆ 允许清单（仅 engine 唯一执行循环
+  5 节点阶段拆分组），输出 SCC 数量与成员；负向自证（临时注入 app 双文件值环）exit 1。
+
 ## [Unreleased] — 分层收口（断 model→flow 反向边 + import 图门禁）
 
 > 高内聚低耦合整改第一批：只搬函数/改 import/补文档与静态 lane，运行行为逐字节不变。

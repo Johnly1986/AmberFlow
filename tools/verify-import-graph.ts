@@ -60,7 +60,9 @@ interface Edge {
   from: string;
   /** 目标文件（仓库相对）。 */
   to: string;
-  /** 是否含运行期货（`import type`/纯 type 具名/`export type` = false）。 */
+  /** 依赖形态：静态 import / 再导出（`export … from`）/ 动态 import。 */
+  kind: "import" | "export" | "dynamic";
+  /** 是否含运行期绑定（`import type`/纯 type 具名/`export type` = false）。 */
   value: boolean;
 }
 
@@ -125,22 +127,22 @@ function edgesOf(fromAbs: string, rel: string): Edge[] {
   const text = fs.readFileSync(fromAbs, "utf8");
   const sf = ts.createSourceFile(fromAbs, text, ts.ScriptTarget.Latest, true);
   const out: Edge[] = [];
-  const push = (spec: string, value: boolean): void => {
+  const push = (spec: string, value: boolean, kind: Edge["kind"]): void => {
     const to = resolveTarget(fromAbs, spec);
-    if (to !== null) out.push({ from: rel, to, value });
+    if (to !== null) out.push({ from: rel, to, kind, value });
   };
   const visit = (node: TSTypes.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      push(node.moduleSpecifier.text, isValueDependency(node));
+      push(node.moduleSpecifier.text, isValueDependency(node), "import");
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier !== undefined
       && ts.isStringLiteral(node.moduleSpecifier)) {
-      push(node.moduleSpecifier.text, isValueDependency(node));
+      push(node.moduleSpecifier.text, isValueDependency(node), "export");
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)
       && ts.isStringLiteral(node.moduleReference.expression)) {
-      push(node.moduleReference.expression.text, true);
+      push(node.moduleReference.expression.text, true, "import");
     } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword
       && node.arguments.length === 1 && ts.isStringLiteral(node.arguments[0]!)) {
-      push(node.arguments[0]!.text, true);           // 动态 import() = 运行期依赖
+      push(node.arguments[0]!.text, true, "dynamic");  // 动态 import() = 运行期依赖（懒边，不进 SCC）
     }
     ts.forEachChild(node, visit);
   };
@@ -176,6 +178,69 @@ function valueCycles(all: readonly Edge[]): string[][] {
   };
   for (const node of [...adj.keys()].sort()) if ((color.get(node) ?? 0) === 0) dfs(node);
   return cycles;
+}
+
+/**
+ * 允许保留的值 SCC（**仅静态 import 图**；唯一出处 = 本批评审记录，登记进 MAINLINE 前先改文档）。
+ *
+ * 唯一执行循环按阶段拆分（`executor.ts` ↔ `executor-actions/phases-a/phases-c/resolve-b`），
+ * 拆它会动冻结的 `run()` seam（类名 + run() 签名逐字节冻结），故接受为唯一允许组。
+ * 新增 SCC 必须先评估/评审再登记；缩到更小的组时从清单里删掉旧组。
+ */
+const ALLOWED_VALUE_SCCS: ReadonlyArray<readonly string[]> = [
+  [
+    "src/engine/executor.ts",
+    "src/engine/executor-actions.ts",
+    "src/engine/executor-phases-a.ts",
+    "src/engine/executor-phases-c.ts",
+    "src/engine/executor-resolve-b.ts",
+  ],
+];
+
+/**
+ * 全图**值依赖 SCC**（Tarjan）：只取静态 `import` 声明里带运行期绑定的边。
+ *
+ * 为什么不算 `export … from` / 动态 import：再导出是**模块表面别名**（本批 B1/B2 拆的就是
+ * 这种中转；把它算进环会让「保留既有导出面」与「SCC 归零」自相矛盾），动态 import 是懒边、
+ * 不进模块初始化期。两者仍参与上面的分层规则。
+ */
+function valueSccs(all: readonly Edge[]): string[][] {
+  const adj = new Map<string, string[]>();
+  const nodes = new Set<string>();
+  for (const e of all) {
+    if (!(e.kind === "import" && e.value)) continue;
+    nodes.add(e.from); nodes.add(e.to);
+    const list = adj.get(e.from) ?? [];
+    if (!list.includes(e.to)) list.push(e.to);
+    adj.set(e.from, list);
+  }
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const out: string[][] = [];
+  let next = 0;
+  const strong = (v: string): void => {
+    index.set(v, next); low.set(v, next); next += 1;
+    stack.push(v); onStack.add(v);
+    for (const w of (adj.get(v) ?? []).slice().sort()) {
+      if (!index.has(w)) { strong(w); low.set(v, Math.min(low.get(v)!, low.get(w)!)); }
+      else if (onStack.has(w)) low.set(v, Math.min(low.get(v)!, index.get(w)!));
+    }
+    if (low.get(v) === index.get(v)) {
+      const comp: string[] = [];
+      let w: string;
+      do { w = stack.pop()!; onStack.delete(w); comp.push(w); } while (w !== v);
+      if (comp.length > 1) out.push(comp.sort());
+    }
+  };
+  for (const v of [...nodes].sort()) if (!index.has(v)) strong(v);
+  return out.sort((a, b) => a.join("\u0000").localeCompare(b.join("\u0000")));
+}
+
+/** 两个 SCC 是否同一成员集合（与顺序无关）。 */
+function sameScc(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && [...a].sort().every((f, i) => f === [...b].sort()[i]);
 }
 
 function main(): number {
@@ -215,15 +280,27 @@ function main(): number {
     }
   }
 
+  // 4) 全图值 SCC ⊆ 允许清单（唯一执行循环的阶段拆分组）。
+  const sccs = valueSccs(all);
+  for (const scc of sccs) {
+    if (ALLOWED_VALUE_SCCS.some((allowed) => sameScc(scc, allowed))) continue;
+    problems.push(`[scc] ${String(scc.length)} 节点值环不在允许清单：${scc.join(" → ")}`);
+  }
+
   if (problems.length > 0) {
     console.error(`verify-import-graph: FAIL — ${String(problems.length)} 处违规`);
     for (const p of problems) console.error(`  - ${p}`);
     return 1;
   }
   const valueEdges = all.filter((e) => e.value).length;
+  const reportSccs = valueSccs(all);
+  const members = reportSccs.length === 0
+    ? "无"
+    : reportSccs.map((scc) => `{${scc.map((f) => f.replace(/^src\//, "")).join(", ")}}`).join("；");
   console.log(
     `verify-import-graph: OK — ${String(files.length)} 个 src 文件 / ${String(all.length)} 条相对依赖（其中值依赖 ${String(valueEdges)} 条）：`
-    + ` 0 向上 import（§1.2 反向边白名单 engine↔model）、0 个 src/data 值环、0 条 model→flow`,
+    + ` 0 向上 import（§1.2 反向边白名单 engine↔model）、0 个 src/data 值环、0 条 model→flow；`
+    + ` 全图值 SCC ${String(reportSccs.length)} 个（允许清单 engine 5 节点组）=${members}`,
   );
   return 0;
 }

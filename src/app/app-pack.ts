@@ -23,7 +23,7 @@ import { appsSearchPath } from "../support/amberflow-home.ts";
 import { REPO } from "../flow/flow.ts";
 import type { Subgoal } from "../engine/plan.ts";
 import type { SignalSpec } from "../engine/signals.ts";
-import { CLI_STEP_KEYS, SHARED_STEP_KEYS, WEB_STEP_KEYS, listAppAdapterObjects } from "./app-adapters.ts";
+import { CLI_STEP_KEYS, SHARED_STEP_KEYS, WEB_STEP_KEYS } from "./app-adapters.ts";
 import type { ProcessStepDecl } from "./app-adapters.ts";
 import type { PackPolicy } from "./pack-policy.ts";
 /* 实现拆分（导出面与调用点不变）：pack-policy.ts（policy 声明面）、pack-expand.ts（展开）、
@@ -33,18 +33,9 @@ export type { PackPolicy } from "./pack-policy.ts";
 export { RUNTIME_PLACEHOLDERS, adapterKind, stepKind, expandPack, resolveSourceSlots } from "./pack-expand.ts";
 export type { ExpandedPack } from "./pack-expand.ts";
 export { validateSiteBlock, validatePack } from "./validate-pack.ts";
+export * from "./pack-schema.ts";
 
 export const APPS_DIR = path.join(REPO, "apps");
-
-export const SPEC_VERSION = 1;
-
-/** 包级允许的键；未知键在加载期报错（配置写错了要响亮，不静默）。 */
-export const PACK_KEYS = [
-  "spec_version", "id", "label", "goal", "model", "max_subgoals", "hosts",
-  "slots", "required_slots", "secret_slots", "sources", "source_slots", "roles", "journey", "invariants", "notes",
-  "probe", "device", "site",
-  "max_step_visits", "generated_from", "recorded_from", "policy", "pace",
-] as const;
 
 /**
  * **运行节奏声明**（应用配置表里的 `pace` 块）：步与步之间、同一子目标内动作与动作之间的
@@ -109,31 +100,10 @@ export interface SourceObservation {
 }
 
 /**
- * `device` 允许的键（与 `DeviceSpec` 一一对应）。理由是**只有手机版页面存在**的站点：
- * 桌面 UA/视口下 DOM 不同、计划点名的目标不在池里，hint 必然落空。设备是站点知识，所以进声明面；
- * 未知键在加载期报错（写错了要响亮）。
- */
-export const DEVICE_KEYS = [
-  "user_agent", "viewport", "is_mobile", "has_touch", "locale", "timezone", "device_scale_factor",
-] as const;
-
-/**
  * 旅程里一步允许的键。**单一出处** = 共享键 + 各应用支持器的专属键（`src/app/app-adapters.ts`）。
  * 写错类型/写了别的类型的键，加载期就红（"写了没用"不存在）。
  */
 export const STEP_KEYS = [...SHARED_STEP_KEYS, ...WEB_STEP_KEYS, ...CLI_STEP_KEYS, "adjudicate"] as const;
-
-/**
- * **当前已注册适配器的全部步键**（动态）：共享键 + 每个适配器的专属键 + `adjudicate`。
- * 校验用这个而不是 `STEP_KEYS` 常量——注册一个新类型后，它的键立刻成为合法键。
- */
-export function appStepKeys(): string[] {
-  return [...new Set([
-    ...SHARED_STEP_KEYS,
-    ...listAppAdapterObjects().flatMap((a) => [...a.stepKeys]),
-    "adjudicate",
-  ])];
-}
 
 /**
  * 展开后的一步。`adapter` 是**类型抽象**（`web` / `cli` / 将来的 `ssh` / `stdio`…），

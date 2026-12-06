@@ -14,9 +14,9 @@ import { getAppAdapter, listAppAdapterObjects, webStepForPlan } from "./app-adap
 import type { AppAdapter } from "./app-adapters.ts";
 import { loadSource } from "../data/datasource.ts";
 import { extractSlots } from "../engine/extraction.ts";
-import { PACK_KEYS, SPEC_VERSION, appStepKeys, DEVICE_KEYS } from "./app-pack.ts";
+import { PACK_KEYS, SPEC_VERSION, appStepKeys, DEVICE_KEYS } from "./pack-schema.ts";
 import type { AppPack } from "./app-pack.ts";
-import { adapterKind, stepKind, substitute, RUNTIME_PLACEHOLDERS } from "./pack-expand.ts";
+import { adapterKind, stepKind, substitute, RUNTIME_PLACEHOLDERS } from "./pack-schema.ts";
 import { POLICY_KEYS, RISK_ASK_MODES, NAVIGATION_MODES, ACT_HINT_MODES, ACT_HINT_TIER_MODES, TARGET_RESOLUTION_MODES, ATTR_VALUE_MATCH_MODES, BROWSER_CHANNELS, validatePolicyExtras } from "./pack-policy.ts";
 
 type ValidatePackOptions = {

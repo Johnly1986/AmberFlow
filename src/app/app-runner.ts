@@ -60,37 +60,6 @@ import { DatasetStore } from "../engine/dataset.ts";
 // re-export 维持既有导出面不变（session-runtime/main 等调用方零改动）。
 export { appReportMarkdown, appReportHtml } from "./app-report-view.ts";
 
-export const USAGE = `usage: app-runner [--list] [--app ID] [--dry] [--slot k=v ...] [--slot-file FILE] [--out DIR]
-                  [--provider NAME] [--ablate stub|rules-only]
-                  [--conf-floor N] [--no-sources] [--confirm-safe | --confirm-unsafe] [--headful] [--allow-dangerous]
-                  [--tiered-hint] [--trace] [--max-steps N] [--manual-fail-fast] [--rescue | --no-rescue]
-                  [--learn-hints | --hint-memory FILE] [--emit-trace FILE] [--replay FILE] [--quiet]
-
-按 apps/<app>/app.mjs 的 flow(ctx) 跑一条应用：数据腿 → 脚本产生的浏览器/工具步 → 结束状态不变量
-应用只有一种格式：flow 脚本（没有 pack.json / 声明式数据脚本 / 语义模板）。
---ablate       消融臂：stub = 脚本桩，rules-only = 规则档
---conf-floor N 置信度闸门刻度（0<N≤1）：换 provider（score_kind 不同）时全局缺省不再成立，
-               本旗标 = 本次覆盖；meta.policy.conf_floor 可声明；provider 可自报 floor
---tiered-hint  P1 实验开关：hint 档内歧义向模型问更小的问题（默认关 = 行为逐字节不变）
---trace        结果 JSON 带每步执行证据（step_traces）
---max-steps N  本次运行的 ctx.step/arrive 执行预算（调试用；用满后结果 partial，不是跳步）
---walk         A6 调试：单会话走查/取证——ctx.step 的「起点 URL=当前页」重锚（origin+path 同）
-               不再重导航，SPA 状态跨步保留；跨页显式 url 与 open/openPage/arrive 照常。
-               结果带 walk:true；与 --dry 互斥（dry 无浏览器）
---learn-hints  R2 学习环：模型选对的步变成规则（sidecar，永不写进被审计的脚本；authored 恒优先）
-               落点默认 $AMBERFLOW_HOME/hint-memory/<app>.json，--hint-memory FILE 显式指定
---emit-trace F 把本次执行轨迹（app/script/inputs 三个 sha + 逐次 ctx 调用）写成 F
---replay F     按 F 里的轨迹重放（不重新决策；脚本版本或输入槽位不一致直接拒跑）
---today DATE   把"今天"钉成 YYYY-MM-DD：数据腿相对日期表达式（next_week/day_offset/weekday_cn）
-               与 ctx.runtime.today 都用它；空缺 = 系统日期
---slot-file F  从 JSON 对象读槽位（避免明文进 argv/进程列表）；与 --slot 同名时 --slot 优先
-               敏感槽位建议用 meta.secretSlots 声明：产物/报告/stdout 会自动掩码
-
-数据腿的结果按 meta.sources 按需加载（ctx.source(name, { dates? })）；--no-sources 时不跑网络/进程。
-数据腿的日期参数走声明槽位：source JSON 的 default_dates 写 "{slot}"（如 "{dates}"），
-值从 包默认 slots + CLI --slot 解析（单日 / A..B 范围 / next_week）；不许引用 source_slots 产物（环）。
---dry 只跑 dry 调用序列（不开浏览器、不调模型）；--list 列出发现的 flow 应用。`;
-
 /**
  * app-runner 默认产物目录（**调用时**读 env，测试可隔离）。
  * 单源在 support/amberflow-home.ts（cli/run 同用这一个出处）。
@@ -830,9 +799,13 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
 // `amber run` 以子进程直跑本文件（cli/commands/run.ts 的 runEntry("src/app/app-runner.ts")），
 // CLI 解析与装配在 app-runner-cli.ts；这里 re-export main 维持「直跑本文件」的既有契约。
 export { main, runNextHint } from "./app-runner-cli.ts";
-
-import { main as cliMain } from "./app-runner-cli.ts";
+export { USAGE } from "./app-runner-cli.ts";
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exit(await cliMain());
+  // 懒加载 CLI 入口（不在模块顶层 await）：与 app-runner-cli 的静态再导出构成 ESM 环，顶层 await
+  // 会让「直跑本文件」在环上等成 unsettled TLA；用 then 链让本模块先求值完再跑入口。
+  void import("./app-runner-cli.ts")
+    .then(({ main }) => main())
+    .then((code) => process.exit(code))
+    .catch((e: unknown) => { console.error(e); process.exitCode = 1; });
 }
