@@ -7,7 +7,7 @@
     {
       "desc": "打开搜索结果中的 Alan Turing 条目",
       "start_url": "https://en.wikipedia.org/w/index.php?search=Alan+Turing&fulltext=1",
-      "target_hint": "a[href~Alan_Turing]",
+      "target_hint": "a[href~Alan_Turing] row-index:1",
       "signal": { "css_text_contains": ["#firstHeading", "Alan Turing"] },
       "retries": 2
     }

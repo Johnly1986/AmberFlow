@@ -9,6 +9,7 @@ import os from "node:os";
 import {
   BrowserMiddleware, browserSession, type BrowserSession,
 } from "../engine/executor.ts";
+import { startHeadfulDisplay, lastXvfbProblem, type HeadfulDisplayHandle } from "../app/headful-display.ts";
 import { buildMiddleware } from "../app/middleware-factory.ts";
 import { runExecution } from "../engine/run-execution.ts";
 import { TaskPlan } from "../engine/plan.ts";
@@ -154,6 +155,8 @@ async function runOneCase(
   let actionsExecuted = 0;
   // 内核组合根：RunScope（outDir/runId = 用例证据目录）+ 会话租约 + 执行器装配入口 +
   // attempt 账本；用例语义（preflight 分类 / 子目标 / 不变量 / oracle / 证据）留在本适配器。
+  const displayRef: { current: HeadfulDisplayHandle | null } = { current: null };
+  try {
   return await runExecution({
     source: "suite",
     appId: `case-${c.id}`,
@@ -161,7 +164,11 @@ async function runOneCase(
     runId: path.basename(runDir),
     pace: { clock: paceClock, betweenActionsMs: actionDelayMs },
     createSession: opts.sessionFactory
-      ?? (() => browserSession(opts.headless !== false, c.device ?? site.device ?? null)),
+      ?? (async () => {
+        displayRef.current = await startHeadfulDisplay(opts.headless === false);
+        if (displayRef.current === null && lastXvfbProblem() !== null) console.error(`display: xvfb failed — ${lastXvfbProblem()}`);
+        return browserSession(opts.headless !== false, c.device ?? site.device ?? null);
+      }),
   }, async (run) => {
     let pageRef: PageAny | undefined;
     try {
@@ -254,6 +261,9 @@ async function runOneCase(
     }
     return { outcome: out };
   });
+  } finally {
+    await displayRef.current?.close();
+  }
 }
 
 export async function runSuite(

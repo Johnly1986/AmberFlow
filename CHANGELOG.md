@@ -49,6 +49,9 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
   （每会话一次；只提示不拦手工、不改默认、不动既有字段）。起因：一次实跑里 agent 计划用
   drive，headful 失败后改手工、再没回到 drive，且没有任何机制把它拉回来。
 
+- 线上套件 `npm run test --headful` 接入应用层显示兜底：`src/online/runner.ts` 的 `createSession`
+  在 headful 时先 `startHeadfulDisplay`（无 DISPLAY 自动起 Xvfb），用例结束 finally 关闭；
+  此前 `--headful` 直接 `browserSession`，无显示环境报 `Missing X server or $DISPLAY`。
 - 桥 `npm run bridge:test` 的 teardown 泄漏：`SessionManager` 增加子进程登记表（spawn 加入 / exit 移除）、
   exit 时销毁 stdout/stderr/stdin、`dispose()` 末尾对残留 `killTree`，并新增 `liveChildCount()`；
   harness 在 dispose 后断言为 0。此前 51/51 全过却永不退出（残留 fake-engine 子进程 + 管道），
