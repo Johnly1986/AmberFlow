@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pilot acceptance: wall-link</title>
+</head>
+<body>
+  <!-- 事故几何的最小复刻：页面上唯一带目标词的链接是**跨源登录入口**
+       （目标词命中的是 href 的 host，`continue=` 是同类污染）。
+       规则档准入过滤后池内没有合格候选 ⇒ 不得点它。 -->
+  <main>
+    <a id="signin" href="https://accounts.example.com/ServiceLogin?continue=https%3A%2F%2Fwww.example.com%2Fmaps">Sign in</a>
+  </main>
+</body>
+</html>

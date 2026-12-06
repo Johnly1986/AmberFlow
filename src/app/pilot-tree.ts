@@ -16,11 +16,13 @@
  *   ③ 终态两种：动作叶收尾（`@exit`）或交接叶（`handoff`，停因由调用方闭集裁决）。
  */
 import { TREE_EXIT, validateTree, type DecisionTree } from "../engine/decision-tree.ts";
+import { allowLoginWall, pageRouteOf, routeEligible, routeOf, type RouteClass } from "./pilot-route.ts";
 import type { AnyPage } from "../engine/executor.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
 import { PilotLedger } from "./pilot-ledger.ts";
 import { affordanceRule, navRule } from "../engine/rules.ts";
+import type { PilotEffectivePolicy, PilotPolicy } from "./pilot-contract.ts";
 
 /** 池内票面事实（低置信 `weak_picks` 的取数口；不参与驾驶问句/裁决）。 */
 export interface PickEvidence {
@@ -41,6 +43,10 @@ export interface DrivingStep {
   changed: boolean;
   /** 票面事实（低置信 `weak_picks` 的取数口；不参与驾驶问句/裁决）。 */
   step: number; picked_by?: "rule" | "model"; conf?: number;
+  /** 选点权威（`picked_by` 只分 rule/model，这一档才说得清"是点名/重试/规则/模型"）。 */
+  pick_authority?: PickAuthority;
+  /** 该步选中的候选的路线类（账号墙/跨站/同站）。 */
+  route_kind?: RouteClass;
   /** 观察侧可照抄候选（`suggestHints` 自证；≤4；只进记录/导出证据，不进驾驶问句）。 */
   observe_hints?: string[];
 }
@@ -50,11 +56,21 @@ export interface DrivingStep {
  * 三段各自填自己那格——select 填 pick，resolve 填 action，invoke/verify 填 step/urlAfter，
  * 任何状态要交接就把停因写进 stopCode 再走 handoff 叶。
  */
+/** 选点权威闭集：`hint` = Agent 点名（一次性授权）｜`retry` = 验证回环的替代｜`rule` = 确定性规则｜`model` = 模型票。 */
+export const PICK_AUTHORITIES = ["hint", "retry", "rule", "model"] as const;
+export type PickAuthority = (typeof PICK_AUTHORITIES)[number];
+
 export interface DriveBoard {
   readonly page: AnyPage;
   readonly urlNow: string;
   readonly goal: string;
-  pick?: { ref: string; pool: ElemPool; by: "rule" | "model"; evidence: PickEvidence | null; poolSize: number };
+  pick?: {
+    ref: string; pool: ElemPool; by: "rule" | "model"; evidence: PickEvidence | null; poolSize: number;
+    /** 谁选的（点名/重试/规则/模型）——`by` 把前三档合并成 rule，证据面靠这档区分。 */
+    authority: PickAuthority;
+    /** 选中候选的路线类（`off-site`/`account-wall` 在动作前就会被否决）。 */
+    routeClass: RouteClass;
+  };
   action?: {
     el: Elem; op: "click" | "check" | "fill" | "select";
     bind: { value: unknown } | null; need: ValueNeed | null;
@@ -105,14 +121,57 @@ export function askViewOf(pool: ElemPool): ElemPool {
  * goal——步史摘要若进匹配面，"做过什么"会被当成"要做什么"反复复读。exclude 排两类复读：
  * 乒乓形态（`changedLoop`）与**已证明无变化**（`inertNoChange`）。命中即确定性执行、零模型票。
  */
-export function ruleRefOf(goal: string, elems: ElemPool, ledger: PilotLedger): string | null {
-  const navRef = navRule(goal, elems);
-  const ruleRef = navRef !== null ? navRef : affordanceRule(goal, elems, null, {});
+export function ruleRefOf(
+  goal: string, elems: ElemPool, ledger: PilotLedger, eligible?: ReadonlySet<string>,
+): string | null {
+  // 候选级准入：只把 `on-route` 候选交给规则档。过滤发生在**命中之前**（不是命中之后再否决），
+  // 因为污染的产生点就是 `navRule` 本身拿全池做 href 词面匹配——它一旦命中跨源登录锚点，
+  // 后续再"否决"也只是把一次错误的确定性执行换成一次多余的模型票。
+  const pool: ElemPool = eligible === undefined
+    ? elems
+    : Object.fromEntries(Object.entries(elems).filter(([ref]) => eligible.has(ref)));
+  const navRef = navRule(goal, pool);
+  const ruleRef = navRef !== null ? navRef : affordanceRule(goal, pool, null, {});
   const ruleEl = ruleRef !== null ? elems[ruleRef] : undefined;
   const skip = ruleEl !== undefined
     && (ledger.changedLoop(ruleEl) || ledger.unhittable(ruleEl) || ledger.inertNoChange(ruleEl)
       || PilotLedger.aggregateContainer(ruleEl));
   return ruleRef !== null && elems[ruleRef] !== undefined && !skip ? ruleRef : null;
+}
+
+/**
+ * 页面级账号墙守卫：**已经站在**登录/SSO 页（同 host 也算）且没有声明 `account.allow_login_wall`
+ * → 这一轮不选点、不投票、不动作，直接交接。
+ *
+ * 为什么必须看页面而不只看候选：跨域跳转可以由服务端重定向、上一轮动作、甚至用户手点产生，
+ * 候选级过滤管不到"已经落地"。两个面（页面级 + 候选级）用同一份 `pageRouteOf`/`routeOf`。
+ */
+export function pageWallBlocked(url: string, policy: PilotEffectivePolicy | PilotPolicy | null): boolean {
+  return pageRouteOf(url) === "account-wall" && !allowLoginWall(policy);
+}
+
+/**
+ * 把一次选择写进黑板（`picked` 状态的唯一实现）。
+ *
+ * `picked_by` 的值域不动（rule|model，契约/证据面按它分账）；`authority` 才区分
+ * 点名/重试/规则/模型。路线类优先用本轮类表；模型可能回一个"宽扫重问"后的池，
+ * 类表里没有就现算，不回退成 unknown 丢掉路线事实。
+ */
+export function applyPick(
+  b: DriveBoard, pool: ElemPool, ref: string, authority: PickAuthority,
+  evidence: PickEvidence | null, poolSize: number, classes: ReadonlyMap<string, RouteClass>,
+): void {
+  const by: "rule" | "model" = authority === "model" ? "model" : "rule";
+  const el = pool[ref];
+  const routeClass = classes.get(ref) ?? (el === undefined ? "unknown" : routeOf(el, b.urlNow));
+  b.pick = { ref, pool, by, evidence, poolSize, authority, routeClass };
+}
+
+/** 候选级准入集：交给规则档的 ref 集合（`unknown` 按可用处理，见 `pilot-route.routeOf`）。 */
+export function ruleEligibleRefs(classes: ReadonlyMap<string, RouteClass>): ReadonlySet<string> {
+  const ok = new Set<string>();
+  for (const [ref, cls] of classes) if (routeEligible(cls)) ok.add(ref);
+  return ok;
 }
 
 /**

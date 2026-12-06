@@ -273,9 +273,29 @@ export function whyStuckSummary(a: {
   precondition?: "all-forbidden" | "modal-blocking" | null;
   /** 账本里的死目标事实（连续驱动同一目标而信号未成立）；null = 无。 */
   loopTrip: { desc: string; tries: number } | null;
+  /** 路线事实（账号墙/跨站）：有值时方向改走路线分支，不再套低置信的"调题面"。 */
+  routeKind?: "account-wall" | "off-site" | "on-route" | "unknown" | null;
+  /** 动作前否决（页面没离开任务域）——方向是"给授权/换目标"，绝不说"回任务页"。 */
+  blockedBefore?: boolean;
+  /** 到站停（声明锚点或启发式）：方向是"完成信号"，不是"调题面/查抽取"。 */
+  arrivalSuspected?: boolean;
 }): string {
   const where = `${a.stop} @ step ${a.step}${a.url === "" ? "" : ` (${clipText(a.url, 120)})`}`;
-  const direction = a.precondition === "modal-blocking"
+  const routeDirection = a.routeKind !== "account-wall" && a.routeKind !== "off-site"
+    ? null
+    : a.routeKind === "account-wall"
+      ? (a.blockedBefore === true
+        ? "：候选是登录/SSO 入口且未授权——动作未发出、页面没离开，需要登录就在 CLI 声明 --allow-login-wall，否则换任务域内的目标"
+        : "：已落在账号域（登录/SSO 不作为驾驶面）——回任务页，或在 CLI 声明 --allow-login-wall")
+      : "：已走出任务站（跨站落地）——回任务页，不要把题面写成站点名";
+  const arrivalDirection = a.arrivalSuspected === true
+    ? "：已到站（完成只认信号）——声明 --final-signal 后 finish 验信号才会 pass，不要调题面/查抽取"
+    : null;
+  const direction = arrivalDirection !== null
+    ? arrivalDirection
+    : routeDirection !== null
+    ? routeDirection
+    : a.precondition === "modal-blocking"
     ? "：动作被弹层/遮罩遮挡——先关闭遮罩或换入口，不要调题面"
     : a.observation === null
       ? ""
@@ -292,16 +312,20 @@ export async function handoffEvidence(a: {
   stepCount: number;
   lastPool: ElemPool | null;
   observe: PilotObserve;
+  /** 多段会话的段标签：文件名前缀 `handoff-<tag>-<step>`；缺省 = 旧名。 */
+  artifactTag?: string;
 }): Promise<PilotHandoff["evidence_refs"]> {
   const { page, outDir, stepCount, lastPool, observe } = a;
+  const tag = a.artifactTag === undefined || a.artifactTag === "" ? "" : `${a.artifactTag}-`;
+  const stem = `handoff-${tag}${stepCount}`;
   const refs: PilotHandoff["evidence_refs"] = {};
   try {
-    const shot = path.join(outDir, `handoff-${stepCount}.png`);
+    const shot = path.join(outDir, `${stem}.png`);
     await bounded(() => page.screenshot?.({ path: shot }), 5000);
     refs.screenshot = shot;
   } catch { /* 截图失败不掩盖停因 */ }
   try {
-    const dom = path.join(outDir, `handoff-${stepCount}.dom.html`);
+    const dom = path.join(outDir, `${stem}.dom.html`);
     // DOM 读取有界（卡死页面不能拖住交接）：bounded 是弃值 race，这里要拿回文本，
     // 用 Promise.race 自己兜超时；失败/无 content = 如实缺字段。
     const html = await Promise.race([
@@ -321,14 +345,14 @@ export async function handoffEvidence(a: {
   } catch { /* DOM 落盘失败不掩盖停因 */ }
   try {
     if (lastPool !== null) {
-      const p = path.join(outDir, `handoff-${stepCount}.pool.json`);
+      const p = path.join(outDir, `${stem}.pool.json`);
       fs.writeFileSync(p, JSON.stringify(lastPool, null, 2), "utf8");
       refs.pool_snapshot = p;
     }
   } catch { /* 池快照失败不掩盖停因 */ }
   try {
     const obs = await observe({ max: 120 });
-    const p = path.join(outDir, `handoff-${stepCount}.observe.json`);
+    const p = path.join(outDir, `${stem}.observe.json`);
     fs.writeFileSync(p, JSON.stringify(obs, null, 2), "utf8");
     refs.observe = p;
   } catch { /* observe 失败如实缺字段 */ }

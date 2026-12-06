@@ -634,12 +634,16 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   （`steps` 不变、页面不动）。继续这个 run 用 `drive_command resume|continue|redirect|finish|abort`
   （预算停因只认 `continue`）；换目标 = 起新 session。`reused:true` 只表示"同一 driver 被复用"，**不表示**新 `goal` 被采纳
   （被忽略时 `goal_ignored:true` 显式可见）。
+- **已完成段上再 `drive`（新 goal）= 新段**：`done`（`final_signal_held`）之后带新 goal 再 `drive`
+  复用同一 page（列表/筛选/滚动状态保留）、新预算与账本、段号 +1（仅多段响应带 `segment`），
+  产物按段命名（`handoff-s<N>-*` / `states/s<N>-*` / `pilot-end-s<N>.json`，首段保持旧名）；
+  段数上限 4 段，超出后仍返回 `drive_terminal`（明说开新会话）。
 - 终态与拒绝码（`code` 是自由字符串，additive；全部带顶层 `reason`，桥/渲染直接可读）。
   **只有 `handoff_open` 带 `next[]`**（≤3 条）——其余四类的继续方式写在这里，回执本身不带
   `next`：
-  - `drive_terminal` —— driver 已终态（`final_signal_held`/`aborted`/`browser_dead`）：
-    `drive` 返回它（`outcome:"stay"` + `stop_code`）；`drive_command{cmd:"resume"|"redirect"}` 也返回它。
-    继续方式 = **起新 session** 重新驾驶（同一 driver 不可续）。预算停因**不在**此列。
+  - `drive_terminal` —— driver 已不可续（`aborted`/`browser_dead`）或已完成段的段数用满：
+    `drive` 返回它（`outcome:"stay"` + `stop_code`）；`drive_command{cmd:"resume"|"redirect"}` 也返回它
+    （已完成段同样不续跑）。继续方式 = **起新 session** 重新驾驶。预算停因**不在**此列。
   - `budget_exhausted` —— 预算停因（`stop_code:"budget_exceeded"`）下 `drive_command{cmd:"resume"|
     "redirect"}` 的专属码：该停因只认 `continue`。继续方式 = `drive_command{cmd:"continue",
     extend_steps?}`（接上同一驾驶段），或 `abort` 停在已走轨迹；**不要**默认起新 session

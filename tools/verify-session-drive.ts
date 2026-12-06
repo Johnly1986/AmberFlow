@@ -25,6 +25,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { SessionRuntime } from "../src/app/session-runtime.ts";
+import { lastXvfbProblem, startHeadfulDisplay } from "../src/app/headful-display.ts";
 import type { SessionSink } from "../src/app/session-runtime-contract.ts";
 import {
   projectFrameExclusions, projectHandoff, projectStarted, type SessionPilotDriver,
@@ -64,6 +65,10 @@ const PAGES: Record<string, string> = {
     </div>
     <div id="scrim" style="position:absolute;top:0;left:0;width:240px;height:60px;background:rgba(0,0,0,0.02)"></div>
   </body></html>`,
+  "/login.html": `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head><body>
+<main><h1>Sign in</h1><p><label for="email">Email or phone</label></p>
+<p><input id="email" name="identifier" type="text"></p>
+<p><button id="next" type="button">Next</button></p></main></body></html>`,
   "/done.html": `<!doctype html><html><head><meta charset="utf-8"><title>session drive done</title></head><body>
 <div id="done">done</div>
 <button id="again" onclick="document.body.dataset.clicked='1'">Again</button>
@@ -156,6 +161,28 @@ function assertBoundedEvents(raw: unknown, label: string): Array<Record<string, 
 
 const evaluator = <T>(page: AnyPage, fn: () => T): Promise<unknown> =>
   page.evaluate(fn as unknown) as Promise<unknown>;
+
+/**
+ * pilot trace 的行稳定读取：writer 是异步追加流（`fs.createWriteStream` flags:"a"），刚写完时
+ * 文件可能只落了一部分。连续两次读到同一内容且以换行结尾，才当作「已落盘」——多段追加断言
+ * 不能把「还在缓冲」误判成「截断」。
+ */
+async function settledTrace(file: string): Promise<string> {
+  let last = "";
+  for (let i = 0; i < 40; i += 1) {
+    const now = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+    if (now !== "" && now === last && now.endsWith("\n")) return now;
+    last = now;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return last;
+}
+
+/** trace 全文 → 行对象（只解析非空行）。 */
+function traceRows(text: string): Array<Record<string, unknown>> {
+  return text.split("\n").filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
 
 /* ------------------------------------------------------------------ 场景 1：附着驾驶全链 */
 
@@ -329,14 +356,8 @@ async function scenarioAttachDrive(env: NodeJS.ProcessEnv, origin: string): Prom
     assert.equal(resume2["session_id"], RUN_ID);
     assert.equal(hostPage(), page0);
 
-    // 终态再 drive：结构化拒绝，不静默重启第二个 pilot。
-    const afterEnd = await request("drive", { goal: "zerblonix frobnicate" });
-    assert.equal(afterEnd["ok"], false);
-    assert.equal(afterEnd["code"], "drive_terminal");
-    assert.equal(afterEnd["session_id"], RUN_ID);
-
-    // 终态后 resume/redirect：复用 start()/step() 的 terminal 分类（drive_terminal + 顶层
-    // reason + stop_code），不再是「无 reason 的 config_error」；session 自身仍存活。
+    // 已完成的段不再续跑（resume/redirect 仍 drive_terminal）；带新 goal 的 drive 则是**新段**，
+    // 那条语义与产物命名在 scenarioSecondSegment 里钉。
     const terminalResume = await request("driveCommand", { cmd: "resume", hint: "#again" });
     assert.equal(terminalResume["ok"], false);
     assert.equal(terminalResume["code"], "drive_terminal", "a terminal driver refuses resume with drive_terminal");
@@ -621,6 +642,63 @@ async function scenarioSessionCountPositive(env: NodeJS.ProcessEnv, origin: stri
     } finally {
       if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
     }
+  }
+}
+
+/**
+ * 账号墙授权面的**用户可达性**：`--allow-login-wall`（`SessionOptions.allowLoginWall`）是
+ * operator 层声明，映射到 `PilotOptions.appPolicy`（app/engine 授权层）。两条臂：
+ *   ① 未授权 → 停在墙前（`off_task_page` + `stop_reason:account_wall_after`、零驾驶步），
+ *      解锁文案只说**可达**的两条路（resume 点名 / `--allow-login-wall`），不提桥面
+ *      `drive.policy`（那串会被 `pilotCallerPolicyProblem` 拒）；
+ *   ② 授权 → 守卫放行，agent 驾驶照常进入等待点名的正常态。
+ */
+async function scenarioSessionLoginWall(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const url = `${origin}/login.html`;
+  const open = async (allow: boolean): Promise<{ rt: SessionRuntime; request: Request; responses: Array<Record<string, unknown>> }> => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-wall-"));
+    const responses: Array<Record<string, unknown>> = [];
+    const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+    const rt = new SessionRuntime({
+      url, hosts: [new URL(url).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env,
+      ...(allow ? { allowLoginWall: true } : {}),
+    }, sink, `${RUN_ID}-wall-${allow ? "on" : "off"}`);
+    await rt.start();
+    return { rt, request: makeClient(rt, responses), responses };
+  };
+
+  // ① 未授权：停在墙前。
+  const off = await open(false);
+  try {
+    const drive = await off.request("drive", { goal: "Open the dashboard", driver: "agent", max_steps: 2 });
+    assert.equal(drive["stop_code"], "off_task_page", "an undeclared login wall is not driven");
+    const handoff = drive["handoff"] as Record<string, unknown>;
+    assert.equal(handoff["stop_reason"], "account_wall_after", "the derived cause names the wall");
+    assert.equal(handoff["route_kind"], "account-wall", "page route is surfaced");
+    const wall = handoff["wall"] as Record<string, unknown> | undefined;
+    assert.ok(wall !== undefined, "the wall face (host+path) reaches the session response");
+    assert.equal(typeof wall["host"], "string", "wall host is a string (same-origin wall = empty)");
+    assert.ok(String(wall["path"]).includes("login"),
+      `wall path names the login page: ${JSON.stringify(wall)}`);
+    const unblock = handoff["what_would_unblock"] as string[];
+    assert.ok(unblock.some((h) => h.includes("--allow-login-wall")),
+      `unblock names the reachable authorization: ${JSON.stringify(unblock)}`);
+    assert.equal(unblock.some((h) => h.includes("drive.policy")), false,
+      `unblock must not point at the caller-level key (rejected by the contract): ${JSON.stringify(unblock)}`);
+    const events = (drive["events"] as Array<Record<string, unknown>> | undefined) ?? [];
+    assert.equal(events.some((e) => e["type"] === "drive"), false, "zero driving steps on the wall");
+  } finally {
+    try { await off.rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+  }
+
+  // ② 授权：同一页不再被拦（agent 驾驶于是回到"等待点名"的正常态）。
+  const on = await open(true);
+  try {
+    const drive = await on.request("drive", { goal: "Open the dashboard", driver: "agent", max_steps: 2 });
+    assert.equal(drive["status"], "await_pick", "the declared wall is drivable");
+    assert.notEqual(drive["stop_code"], "off_task_page", "no wall stop after the declaration");
+  } finally {
+    try { await on.rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
   }
 }
 
@@ -1077,7 +1155,296 @@ async function scenarioScrollContainer(env: NodeJS.ProcessEnv, origin: string): 
   }
 }
 
+/* ------------------------------------------------------------------ 场景：同会话多段驾驶 */
+
+/**
+ * `done` 之后再 `drive`（新 goal）= 新段：同一 page + 新预算/账本 + 段号 +1 + 按段命名产物；
+ * `abort` 之后仍是 `drive_terminal`（不可续终态不因多段语义而放宽）。
+ *
+ * 夹具：home --#go--> detail --#finish--> done。段 1 走到声明信号；段 2 从 done 页起步
+ * （expect_url 仍是 /done.html），点一次 `#again`（状态快照），再 redirect 到 detail 触发
+ * 同段停因 off_task_page（交接四件套），最后 abort。
+ */
+async function scenarioSecondSegment(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-segments-"));
+  const recordPath = path.join(sessionOutDir, "actions.jsonl");
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const detailUrl = `${origin}/detail.html`;
+  const doneUrl = `${origin}/done.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl, hosts: [new URL(homeUrl).hostname], outDir: sessionOutDir,
+    record: recordPath, quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-segments`);
+  let sessionClosed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const internals = rt as unknown as SessionInternals;
+    const hostPage = (): AnyPage => {
+      const session = internals.holder.session;
+      assert.ok(session !== null, "segments: host browser session exists");
+      return session!.page;
+    };
+    const pageA = hostPage();
+    // 附着驾驶的起步导航计数：新段按当前 URL 起段，不得再付一次入口导航（点击导航不走 goto）。
+    const realGoto = pageA.goto.bind(pageA);
+    let gotoCalls = 0;
+    pageA.goto = async (...args: Parameters<typeof realGoto>) => {
+      gotoCalls += 1;
+      return await realGoto(...args);
+    };
+
+    // ---- 段 1：A 目标走到声明信号（零模型；停在 detail 页） ----
+    const driveA = await request("drive", {
+      goal: "zerblonix alpha", driver: "agent",
+      final_signal: { css_exists: "#note" }, max_steps: 4,
+    });
+    assert.equal(driveA["status"], "await_pick");
+    assert.equal("segment" in driveA, false, "单段响应不带 segment（旧形状逐字节不变）");
+    // 点一步 #go 导航到 detail；同一驾驶轮在轮首验声明信号 → 到站即完成（完成只认信号）。
+    const endA = await request("driveCommand", { cmd: "resume", hint: "#go" });
+    assert.equal(endA["status"], "done");
+    assert.equal(endA["steps"], 1, "段 1 一步完成");
+    assert.equal(endA["stop_code"], "final_signal_held");
+    assert.equal(endA["url"], detailUrl, "段 1 的终点在 detail（声明信号成立）");
+    const pilotOutDir = String(driveA["out_dir"]);
+    const tracePath = path.join(pilotOutDir, "pilot-trace.jsonl");
+    const prefix1 = await settledTrace(tracePath);
+    const rows1 = traceRows(prefix1);
+    assert.ok(rows1.length > 0, "段 1 写入了 pilot trace");
+    assert.ok(rows1.some((r) => r["type"] === "drive" && String(r["goal"]).startsWith("zerblonix alpha")),
+      "段 1 的驾驶行按目标可辨");
+
+    // ---- 段 2：done 之后再 drive（新 goal）= 新段 ----
+    const driveB = await request("drive", {
+      goal: "quorbit beta", driver: "agent", max_steps: 4, expect_url: "/detail.html",
+    });
+    assert.notEqual(driveB["code"], "drive_terminal", "① 已完成段上带新 goal 的 drive 不是 drive_terminal");
+    assert.equal(driveB["ok"], true, `新段必须起步：${JSON.stringify(driveB).slice(0, 400)}`);
+    assert.equal(driveB["segment"], 2, "④ 响应带段号 2");
+    assert.equal("reused" in driveB, false, "新段不是「复用旧 driver」");
+    const startedB = driveB["started"] as Record<string, unknown>;
+    assert.equal(startedB["url"], detailUrl, "② 新段起点 == 上段终点（按当前 URL 起段）");
+    assert.equal(gotoCalls, 0, "② 新段起步不重新导航（goto 计数为 0）");
+    assert.equal(driveB["steps"], 0, "③ steps 只数本段（新 runtime 的步账从 0 开始）");
+    assert.equal(driveB["status"], "await_pick", "agent 新段等点名");
+    assert.equal(driveB["out_dir"], pilotOutDir, "新段沿用同一证据目录");
+    assert.equal(hostPage(), pageA, "新段复用同一宿主 page");
+    const segRt = (internals.driver as unknown as { rt: PilotRuntime | null }).rt;
+    assert.ok(segRt !== null, "新段有独立的 pilot runtime");
+    assert.ok(Object.is(await segRt!.page(), pageA),
+      "⑦ 新段 runtime 拿到的是同一个 page 对象（Object.is，复用而非重开）");
+
+    // 段 2 第一步（带显式值）：状态快照按段命名（`states/s2-*`）。
+    const steppedB = await request("driveCommand", { cmd: "resume", hint: "#note", value: "leg-two-value" });
+    assert.equal(steppedB["ok"], true, `新段点名必须执行：${JSON.stringify(steppedB).slice(0, 400)}`);
+    assert.equal(steppedB["outcome"], "drive");
+    assert.equal(steppedB["steps"], 1, "③ 段 2 的步账只数本段");
+    assert.equal(steppedB["segment"], 2);
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "states", "s2-1-before.json")),
+      "⑤ 新段状态快照按段命名（states/s2-1-before.json）");
+
+    // 段 2 第二步：点击导航到 done 页（段内步账继续累计）。
+    const steppedB2 = await request("driveCommand", { cmd: "resume", hint: "#finish" });
+    assert.equal(steppedB2["ok"], true, `段 2 第二步：${JSON.stringify(steppedB2).slice(0, 400)}`);
+    assert.equal(steppedB2["steps"], 2);
+    assert.equal(steppedB2["url"], doneUrl);
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "states", "s2-2-before.json")),
+      "⑤ 段 2 第二步的状态快照也带段标签");
+
+    // 再驾驶一轮：声明的任务页已漂移 → 同段停 off_task_page，交接四件套按段命名。
+    const drifted = await request("driveCommand", { cmd: "resume" });
+    assert.equal(drifted["ok"], true);
+    assert.equal(drifted["outcome"], "drive");
+    assert.equal(drifted["stop_code"], "off_task_page");
+    assert.equal(drifted["status"], "handoff");
+    assert.equal(drifted["steps"], 2, "停因不改变本段已执行步数");
+    for (const name of ["handoff-s2-2.png", "handoff-s2-2.dom.html", "handoff-s2-2.pool.json", "handoff-s2-2.observe.json"]) {
+      assert.ok(fs.existsSync(path.join(pilotOutDir, name)), `⑤ 新段交接证据按段命名：${name}`);
+    }
+
+    // redirect = 同段换目标：解除交接、不清步账、段号不变。
+    const redirected = await request("driveCommand", { cmd: "redirect", url: detailUrl });
+    assert.equal(redirected["ok"], true);
+    assert.equal(redirected["outcome"], "drive");
+    assert.equal(redirected["status"], "await_pick");
+    assert.equal(redirected["segment"], 2, "redirect = 同段换目标（段号不变）");
+    assert.equal(redirected["steps"], 2, "redirect 不清零本段已执行步数");
+
+    // trace 是追加：段 1 的前缀原样保留，段 2 的行接在后面。
+    const text2 = await settledTrace(tracePath);
+    assert.ok(text2.startsWith(prefix1), "⑤ pilot-trace.jsonl 是追加（段 1 前缀逐字节保留）");
+    const rows2 = traceRows(text2);
+    assert.ok(rows2.length > rows1.length, "⑤ 段 2 在段 1 之后继续写 trace");
+    assert.ok(rows2.slice(rows1.length).some((r) => r["type"] === "drive" && String(r["goal"]).startsWith("quorbit beta")),
+      "⑤ 段 2 的驾驶行接在段 1 之后（两段行数 = 各自行数之和）");
+
+    // ---- ⑥ abort 之后同一操作仍 drive_terminal（不可续终态不放宽） ----
+    const aborted = await request("driveCommand", { cmd: "abort" });
+    assert.equal(aborted["ok"], true);
+    assert.equal(aborted["outcome"], "close");
+    const afterAbortDrive = await request("drive", { goal: "third leg", driver: "agent" });
+    assert.equal(afterAbortDrive["ok"], false);
+    assert.equal(afterAbortDrive["code"], "drive_terminal", "⑥ abort 之后 drive 仍 drive_terminal");
+    const afterAbortResume = await request("driveCommand", { cmd: "resume", hint: "#again" });
+    assert.equal(afterAbortResume["ok"], false);
+    assert.equal(afterAbortResume["code"], "drive_terminal", "⑥ abort 之后 resume 也 drive_terminal");
+    assert.equal((await request("observe", { max: 10 }))["ok"], true, "abort 不杀会话");
+
+    // 收尾：段 2 的终态摘要按段命名，段 1 的旧名产物保留。
+    const droveClosed = await request("driveClose");
+    assert.equal(droveClosed["ok"], true);
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end-s2.json")), "⑤ 新段终态摘要：pilot-end-s2.json");
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end.json")), "段 1 的终态摘要保留旧名 pilot-end.json");
+
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9701, type: "close" })), true);
+    sessionClosed = true;
+  } finally {
+    if (!sessionClosed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+  }
+}
+
+/**
+ * 段数上限：同一会话最多 4 段；第 5 次带新 goal 的 drive 仍是 `drive_terminal`，reason 明说
+ * 开新会话，且段号不再增长（上限是常量，不是请求字段/策略键）。
+ */
+async function scenarioSegmentCap(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-cap-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl, hosts: [new URL(homeUrl).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-cap`);
+  let closed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const startLeg = async (goal: string, expectSegment: number): Promise<Record<string, unknown>> => {
+      const drive = await request("drive", { goal, driver: "agent", max_steps: 2 });
+      assert.equal(drive["ok"], true, `段 ${expectSegment} 起步：${JSON.stringify(drive).slice(0, 300)}`);
+      if (expectSegment === 1) assert.equal("segment" in drive, false, "首段不带段号键");
+      else assert.equal(drive["segment"], expectSegment, `段号按顺序推进到 ${expectSegment}`);
+      const finished = await request("driveCommand", { cmd: "finish", signal: { css_exists: "#go" } });
+      assert.equal(finished["ok"], true, `段 ${expectSegment} finish：${JSON.stringify(finished).slice(0, 300)}`);
+      assert.equal(finished["outcome"], "close");
+      assert.equal((await request("driveStatus"))["status"], "done");
+      return drive;
+    };
+    const legs = ["cap leg 1", "cap leg 2", "cap leg 3", "cap leg 4"];
+    let pilotOutDir = "";
+    for (let i = 0; i < legs.length; i += 1) {
+      const leg = await startLeg(legs[i]!, i + 1);
+      if (i === 0) pilotOutDir = String(leg["out_dir"]);
+    }
+
+    const overflow = await request("drive", { goal: "cap leg 5", driver: "agent" });
+    assert.equal(overflow["ok"], false);
+    assert.equal(overflow["code"], "drive_terminal", "第 5 段 = drive_terminal（段数上限）");
+    assert.equal("segment" in overflow, false, "超限回执不新增 segment 键");
+    assert.ok(String(overflow["reason"]).includes("4"), "reason 点名段数上限 4");
+    assert.ok(String(overflow["reason"]).includes("new session"), "reason 明说开新会话");
+    assert.equal((await request("driveStatus"))["segment"], 4, "超限不改写当前段号");
+    const resume = await request("driveCommand", { cmd: "resume", hint: "#go" });
+    assert.equal(resume["code"], "drive_terminal", "用满段数后 resume 同样 drive_terminal");
+
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9801, type: "close" })), true);
+    closed = true;
+    // 会话级 close（不是 driveClose）也要结清最后一段：终态摘要按段命名落盘。
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end-s4.json")),
+      "会话级 close 也写最后一段的终态摘要（pilot-end-s4.json）");
+  } finally {
+    if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+  }
+}
+
 /* ------------------------------------------------------------------ main */
+
+/**
+ * 应用层显示兜底：headless / 已有 DISPLAY / 无 Xvfb 三种情况**不改变**原行为；
+ * 只有"headful + 无 DISPLAY + 有 Xvfb"才补一块虚拟屏，且关闭时还原环境、回收进程。
+ */
+/**
+ * 应用层显示兜底：headless / 已有 DISPLAY / 无 Xvfb 三种情况**不改变**原行为；
+ * 只有"headful + 无 DISPLAY + 有 Xvfb"才补一块虚拟屏，且：
+ *   - 就绪判据是"**我们自己的** lock PID"，不是"该号有人占"；
+ *   - 同进程复用同一座屏，先关的持有者不会把后来者带走；
+ *   - 进程退出兜底只挂一个 listener（不随句柄数增长）；
+ *   - 最后一个持有者关闭后还原 DISPLAY、回收进程。
+ */
+async function scenarioHeadfulDisplayFallback(): Promise<void> {
+  const prevDisplay = process.env.DISPLAY;
+  const prevPath = process.env.PATH;
+  const lockPidOf = (n: string): number | null => {
+    try { const pid = Number.parseInt(fs.readFileSync(`/tmp/.X${n}-lock`, "utf-8").trim(), 10); return Number.isFinite(pid) ? pid : null; }
+    catch { return null; }
+  };
+  const waitGone = async (n: string): Promise<boolean> => {
+    for (let i = 0; i < 40; i += 1) {
+      if (!fs.existsSync(`/tmp/.X11-unix/X${n}`)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !fs.existsSync(`/tmp/.X11-unix/X${n}`);
+  };
+  try {
+    delete process.env.DISPLAY;
+    const listeners0 = process.listenerCount("exit");
+    assert.equal(await startHeadfulDisplay(false), null, "headless 不起屏");
+    process.env.AMBERFLOW_XVFB_BIN = "/nonexistent/Xvfb";
+    process.env.PATH = "";
+    assert.equal(await startHeadfulDisplay(true), null, "无 Xvfb 时维持既有失败路径");
+    assert.equal(lastXvfbProblem(), null, "没尝试过 ≠ 尝试失败（旧失败形态不变）");
+    process.env.PATH = prevPath;
+    delete process.env.AMBERFLOW_XVFB_BIN;
+
+    const h = await startHeadfulDisplay(true);
+    assert.ok(h !== null, "有 Xvfb 时补屏");
+    assert.equal(process.env.DISPLAY, h.display, "DISPLAY 已指向虚拟屏");
+    const n = h.display.slice(1);
+    assert.ok(fs.existsSync(`/tmp/.X11-unix/X${n}`), "X socket 就绪");
+    assert.equal(lockPidOf(n), h.pid, "就绪判据归属：lock 的 PID 就是本次 spawn 的 Xvfb");
+
+    // 复用：第二个持有者不新起进程；先关第一个，屏与第二个句柄都还活着。
+    const h2 = await startHeadfulDisplay(true);
+    assert.ok(h2 !== null, "同进程第二个 headful 复用同一座屏");
+    assert.equal(h2.display, h.display, "复用同一个显示号");
+    assert.equal(h2.pid, h.pid, "不新起 Xvfb 进程");
+    await h.close();
+    assert.ok(fs.existsSync(`/tmp/.X11-unix/X${n}`), "先关的持有者不回收整座屏");
+    assert.equal(process.env.DISPLAY, h2.display, "复用者的 DISPLAY 不被前一个 close 抹掉");
+    await h2.close();
+    assert.ok(await waitGone(n), "最后一个持有者关闭后回收");
+    assert.equal(process.env.DISPLAY, prevDisplay, "关闭后还原 DISPLAY");
+
+    // listener：连续 12 次起/关，exit 监听不随句柄数增长。
+    for (let i = 0; i < 12; i += 1) {
+      const x = await startHeadfulDisplay(true);
+      assert.ok(x !== null, `第 ${String(i + 1)} 次起屏`);
+      await x.close();
+    }
+    assert.ok(process.listenerCount("exit") - listeners0 <= 1, "进程退出兜底只有一个 listener");
+
+    // F5：自定义 env 的写入/还原按「真正写过的 env 对象」逐个做（undefined 必须 delete）。
+    delete process.env.DISPLAY;
+    const customEnv: NodeJS.ProcessEnv = { ...process.env };
+    const hc = await startHeadfulDisplay(true, customEnv);
+    assert.ok(hc !== null, "自定义 env 也补屏");
+    assert.equal(customEnv.DISPLAY, hc.display, "自定义 env 的 DISPLAY 指向虚拟屏");
+    assert.equal(process.env.DISPLAY, hc.display, "进程环境同时写入（浏览器继承进程环境）");
+    await hc.close();
+    assert.equal("DISPLAY" in customEnv, false, "自定义 env 的 DISPLAY 还原为 delete（不是字符串 \"undefined\"）");
+    assert.equal("DISPLAY" in process.env, false, "进程环境同样 delete");
+
+    process.env.DISPLAY = ":0";
+    assert.equal(await startHeadfulDisplay(true), null, "已有 DISPLAY 不重复起屏");
+  } finally {
+    delete process.env.AMBERFLOW_XVFB_BIN;
+    process.env.PATH = prevPath;
+    if (prevDisplay === undefined) delete process.env.DISPLAY; else process.env.DISPLAY = prevDisplay;
+  }
+}
 
 async function main(): Promise<number> {
   const env = laneEnv();
@@ -1091,16 +1458,20 @@ async function main(): Promise<number> {
   await scenarioSessionCountPositive(env, server.origin);
   await scenarioSessionIntent(env, server.origin);
   await scenarioSessionAttest(env, server.origin);
+  await scenarioSessionLoginWall(env, server.origin);
     await scenarioHandoffPlay(env, server.origin);
     await scenarioValidationBeforeBrowser(env);
     await scenarioBudgetTerminal(env, server.origin);
     await scenarioFrameExclusions(env);
     await scenarioFrameExclusionCaps();
     await scenarioScrollContainer(env, server.origin);
+    await scenarioSecondSegment(env, server.origin);
+    await scenarioSegmentCap(env, server.origin);
+    await scenarioHeadfulDisplayFallback();
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实十四场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done 后新 goal = 新段，abort 仍终态，4 段上限）十八场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

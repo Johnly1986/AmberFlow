@@ -4,6 +4,78 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 驾驶路线准入（默认不把用户送进登录页）
+
+> 一次真站事故：规则档零票命中"目标词出现在跨源登录链接 href"的候选，把驾驶带进
+> `accounts.google.com`；下一轮在墙上报 `low_confidence`，处置方向却是"调题面"。
+> 本批把"会去哪"升成决策树的前置判据：相关性只认 `host+path`，候选分路线类，
+> 账号墙默认拒绝、`account.allow_login_wall` 才放行，到站只在显式声明时停。
+
+### 变更
+
+- 新增 `src/app/pilot-route.ts`：`matchFace(url)`（host+path，剥 query/fragment，驼峰拆连字符）、
+  `routeOf`、`pageRouteOf`、`ROUTE_CLASSES`、`classifyPool`、`allowLoginWall`、`expectArrivalHit`。
+- `selectTool`：页面级账号墙守卫（**先于**到达与选点）→ 候选分类 → 声明式到站 →
+  点名/重试/规则档（只吃 `on-route` 准入集）→ 模型票；模型票命中未授权账号墙候选 = 动作前否决。
+- `pilot-arrival.ts`：行的相关性拆成**文本面**与**链接面**，链接面改用 `matchFace`（host 不参与行相关性）；
+  新增 `expectArrivalHit`（只比 host+path，标题不参与）。
+- `PilotPolicy.account.allow_login_wall`（缺省 false）：只允许 app/engine 层声明，caller（桥面
+  `drive.policy`）写入一律拒。
+- `PILOT_STOP_REASONS = [account_wall_before, account_wall_after]` 进交接顶层
+  `stop_reason`（12 码闭集不动，仍落 `off_task_page`；非登录型跨站漂移由 hosts 信封负责，本版不产 `off-site`）；交接顶层另有 `route_kind`、
+  `blocked_before_action`、`wall{host,path}`、`from_url`；每步轨迹加 `pick_authority`、`route_kind`。
+- `expect_arrival`：会话 `drive.expect_arrival` 与 `PilotOptions.expectArrival` 声明面，非空值必须带
+  `/`、不得带 query/fragment（加载期 + `apps check` 校验）。
+- 摘要/解锁按 `(route_kind, blocked_before_action)` 分方向：动作前否决不得出现"回任务页/核对
+  --expect-url"；到站停给可照抄的 `--final-signal` 形状。
+- `amber session --allow-login-wall`（缺省关）= 操作者在终端显式授权账号墙，映射到
+  `PilotOptions.appPolicy`（app/engine 授权层）；桥面 `drive.policy` 写同一键仍被拒。
+
+- 停驶恢复 `resume_actions`：`low_confidence(model-unsure)` 的交接顶层给 ≤3 条**照抄即执行**的
+  `resume` 动作（`hint` 由 `suggestHints` 自证唯一，另附 `skip`）；与 `unblock_actions` 的
+  人填占位通道分开（那一路故意 fail-closed）。桥面同步投影与文本渲染；池过期时按既有
+  `missedHint` 落空停机，不误点。
+- **应用层显示兜底**（`src/app/headful-display.ts`）：请求 headful 但环境没有 `DISPLAY`、且系统有
+  `Xvfb` 时，由 session / app run 在**启动浏览器之前**起一块虚拟屏（`1440x900x24 -nolisten tcp`，
+  自动挑空闲 `:N`）；同进程多会话**引用计数复用同一座屏**，最后一个持有者关闭时才 SIGTERM 回收
+  并还原环境，进程退出兜底只挂一个 listener。就绪判据是"lock 里的 PID == 本次 spawn 的 Xvfb"，
+  不会把别人的屏当成自己的；失败按"尝试失败"记一行日志（结构化停因文案不动）。`browser-env`
+  的启动语义不动；三种原有行为逐字节保留：headless 不起屏、已有 `DISPLAY` 不重复起、没有
+  `Xvfb` 时仍按原样失败。桥面与 CLI 参数不变（无新增字段）。
+- `target_ambiguous` 同批补上：resume 点名歧义与动作面歧义都把候选的**自证唯一 hint**（≤2）
+  放进 `resume_actions`（ref 不出引擎，只回字符串；交接前在 `lastPool` 用 `hintMatch` 复核唯一，
+  过期/不唯一即丢弃，仍保留 `skip` 兜底）。
+- 桥面**软默认提示**：会话没用过 `drive` 时，第一次 `act` 的返回追加一次性 `advisory`
+  （每会话一次；只提示不拦手工、不改默认、不动既有字段）。起因：一次实跑里 agent 计划用
+  drive，headful 失败后改手工、再没回到 drive，且没有任何机制把它拉回来。
+
+- 桥 `npm run bridge:test` 的 teardown 泄漏：`SessionManager` 增加子进程登记表（spawn 加入 / exit 移除）、
+  exit 时销毁 stdout/stderr/stdin、`dispose()` 末尾对残留 `killTree`，并新增 `liveChildCount()`；
+  harness 在 dispose 后断言为 0。此前 51/51 全过却永不退出（残留 fake-engine 子进程 + 管道），
+  现在自行退出。
+- POSIX 进程组杀树：引擎子进程 `detached`（非 win32），`killTree` 改杀进程组 `kill(-pid)` 并回退
+  直接 kill；`terminate()` 的 `state.dead` 早退分支补 `killGroup`（引擎崩溃后浏览器孙进程不再遗留）；
+  一次性 `process.once('exit')` 兜底 kill 登记组（只 kill，不接管信号）。新增 `verify:kill-tree`
+  lane（A 正常杀 / B 崩溃后 cleanup / C 幂等；win32 skip），`verify:lanes` 24→25。
+- 提示精简：`headful` 参数描述压成一句（与主描述不重复）；`amberflow_status` 描述删掉重复的
+  drive 指引尾句。
+- 死代码：删除全仓零引用的 `PILOT_HISTORY_STEPS`、`ObserveReadinessVerdict`、`SessionEngineRequestType`、
+  `SessionBridgeOp`，以及 5 处未引用 `export`。
+
+### 桥面 handoff（本批已补齐）
+
+- 桥 `driveHandoff` 已转发 `stop_reason` / `route_kind` / `blocked_before_action` / `wall{host,path}` / `from_url`，
+  上限由 `SESSION_HANDOFF_CAP_TABLE` 与生成物 `BRIDGE_HANDOFF_CAPS`（`stopReasonMaxChars` 等）单点给出；
+  `session-contract-gen --check` 双向校验「表登记 ⇄ 桥投影发键」，漏发/多发都红。
+- 下游现在可以按 `route_kind` 分派（本版只会出现 `account-wall` / `on-route`）；`stop_reason` 区分
+  `account_wall_before`（动作前否决，页面没离开）与 `account_wall_after`（已站在墙页）。
+
+### 验证
+
+- 新增 lane `npm run verify:route-class`（纯函数，零浏览器）。
+- `npm run typecheck`、`npm run verify:pilot`（59/59，含 5 条新场景与 3 个新 fixture）、
+  `npm run verify:lanes`（24 条）、`npm run session-contract:check` 全绿。
+
 ## [Unreleased] — 会话 `act` 的可选后置回读（`post`）
 
 > 点完再看一眼：`act` 缺省的 `after` 只回 `url/counts/truncated/title`，作者常要再发一条

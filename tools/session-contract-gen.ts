@@ -772,6 +772,9 @@ function checkHandoffEngineCoverage(): string[] {
     abstain_reason: "no-valid-target", unblock_actions: [{ cmd: "resume", args: { value: text } }],
     policy_refused: { key: text, requested: text, effective: "denied" },
     precondition_named: { name: "modal-blocking", evidence: text },
+    stop_reason: "account_wall_after", route_kind: "account-wall", blocked_before_action: true,
+    wall: { host: "accounts.example.com", path: "/signin" }, from_url: text,
+    resume_actions: [{ cmd: "resume", args: { hint: "a[href=/next]" } }, { cmd: "resume", args: { skip: true } }],
     weak_picks: [{ step: 1, target: text, conf: 0.1, picked_by: "model" }],
   } as unknown as PilotHandoff);
   const declared = new Set<string>();

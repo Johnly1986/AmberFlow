@@ -50,7 +50,7 @@ import {
 // 语法/规划引导/概述层生成物（勿手改）：唯一出处是引擎的 grammar-prompt.ts、
 // planning-playbook.ts 与 help-map.ts，这里只收字符串（桥不 import 引擎代码）；
 // 漂移由 `npm run prompt-hit` 校验。
-import { HINT_LEARN_NOTE, OVERVIEW_TEXT, PLAN_PLAYBOOK_SHORT, STOP_ESCALATION_TEXT } from './grammar.generated.ts'
+import { HINT_LEARN_NOTE, OVERVIEW_TEXT, STOP_ESCALATION_TEXT } from './grammar.generated.ts'
 import {
   DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_IDLE_MS, handleSessionTool, SessionManager, type SessionToolArgs,
 } from './session.ts'
@@ -721,10 +721,7 @@ export function apply(ctx: Context, config: Config): void {
     name: `${toolPrefix}_status`,
     description:
       OVERVIEW_TEXT + '\n\n'
-        + 'Report the engine environment: Node, Chromium, model artifacts, decision source and outer LLM '
-        + 'status. No browser, no model call, keys masked. Also runs the default-on ask probe '
-        + '(`provider.ask_probe`): one minimal real ask through this deployment\'s decision plane; on '
-        + 'failure check the deployment and CLI configs.',
+        + 'Environment check (no browser/model): node, chromium, model, decision source + ask probe.',
     parameters: {},
     output: {
       schema: {
@@ -990,11 +987,10 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_app_create`,
     description:
-      'Create a blank flow app skeleton under the user scope via `amber apps new`; it does not import '
-        + 'a drive — export a session record with `amber session export` and edit that `app.mjs`. Returns '
-        + 'the app id, path and current source. The skeleton is guidance only: no step table, no JSON '
-        + 'app format. '
-        + PLAN_PLAYBOOK_SHORT,
+      'Create a blank flow app skeleton under the user scope via `amber apps new`; the skeleton carries '
+        + 'the planning playbook and a `flow(ctx)` stub. Export a recorded drive with '
+        + '`amber session export --record <trace> --id <app>` and edit that `app.mjs`. Returns the app id, '
+        + 'path and source.',
     parameters: {
       id: { type: 'string', required: true, description: 'Lowercase id; also the directory name.' },
       goal: { type: 'string', description: 'One-line goal written into `meta.goal`.' },
@@ -1116,21 +1112,21 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'Decision plane drives; `drive` is the default walkthrough (one-line goal, handoff on stop). '
-        + '`observe`/`act` take over after a handoff (or with no decision source) — never hand-drive the flow. '
-        + '`open` returns `session_id`; then `drive`/`drive_command`/`observe`/`act`/`goto`/`read`/'
-        + '`extract`/`signal`/`wait_for`/`snapshot`/`tab`; `close` ends. No re-navigation; SPA state '
-        + 'survives. `*_run` is completion truth; this tool never judges completion. `observe` '
-        + 'returns verified hint candidates; `act` needs explicit `value`. Errors return '
-        + '`{ok:false,code,reason}`; idle sessions expire. `drive` evidence carries `pilot:true`/'
-        + '`attached:true`, never a verdict. `drive` with an open handoff returns `code:"handoff_open"`, '
-        + '`reused:true`, `handoff_open`, `goal_ignored?` — use `drive_command` or a new session.',
+      'Drive first: after `open`, call `drive` with a one-line goal — the pilot picks each step and '
+        + 'returns `done`/`handoff` with ledger + evidence; a new goal after `done` starts the next '
+        + 'segment on the same page. A segment may be one small step (narrow goal + `final_signal`); on '
+        + 'handoff, resume with a hint first (`drive_command`), and only hand-drive via `observe`/`act` '
+        + 'when resume is exhausted. If a site hides content from headless (login walls, limited '
+        + 'views), `open{headful:true}` gets a real window (auto-Xvfb when the host has no DISPLAY). '
+        + '`*_run` is completion truth; this tool never judges it.',
     parameters: {
       op: {
         type: 'string', required: true,
         enum: BRIDGE_SESSION_OPS,
-        description: 'Operation to run; `open` creates a session and returns `session_id`; `goto` navigates the '
-          + 'current tab within the declared hosts envelope.',
+        description: 'open creates the session; `drive` starts the walkthrough (one-line goal, '
+          + 'default); `drive_command` steers a stopped drive; `observe`/`act` are the handoff '
+          + 'fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/`signal`/`wait_for`/'
+          + '`snapshot`/`close`/`list` as named.',
       },
       session_id: { type: 'string', description: 'Session id returned by `open`; required for every op except `open` and `list`.' },
       url: {
@@ -1140,9 +1136,13 @@ export function apply(ctx: Context, config: Config): void {
       },
       hosts: {
         type: 'array', items: { type: 'string' },
-        description: 'open: navigation envelope; same semantics as `meta.hosts` (defaults to the URL host).',
+        description: 'open: navigation envelope — list every host the goal may touch (redirects and '
+          + 'cross-site landings count); defaults to the URL host.',
       },
-      headful: { type: 'boolean', description: 'open: show a browser window.' },
+      headful: {
+        type: 'boolean',
+        description: 'open: headful window (auto-Xvfb when the host has no DISPLAY).',
+      },
       window: {
         type: 'string', enum: BRIDGE_WINDOW_MODES,
         description: 'open: window size for a headed session: `maximized` keeps browser chrome, `fullscreen` covers '
@@ -1292,10 +1292,11 @@ export function apply(ctx: Context, config: Config): void {
           + 'least one is required. Missing, empty, 0 or more than 1 matches return `config_error`; a tab '
           + 'outside the declared hosts envelope returns `host_not_allowed` and is not activated.',
       },
-      goal: { type: 'string', description: 'drive: one-line goal for the pilot driver (same meaning as `engine pilot protocol goal`).' },
+      goal: { type: 'string', description: 'drive: one-line goal — what to accomplish on the current page.' },
       final_signal: {
         type: 'object', additionalProperties: true,
-        description: 'drive: optional completion signal (same signal language as run done / pilot final-signal).',
+        description: 'drive: optional completion signal (same language as run done). It must become true '
+          + 'only after the action — a signal already true at start ends the drive with 0 steps, no click.',
       },
       intent: {
         type: 'object', additionalProperties: true,
@@ -1526,6 +1527,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
         + `\nevidence: ${String(value.evidence_dir ?? '')}`
         + (value.record === undefined || value.record === null ? '\nrecord: off' : `\nrecord: ${String(value.record)}`)
         + `\nidle TTL: ${String(value.idle_ttl_ms ?? '?')}ms`
+        // 软默认提示：会话打开时把"驾驶优先 + 取数并存"讲清（桥面每会话一次）。
+        + (typeof value.advisory === 'string' ? `\n${value.advisory}` : '')
     case 'goto':
       return `${tag}: ${String(value.url ?? '')}${value.title === undefined ? '' : ` — ${String(value.title)}`}`
         + (value.code === 'navigation_flapping'
@@ -1603,6 +1606,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
         + (value.hint_suspicious === true
           ? `\nweak-tier hit (${String(value.hint_kind ?? '?')} tier ${String(value.hint_tier ?? '?')}) — the element may be a container/same-prefix node, not the intended target`
           : '')
+        // 决策驾驶软默认：会话首次手工 act 时的一次性提示（桥面每会话只发一次）。
+        + (typeof value.advisory === 'string' ? `\n${value.advisory}` : '')
     case 'read':
       return `${tag}: ${String(value.what ?? '')}(${String(value.selector ?? '')}) = ${JSON.stringify(value.value ?? null)}`
         + (value.value_truncated === true ? ' (truncated)' : '')
@@ -1654,12 +1659,24 @@ function renderSessionResult(value: Record<string, unknown>): string {
       const unlock = h !== undefined && Array.isArray(h.what_would_unblock)
         ? h.what_would_unblock.filter((x): x is string => typeof x === 'string').slice(0, 3)
         : []
+      // 停驶恢复动作：模型可见的照抄形态（与 unblock 文字并列，handoff 只有一类会给）。
+      const resumeLines = h !== undefined && Array.isArray(h.resume_actions)
+        ? (h.resume_actions as unknown[]).filter((a): a is Record<string, unknown> => typeof a === 'object' && a !== null)
+          .map((a) => {
+            const args = typeof a['args'] === 'object' && a['args'] !== null ? a['args'] as Record<string, unknown> : {}
+            if (args['skip'] === true) return 'resume skip=true'
+            return typeof args['hint'] === 'string' ? `resume hint=${args['hint']}` : ''
+          }).filter((x) => x !== '')
+        : []
       return `${tag}: ${status}`
         + (value.url === undefined ? '' : `\nurl: ${String(value.url)}`)
         + (value.steps === undefined ? '' : `\nsteps: ${String(value.steps)}`)
         + (value.model_asks === undefined ? '' : ` model_asks: ${String(value.model_asks)}`)
+        // 多段会话：段号进文本回执（白名单已放行；不渲染等于调用方看不见）。
+        + (typeof value.segment === 'number' ? `\nsegment: ${String(value.segment)}` : '')
         + (h !== undefined && h.summary !== undefined ? `\nhandoff: ${String(h.summary)}` : '')
         + (unlock.length > 0 ? `\nunblock: ${unlock.join(' | ')}` : '')
+        + (resumeLines.length > 0 ? `\nresume: ${resumeLines.join(' | ')}` : '')
         + (value.out_dir === undefined ? '' : `\nevidence: ${String(value.out_dir)}`)
     }
     case 'tab': {

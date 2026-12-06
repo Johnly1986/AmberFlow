@@ -18,7 +18,7 @@ import type { RowFactsSpec } from "./row-facts-spec.ts";
 // 会话注入 seam 的类型面走 type-only import：契约叶子不得因这一字段把执行器/决策/浏览器
 // 那一串运行期模块拖进加载图（pilot-contract 被 CLI/导出面单独加载时也要能零副作用）。
 import type { BrowserSession } from "../engine/executor.ts";
-import { DECISION_HISTORY_STEPS, drivingGoalText } from "../engine/decision-goal-text.ts";
+import { drivingGoalText } from "../engine/decision-goal-text.ts";
 
 /** 降级原因闭集：决策源失败 / 只有规则面 / 本地模型装配错。 */
 export const PILOT_DEGRADED_REASONS = ["provider_degraded", "rules_only", "config_error"] as const;
@@ -57,6 +57,22 @@ export const PILOT_STOP_CODES = [
   "browser_dead",      // 页面/浏览器已死（isDeadPageError 同判据）
 ] as const;
 export type PilotStopCode = (typeof PILOT_STOP_CODES)[number];
+
+/**
+ * **派生停因**（`PilotHandoff.stop_reason`）：不新增顶层码，只把 `off_task_page` 拆成
+ * 「动作前否决」与「已落地在墙/已漂移」两处截然不同的处境——两者的解锁动作相反
+ * （一个要说"给授权/换目标"，另一个才说"回任务页"）。
+ *
+ * - `account_wall_before`：候选是账号墙入口，未授权，**动作没发出**（页面还在任务域）；
+ * - `account_wall_after`：已经站在登录/SSO 页（同 host 也算），未授权。
+ *
+ * 本版**不产**非登录型跨站漂移（那个方向由已声明 hosts 的信封负责，停因 `host_not_allowed`），
+ * 所以闭集里没有 `url_drift`——宁缺一个值，不留一条永不发生的契约。
+ *
+ * 与 12 码的关系：两条都落 `stop_code:"off_task_page"`，本字段是它的细分。
+ */
+export const PILOT_STOP_REASONS = ["account_wall_before", "account_wall_after"] as const;
+export type PilotStopReason = (typeof PILOT_STOP_REASONS)[number];
 
 /**
  * Agent 兜底指令闭集（stdin JSONL；观察类指令复用 session 请求面）。形状：
@@ -190,6 +206,16 @@ export interface PilotUnblockAction {
   args: Record<string, string>;
 }
 
+/**
+ * **可直接执行**的停驶恢复动作（与 `unblock_actions` 的"人填占位"通道分开：那一路故意
+ * fail-closed，hint 则是照抄即执行）。只对 `low_confidence(model-unsure)` 生成，≤3 条；
+ * hint 由 `suggestHints` 按当时池快照自证唯一，池过期时按既有 `missedHint` 路径落空停机。
+ */
+export interface PilotResumeAction {
+  cmd: "resume";
+  args: { hint?: string; skip?: true };
+}
+
 /** 归因：引擎可命名的前置条件（从 `low_confidence` 分出；一次命名即停因之外的独立事实）。 */
 export interface PilotPreconditionNamed {
   name: "all-forbidden" | "modal-blocking";
@@ -294,6 +320,25 @@ export interface PilotHandoff extends PilotHandoffStopFacts {
    * Agent 现场 `finish{signal}` 的来源只进 `pilot_end.proof`（交接块不透传未验证的声明）。
    */
   signal_source?: "predeclared";
+  /**
+   * 派生停因（见 `PILOT_STOP_REASONS`）：`stop_code` 仍是闭集 12 码，这一层回答"为什么停在这"。
+   * 顶层字段——桥面丢弃 `why_stuck.evidence`，只有顶层到得了 Agent。
+   */
+  stop_reason?: PilotStopReason;
+  /**
+   * 页面级路线类（本版只有两值）：跨站（非登录）不在这里产出——启用 hosts 信封时由
+   * `host_not_allowed` 负责；未声明信封时本版不停跨站。步骤级 `route_kind` 仍可含
+   * `off-site`（模型票可以选到跨站候选），两者口径不同，别混用。
+   */
+  route_kind?: "account-wall" | "on-route";
+  /** 动作前否决时为 true（页面没离开任务域）；`stop_reason` 的解锁分支据此走。 */
+  blocked_before_action?: boolean;
+  /** 违规元素的落下地址（host+path，剥 query）：`from_url` 是"从哪一步走出去的"现场。 */
+  wall?: { host: string; path: string };
+  /** 停下前一刻的任务页 URL：动作前否决时就是可 `redirect` 回到的现场（一键回）。 */
+  from_url?: string;
+  /** 照抄即可执行的恢复动作（≤3；`args.hint` 自证唯一；`args.skip` 跳过上次目标）。 */
+  resume_actions?: PilotResumeAction[];
 }
 
 /**
@@ -321,6 +366,13 @@ export interface PilotStepRecord {
   goal: string;
   /** 本步选择来源：rule = 规则档命中（零模型）；model = 决策 pick。 */
   picked_by: "rule" | "model";
+  /**
+   * 选点权威（additive）：hint = Agent 点名｜retry = 验证回环的替代｜rule = 确定性规则｜model = 模型票。
+   * `picked_by` 把前三档合并成 `rule`，停因复盘需要这一档才说得清"是规则误点还是点名"。
+   */
+  pick_authority?: "hint" | "retry" | "rule" | "model";
+  /** 本步选中候选的路线类（账号墙/跨站/同站）：与交接的 `route_kind` 同源。 */
+  route_kind?: "account-wall" | "off-site" | "on-route" | "unknown";
   /** 模型票（picked_by=model 才有；闭集 ref + conf + shape + 轮次来源）。 */
   pick?: {
     ref: string;
@@ -394,6 +446,13 @@ export interface PilotRiskWaiver {
 
 /** 三层策略声明（engine/app/caller 任一可缺省；每键只能收紧）。 */
 export interface PilotPolicy {
+  /**
+   * 账号墙授权（唯一来源 = 声明，**不由 hosts 推断**）：`allow_login_wall=true` 才允许规则档/
+   * 模型票把驾驶带进登录/SSO 页。缺省 false = 默认不把用户送进登录页。
+   * hosts 只回答"可达范围"，回答不了"意图"——同 host 的 `/login` 也必须在 hosts 里，
+   * 拿 hosts 当授权等于永久放行最常见的一类登录墙。
+   */
+  account?: { allow_login_wall?: boolean };
   risk?: { destructive?: "deny" | "waiver"; waivers?: PilotRiskWaiver[] };
   completion?: { attest?: boolean };
   drift?: { audit_every_n?: number };
@@ -403,6 +462,7 @@ export interface PilotPolicy {
 
 /** merge 后的有效策略（每键都有确定值；`null` = 该层不额外设界）。 */
 export interface PilotEffectivePolicy {
+  account: { allow_login_wall: boolean };
   risk: { destructive: "deny" | "waiver"; waivers: PilotRiskWaiver[] };
   completion: { attest: boolean };
   drift: { audit_every_n: number | null };
@@ -431,6 +491,15 @@ export interface PilotOptions {
    * 默默继续烧预算。裁剪在归因面：只用于守卫与题面提示，不参与 hint/候选解析。
    */
   expectUrl?: string | null;
+  /**
+   * 到站锚点（声明式；缺省 null = 不判）：URL 的 **host+path** 命中它即视为已到达，
+   * 停在 `low_confidence` + `arrival_suspected`（**不判完成**，完成仍只认信号）。
+   *
+   * 为什么必须是声明：rich 页面（如 /maps）的自身 chrome 永远含目标词，
+   * "无可行动相关行"这类推断判据永不成立；而只按 URL 推断会把"任务已完成却继续走"
+   * 从可观测问题变成不可见问题。非空值必须带 `/`、不得带 query/fragment（加载期校验）。
+   */
+  expectArrival?: string | null;
   /** 驾驶步预算（缺省 12；与 run --max-steps 同名同义）。 */
   maxSteps?: number;
   /** 置信闸门覆盖（CLI --conf-floor > provider 自报 floor > 全局缺省 `DEFAULT_CONF_FLOOR`）。 */
@@ -461,6 +530,12 @@ export interface PilotOptions {
    * 不声明 = 不捕获（默认行为与今天一致）。
    */
   captureStates?: boolean;
+  /**
+   * 证据文件名标签（attach 会话的内部 seam；CLI 无对应 flag）：多段驾驶在同一 `outDir`
+   * 下按段隔离 `handoff-<tag>-*` / `pilot-end-<tag>.json` / `states/<tag>-*` 文件名。
+   * 缺省 = 旧文件名逐字节不变；只改落盘名，不改任何驾驶语义。
+   */
+  artifactTag?: string;
   /** 驾驶者（缺省 model = 决策模型投票；agent = 每步等 Agent `resume{hint}` 点名，零模型票——消融对照臂）。 */
   driver?: "model" | "agent";
   /** 无人兜底时的静默上限（缺省 SESSION_IDLE_TIMEOUT_MS；0 = 不限）。 */
@@ -492,9 +567,6 @@ export const PILOT_INERT_LIMIT = 3;
 /** 同一元素（按 esig）被驱动达上限而最终信号仍未成立 = 死目标（run 面 `maxEffectiveRepeats`
  *  缺省同口径的驾驶面版）：到达上限即守停，不再执行——防 toggle/复读形态无声烧预算。 */
 export const PILOT_REPEAT_LIMIT = 3;
-/** 已走步数摘要上限（驾驶问句里带的已走步数；有界，防题面膨胀）——与 run 面同源常量。 */
-export const PILOT_HISTORY_STEPS = DECISION_HISTORY_STEPS;
-
 /** 驾驶问句的 goal 底座（总目标 + 当前页/期望页 + 有界步史；实现单源在引擎 `decision-goal-text`）。 */
 export { drivingGoalText };
 
@@ -502,6 +574,14 @@ export { drivingGoalText };
 export interface PilotUnblockContext {
   /** 被 hosts 信封排除的子 frame origins（handoff 证据同源）。 */
   framesExcluded?: readonly string[];
+  /** 派生停因（决定 `off_task_page` 的解锁方向：给授权 vs 回任务页）。 */
+  stopReason?: PilotStopReason;
+  /** 动作前否决（页面没离开）：此时**不能**说"回任务页/核对 --expect-url"。 */
+  blockedBeforeAction?: boolean;
+  /** 到站停（`low_confidence` + arrival-suspected）：解锁要给可照抄的完成信号形状。 */
+  arrivalSuspected?: boolean;
+  /** 本次 run 已预声明完成信号（到站停的方向变成"核对信号"，不是"去声明一个"）。 */
+  finalSignalDeclared?: boolean;
   /** 未决值需求的值袋键（needs_value 停时由驾驶面记录；用于生成可照抄的 resume 形状）。 */
   needsValueKey?: string;
   /** 未决值需求的目标描述（可读提示用；不参与解析）。 */
@@ -512,6 +592,20 @@ export interface PilotUnblockContext {
 function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): string[] {
   switch (stop) {
     case "low_confidence":
+      // 到站停是"已到达"，不是"模型选不准"：方向必须指向完成信号，否则声明了到达也永远 exit 3。
+      if (ctx?.arrivalSuspected === true) {
+        if (ctx.finalSignalDeclared === true) {
+          return [
+            "已到站但 final_signal 未成立：核对信号的选择器/URL（expect_arrival 只决定何时停，不判完成）",
+            "finish 现场给信号形状同样只认 checkSignal 的裁决结果",
+          ];
+        }
+        return [
+          "已到站但未声明完成信号：声明 --final-signal（如 {\"url_contains\":\"/maps\"}）后 finish 验信号才会 pass；"
+            + "否则 exit 3（停因=已到站，不是失败）",
+          "起会话时预声明 final_signal（expect_arrival 只决定何时停，不判完成）",
+        ];
+      }
       return [
         "resume 带 hint 点名更精确的目标（hint 唯一命中即确定性执行，不花模型）",
         "redirect 换更具体的总目标后重驾驶",
@@ -548,6 +642,20 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
         "不值得继续就 abort 停在已走轨迹：起新 session 会断开证据链，别默认这么做",
       ];
     case "off_task_page":
+      // 动作前否决 = 页面**没**离开：说"回任务页/核对 --expect-url"是错误建议（无路可回）。
+      if (ctx?.stopReason === "account_wall_before") {
+        return [
+          "这一步会被带进登录/SSO 页且未授权：需要登录就在 CLI 声明 --allow-login-wall"
+            + "（桥面 drive.policy 不可自授），或 resume 点名该入口（只授权这一步）",
+          "不需要登录就换一个任务域内的推进目标（redirect 改目标，别走登录入口）",
+        ];
+      }
+      if (ctx?.stopReason === "account_wall_after") {
+        return [
+          "redirect 回任务页（上一步把驾驶带进了账号域；登录/SSO 不作为驾驶面）",
+          "确认这一跳是任务需要的：需要就在 CLI 声明 --allow-login-wall（应用层可写同一键），或 resume 点名该入口",
+        ];
+      }
       return [
         "redirect 回任务页（当前 URL 已偏离发起方声明的 --expect-url）",
         "核对 --expect-url 与入口 URL：只写稳定的路径片段（如 /maps），不要写 query",
@@ -605,6 +713,27 @@ export function pilotExitCode(stop: PilotStopCode): number {
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+/**
+ * `expect_arrival` 的声明形状（加载期与 `apps check` 共用；契约叶子自带，不引运行期模块）。
+ *
+ * 命中是在 `host+path` 上做**分段包含**，所以声明必须写到路径层：`"maps"` 会同时命中
+ * `maps.example.com` 与 `/maps-help`。query/fragment 一律拒绝——`?continue=…/maps` 正是
+ * 本批要剥掉的污染源，声明面不能把它装回"到达"口。
+ */
+export function expectArrivalProblem(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") return "expect_arrival must be a string when present";
+  const v = value.trim();
+  if (v === "") return "expect_arrival must be a non-empty string when present";
+  if (v.includes("?") || v.includes("#")) {
+    return "expect_arrival must not carry query/fragment (only host+path is compared)";
+  }
+  if (!v.includes("/")) {
+    return "expect_arrival needs a path segment (write \"/maps\" or \"host/path\")";
+  }
+  return null;
+}
+
 /** 一次性校验 pilot 选项面（CLI 入口先跑；非法 = 结构化错误，不猜）。 */
 export function validatePilotOptions(opts: PilotOptions): string | null {
   if (typeof opts.url !== "string" || opts.url.trim() === "") return "pilot needs a non-empty --url";
@@ -624,5 +753,7 @@ export function validatePilotOptions(opts: PilotOptions): string | null {
     && (typeof opts.expectUrl !== "string" || opts.expectUrl.trim() === "")) {
     return "pilot --expect-url must be a non-empty string when present";
   }
+  const arrivalProblem = expectArrivalProblem(opts.expectArrival);
+  if (arrivalProblem !== null) return arrivalProblem;
   return null;
 }

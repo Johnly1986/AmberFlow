@@ -9,7 +9,8 @@
  *     只作孤儿兜底（双层 idle，Lead 裁决 Q3）；
  *   - 一条命令失败 ≠ 工具失败：引擎结构化失败原样透传，会话继续；只有 session 不可用
  *     （child_exited / session_not_found / session_limit / bridge_timeout）才是工具级错误；
- *   - 无孤儿：dispose / TTL / close 都走 `close → 等退出 → kill 进程树`（Windows 用
+ *   - 无孤儿：dispose / TTL / close 都走 `close → 等退出 → kill 进程树`（POSIX 用
+ *     detached 进程组的 `kill(-pid)`，引擎崩溃后孙进程仍在组里；Windows 用
  *     `taskkill /pid <pid> /T /F`，因为浏览器是孙进程）；
  *   - 证据路径固定（桥不接受用户提供的 out 路径）：`$AMBERFLOW_HOME/session/<session_id>/`。
  *
@@ -374,9 +375,19 @@ export function sessionGoneMessage(id: string, deadReason?: string): string {
     + "idle_timeout_ms) and re-observe; page state is gone"
 }
 
+/**
+ * 打开会话时的一次性提示（软默认）：真实事故里 agent 把 `drive` 理解成"导航器"，认为它拿不到
+ * 抽取数据，于是整条流程手工逐 op、且在 headful 失败后再没回到驾驶。这里把两件事说清：
+ * `drive` 负责推进与交接证据，`read`/`extract` 在同一会话随时可用，二者不是二选一。
+ */
+const DRIVE_ADVISORY = 'drive first: `op:"drive"` with a one-line goal is the default walkthrough; '
+  + '`observe`/`act` only after a handoff. `read`/`extract` stay available either way.'
+
 export class SessionManager {
   private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
+  /** 本管理器 spawn 过的引擎子进程（不论是否还在 sessions 表、是否已终态）——teardown 兜底依据。 */
+  private readonly children = new Set<ChildProcess>()
   private readonly evidenceRoot: string
   private readonly spawnCountRef: { count: number } = { count: 0 }
   private reaper: ReturnType<typeof setInterval> | undefined
@@ -421,7 +432,7 @@ export class SessionManager {
     return rows
   }
 
-  /** dispose 钩子：清 reaper + 关所有会话（幂等）。 */
+  /** dispose 钩子：清 reaper + 关所有会话 + 杀残留子进程（幂等）。 */
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
@@ -429,6 +440,39 @@ export class SessionManager {
     this.reaper = undefined
     const ids = [...this.sessions.keys()]
     await Promise.all(ids.map(id => this.closeSession(id, 'dispose').catch(() => undefined)))
+    // 最后一步（disposed 置位后仍执行）：不在册/已终态但仍挂着的子进程逐个杀树。
+    // close 失败或被移出 sessions 表的引擎进程若留在这里，会带着 stdio socket 活到宿主退出。
+    await this.reapLiveChildren()
+  }
+
+  /** 仍存活的引擎子进程数（测试断言 teardown 不泄漏用）。 */
+  liveChildCount(): number {
+    return this.children.size
+  }
+
+  /** 杀 children 里的残留：killTree 后等 exit（有界 2s），再移出集合。 */
+  private async reapLiveChildren(): Promise<void> {
+    const leftovers = [...this.children]
+    await Promise.all(leftovers.map(async (child) => {
+      if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+        this.children.delete(child)
+        return
+      }
+      await killTree(child).catch(() => undefined)
+      await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const finish = (): void => {
+          if (timer !== undefined) clearTimeout(timer)
+          child.off('exit', finish)
+          resolve()
+        }
+        child.once('exit', finish)
+        if (child.exitCode !== null || child.signalCode !== null) { finish(); return }
+        timer = setTimeout(finish, 2_000)
+        timer.unref?.()
+      })
+      this.children.delete(child)
+    }))
   }
 
   /** TTL：超过 idleMs 没活动的会话 → 先 close（能优雅就优雅）再杀树。 */
@@ -603,7 +647,20 @@ export class SessionManager {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      // POSIX：引擎自成进程组（组长 = 引擎 pid），killTree 按组杀才能带走浏览器孙进程。
+      detached: process.platform !== 'win32',
     })
+    this.children.add(child)
+    trackGroup(child.pid)
+    child.on('exit', () => {
+      this.children.delete(child)
+      untrackGroup(child.pid)
+      // exit 后立刻销毁 stdio：残留 socket 会撑住宿主事件循环（bridge:test 不自行退出的根因）。
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      child.stdin?.destroy()
+    })
+    child.on('error', () => { this.children.delete(child); untrackGroup(child.pid) })
     const state: SessionState = {
       id,
       child,
@@ -674,6 +731,9 @@ export class SessionManager {
         record: recordPath,
         // F80：回显本会话的生效 TTL（显式 0 = 不限；缺省 = 管理器缺省，逐字节不变）。
         idle_ttl_ms: state.idleMs ?? this.options.idleMs,
+        // 软默认：把"驾驶优先 + 取数并存"的选择点放在会话打开时（手工计划在此之前就已成形，
+        // 等到第一次 act 再提示已经晚了）。只提示、不拦手工、不改默认。
+        advisory: DRIVE_ADVISORY,
         ...flapFields,
       }
     } catch (error) {
@@ -1810,7 +1870,9 @@ export class SessionManager {
       out['reason'] = clip(response['command']['reason'], 1000)
     }
     // 驾驶面白名单（t7 契约：pilot/attached/status/.../terminal/active/closed/cmd/outcome）。
-    for (const key of ['status', 'proof', 'stop_code', 'steps', 'model_asks', 'out_dir', 'cmd', 'outcome'] as const) {
+    // segment 只在多段会话出现（`done` 后带新 goal 再 drive = 新段）；桥是手写白名单，
+    // 不登记进 session-contract 字段表，避免生成物 diff。
+    for (const key of ['status', 'proof', 'stop_code', 'steps', 'model_asks', 'out_dir', 'cmd', 'outcome', 'segment'] as const) {
       const v = response[key]
       if (typeof v === 'string' || typeof v === 'number') out[key] = v
     }
@@ -1903,7 +1965,36 @@ export class SessionManager {
     if (!isObj(raw)) return undefined
     const out: Record<string, unknown> = {}
     if (typeof raw['step_id'] === 'number') out['step_id'] = raw['step_id']
-    if (typeof raw['stop_code'] === 'string') out['stop_code'] = raw['stop_code']
+    if (typeof raw['stop_code'] === 'string') out['stop_code'] = raw['stop_code']    // 停驶恢复动作：桥只做有界投影（引擎已按 ≤3 生成；hint 按 cap 裁剪）。
+    if (Array.isArray(raw['resume_actions'])) {
+      const acts = (raw['resume_actions'] as unknown[]).filter(isObj).slice(0, 3).map((a) => {
+        const args = isObj(a['args']) ? a['args'] : {}
+        const hint = typeof args['hint'] === 'string' ? clip(args['hint'], BRIDGE_HANDOFF_CAPS.resumeActionHintMaxChars) : undefined
+        const skip = args['skip'] === true
+        return { cmd: 'resume' as const, args: { ...(hint === undefined ? {} : { hint }), ...(skip ? { skip: true } : {}) } }
+      }).filter((a) => a.args.hint !== undefined || a.args.skip === true)
+      if (acts.length > 0) out['resume_actions'] = acts
+    }
+
+    // 路线事实（驾驶准入批次）：派生停因/页面级路线/动作前否决/墙面/回程 URL。
+    // 键缺省 = 桥不补（旧形状不变）；墙面固定 host/path 两键，host 同源时为空串。
+    if (typeof raw['stop_reason'] === 'string') {
+      out['stop_reason'] = clip(raw['stop_reason'], BRIDGE_HANDOFF_CAPS.stopReasonMaxChars)
+    }
+    if (typeof raw['route_kind'] === 'string') {
+      out['route_kind'] = clip(raw['route_kind'], BRIDGE_HANDOFF_CAPS.routeKindMaxChars)
+    }
+    if (raw['blocked_before_action'] === true) out['blocked_before_action'] = true
+    if (isObj(raw['wall'])) {
+      const wall = raw['wall']
+      out['wall'] = {
+        host: typeof wall['host'] === 'string' ? clip(wall['host'], BRIDGE_HANDOFF_CAPS.wallHostMaxChars) : '',
+        path: typeof wall['path'] === 'string' ? clip(wall['path'], BRIDGE_HANDOFF_CAPS.wallPathMaxChars) : '',
+      }
+    }
+    if (typeof raw['from_url'] === 'string') {
+      out['from_url'] = clip(raw['from_url'], BRIDGE_HANDOFF_CAPS.fromUrlMaxChars)
+    }
     // 被 hosts 信封排除的 frame（引擎只给事实；`what_would_unblock` 已按它给出加 hosts 的建议）。
     const frames = this.frameExclusions(raw['frames_excluded'])
     if (frames !== undefined) out['frames_excluded'] = frames
@@ -2412,6 +2503,8 @@ export class SessionManager {
   private async terminate(state: SessionState, graceMs = 3_000): Promise<void> {
     if (state.dead) {
       await Promise.race([state.exitPromise, Promise.resolve()])
+      // 引擎是崩溃死的（不是我们杀的）：孙进程还在它的进程组里，组长没了组还在 → 仍要杀组。
+      if (state.child.pid !== undefined) killGroup(state.child.pid)
       return
     }
     const exited = await Promise.race([
@@ -2424,7 +2517,32 @@ export class SessionManager {
   }
 }
 
-/** 杀进程树：Windows 用 taskkill /T（浏览器孙进程），其它平台 SIGKILL 子进程。 */
+/**
+ * 仍在世的引擎进程组（组长 pid）：spawn 时登记、exit 时移除。宿主退出兜底据此杀组——
+ * 只 kill 不接管信号（不挂 SIGINT/SIGTERM，也不 unref 任何句柄）。
+ */
+const liveGroups = new Set<number>()
+let exitGroupHookInstalled = false
+
+/** 只杀进程组：pid = 组长（spawn detached）；ESRCH/EPERM（组已散/非组长）一律吞。 */
+function killGroup(pid: number): void {
+  if (process.platform === 'win32') return
+  try { process.kill(-pid, 'SIGKILL') } catch { /* ESRCH/EPERM：组已不存在或不是组长 */ }
+}
+
+function trackGroup(pid: number | undefined): void {
+  if (process.platform === 'win32' || pid === undefined) return
+  liveGroups.add(pid)
+  if (exitGroupHookInstalled) return
+  exitGroupHookInstalled = true
+  process.once('exit', () => { for (const groupPid of liveGroups) killGroup(groupPid) })
+}
+
+function untrackGroup(pid: number | undefined): void {
+  if (pid !== undefined) liveGroups.delete(pid)
+}
+
+/** 杀进程树：Windows 用 taskkill /T（浏览器孙进程），POSIX 杀 detached 进程组（回退单进程 kill）。 */
 export function killTree(child: ChildProcess): Promise<void> {
   const pid = child.pid
   if (pid === undefined) return Promise.resolve()
@@ -2436,7 +2554,12 @@ export function killTree(child: ChildProcess): Promise<void> {
       setTimeout(resolve, 3_000)
     })
   }
-  try { child.kill('SIGKILL') } catch { /* already gone */ }
+  try {
+    process.kill(-pid, 'SIGKILL')
+  } catch {
+    // 非组长/老路径（组不存在或没有权限）：回退只杀直接子进程。
+    try { child.kill('SIGKILL') } catch { /* already gone */ }
+  }
   return Promise.resolve()
 }
 

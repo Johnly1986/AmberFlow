@@ -22,17 +22,15 @@ import { amberflowHome } from "../support/amberflow-home.ts";import type { AnyPa
 import { urlOf } from "../engine/extraction.ts";
 import {
   PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
-  PILOT_DEFAULT_SUPERVISION, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
+  PILOT_DEFAULT_SUPERVISION, type PilotOptions, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
-import { PilotRuntime, type PilotSink } from "./pilot-runtime.ts";
-import { progressLineOf } from "./pilot-progress.ts";
-import { clipText } from "../support/text.ts";
-import { projectEffectivePolicy } from "./pilot-policy.ts";
-import { projectPilotIntent } from "./pilot-intent.ts";
-import { PILOT_ABSTAIN_REASON_MAX_CHARS } from "../support/session-contract.ts";
+import { PilotRuntime } from "./pilot-runtime.ts";
 import {
   driveCommandLine, driveCommandProblem, driveStartProblem, errMsg, isObj, nonEmpty,
 } from "./session-runtime-contract.ts";
+import { CaptureSink, mergeEvents, projectHandoff } from "./session-driver-projection.ts";
+// 投影 helper 的外部消费面（tools 的契约交叉校验/投影断言）留在本模块的导出名上。
+export { projectFrameExclusions, projectHandoff, projectStarted } from "./session-driver-projection.ts";
 
 /**
  * `--record` 落点回执（open / drive 家族统一）：动作行是**追加写**，Agent 在 run 中途就该能
@@ -52,308 +50,15 @@ export interface SessionPilotDeps {
   env?: NodeJS.ProcessEnv;
   /** 宿主会话（惰性创建；会话当前的 page 就是驾驶现场）。 */
   session: () => Promise<BrowserSession>;
-  /**
-   * 旁路记录钩子：把 pilot 的 `type:"drive"` 行交给会话 `--record` 流（`SessionRuntime` 注入）。
-   * 缺省 = 只写 pilot 自己的 trace——导出器另有 `readPilotTrace` 兼容入口。
-   */
+  /** 旁路记录钩子：pilot 的 `type:"drive"` 行并入会话 `--record` 流（缺省只写 pilot 自己的 trace）。 */
   recordPilot?: (line: PilotRecordLine) => void;
   /** 会话开了 `--record` 才捕获 before/after 状态（导出归纳 done 的原料；缺省不捕获）。 */
   captureStates?: boolean;
-  /**
-   * 每步进度行出口（`type:"drive_progress"`，无 `id`）：桥据此续期静默看门狗。
-   * 缺省 = 不转出（纯 pilot/测试路径逐字节不变）。
-   */
+  allowLoginWall?: boolean;   // --allow-login-wall：终端授权 → PilotOptions.appPolicy（app/engine 层）
+  /** 每步进度行出口（`type:"drive_progress"`，无 `id`）；缺省不转出（纯 pilot 路径逐字节不变）。 */
   emitProgress?: (line: Record<string, unknown>) => void;
 }
 
-/** 事件缓冲上限与单条上限（会话响应里的事件是**有界证据**，不是完整轨迹）。 */
-const MAX_EVENT_COUNT = 40;
-const MAX_EVENT_BYTES = 2048;
-const MAX_TEXT = 200;
-const MAX_WHY = 400;
-const MAX_HANDOFF_EVIDENCE_CHARS = 900;
-
-/** 未知值先按字符串强转再截断（截断语义唯一出处 = support/text.ts 的 `clipText`）。 */
-const clip = (v: unknown, max = MAX_TEXT): string => {
-  const text = typeof v === "string" ? v : String(v ?? "");
-  return clipText(text, max);
-};
-
-/** pilot_end 摘要里值得回给会话的字段（其余键不进事件投影）。 */
-const PILOT_END_KEYS = [
-  "ok", "verified", "proof", "degraded", "effective_policy", "intent", "retries", "abstains", "precondition_named", "supervision", "stop_code", "steps", "max_steps", "conf_floor", "model_asks", "rule_picks", "model_picks",
-  "handoffs", "fallbacks", "driver", "aborted", "failed_asks", "cache", "url", "attached",
-  "expect_url", "out_dir", "code", "reason", "last_error",
-] as const;
-
-/** weak_picks 有界投影（≤6：step/target/conf/picked_by；只报票面事实，不判优劣）。 */
-function projectWeakPicks(picks: PilotHandoff["weak_picks"]): Array<Record<string, unknown>> {
-  return (picks ?? []).slice(0, 6).map((p) => ({
-    step: p.step, target: clip(p.target, 120), conf: p.conf, picked_by: p.picked_by,
-  }));
-}
-
-/** 交接事实（停因专属事实 + 现场定位键）的文本上限（与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同一界）。 */
-const MAX_HANDOFF_FACT_TEXT = 300;
-
-/** 低置信 top-k 的投影上界（条数 / ref / label；与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同界）。 */
-const MAX_HANDOFF_TOP_K = 5;
-const MAX_TOP_K_REF_CHARS = 24;
-const MAX_TOP_K_LABEL_CHARS = 40;
-
-/** 被排除 frame 的投影上界（条数 / 单条 origin 字符；与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同界）。 */
-const MAX_FRAME_EXCLUSIONS = 8;
-const MAX_FRAME_ORIGIN_CHARS = 120;
-
-/**
- * 被排除 frame 的有界投影（`started` 事件与交接块**共用**，两个入口同一形状）。
- *
- * 只认结构完整的行（`index` 是数字），`origin` 按表界裁剪；空数组/非数组/全是被丢弃的
- * 畸形行 = `undefined`，调用方据此**不出现该键**（无排除帧时旧形状逐字节不变）。
- */
-export function projectFrameExclusions(raw: unknown): PilotHandoff["frames_excluded"] {
-  if (!Array.isArray(raw)) return undefined;
-  const out: Array<{ origin: string; index: number }> = [];
-  for (const item of raw) {
-    if (out.length >= MAX_FRAME_EXCLUSIONS) break;
-    if (!isObj(item) || typeof item["index"] !== "number" || !Number.isFinite(item["index"])) continue;
-    out.push({ origin: clip(item["origin"], MAX_FRAME_ORIGIN_CHARS), index: item["index"] });
-  }
-  return out.length === 0 ? undefined : out;
-}
-
-/**
- * 停因专属事实的顶层投影（无事实 = 键不出现，非对应停因的交接形状逐字节不变）。
- *
- * 文本项按表界裁剪；整数项按**固定键**重建（只认 `pool_size`/`asks` 与
- * `pool_size`/`forbidden`/`empty_labels`，多出的键不进投影），形状因此恒为紧凑形。
- */
-function projectStopFacts(h: PilotHandoff): Record<string, unknown> {
-  return {
-    ...(typeof h.nav_error === "string" ? { nav_error: clip(h.nav_error, MAX_HANDOFF_FACT_TEXT) } : {}),
-    ...(typeof h.off_envelope === "string" ? { off_envelope: clip(h.off_envelope, MAX_HANDOFF_FACT_TEXT) } : {}),
-    ...(isObj(h.model_abstain)
-      ? { model_abstain: { pool_size: h.model_abstain.pool_size, asks: h.model_abstain.asks } } : {}),
-    ...(Array.isArray(h.top_k) && h.top_k.length > 0
-      ? {
-        top_k: h.top_k.slice(0, MAX_HANDOFF_TOP_K).map((p) => ({
-          ref: clip(p.ref, MAX_TOP_K_REF_CHARS),
-          label: clip(p.label, MAX_TOP_K_LABEL_CHARS),
-          score: Math.round(p.score * 1000) / 1000,
-        })),
-      }
-      : {}),
-    ...(isObj(h.observation)
-      ? { observation: { pool_size: h.observation.pool_size, forbidden: h.observation.forbidden, empty_labels: h.observation.empty_labels } }
-      : {}),
-  };
-}
-
-/**
- * 现场定位键的顶层投影（`expect_url` / `needs_value` / `resume_hint`）：无事实 = 键不出现
- * （其它情形的交接形状逐字节不变）。
- *
- * 文本按表界裁剪；对象按**固定键**重建（`needs_value` 三键全在才投影、`resume_hint` 只认
- * `missed:true`），多出的键不进投影——引擎不补桥也不补，形状因此恒为紧凑形。
- */
-function projectLocatorFacts(h: PilotHandoff): Record<string, unknown> {
-  const need = h.needs_value;
-  const missed = h.resume_hint;
-  const needComplete = isObj(need)
-    && typeof need.target === "string" && typeof need.key === "string" && typeof need.ref === "string";
-  const missedComplete = isObj(missed) && missed.missed === true && typeof missed.hint === "string";
-  return {
-    ...(typeof h.expect_url === "string" ? { expect_url: clip(h.expect_url, MAX_HANDOFF_FACT_TEXT) } : {}),
-    ...(needComplete
-      ? { needs_value: {
-        target: clip(need.target, MAX_HANDOFF_FACT_TEXT),
-        key: clip(need.key, MAX_HANDOFF_FACT_TEXT),
-        ref: clip(need.ref, MAX_HANDOFF_FACT_TEXT),
-      } }
-      : {}),
-    ...(missedComplete
-      ? { resume_hint: { hint: clip(missed.hint, MAX_HANDOFF_FACT_TEXT), missed: true } }
-      : {}),
-  };
-}
-
-/**
- * evidence 超限退化后的键名清单（≤8 条）。
- *
- * 优先保留**停驶现场定位键**（存在就留），再按 evidence 的原插入序补足；输出仍按原插入序，
- * 所以未超限的投影逐字节不变，超限时的键序也不引入新的排列语义。
- */
-const EVIDENCE_LOCATOR_KEYS: readonly string[] = ["off_envelope", "expect_url", "needs_value", "resume_hint", "internal_error"];
-const EVIDENCE_KEY_LIMIT = 8;
-
-function boundedEvidenceKeys(evidence: Record<string, unknown>): string[] {
-  const present = Object.keys(evidence);
-  const pinned = present.filter((k) => EVIDENCE_LOCATOR_KEYS.includes(k));
-  const rest = present.filter((k) => !pinned.includes(k));
-  const picked = new Set([...pinned, ...rest.slice(0, Math.max(0, EVIDENCE_KEY_LIMIT - pinned.length))]);
-  return present.filter((k) => picked.has(k)).slice(0, EVIDENCE_KEY_LIMIT);
-}
-
-/**
- * 交接块的有界投影：只保留 pilot-contract 闭集字段；evidence 超限退化为键名清单。
- *
- * 键名清单**保现场**：优先留能定位停驶原因的键（越界落地页 / 期望页 / 未决值 / 落空点名），
- * 其余按原序补足。纯按插入序截前 8 键会把越界落地 URL 这类现场事实切掉——键序是实现细节，
- * 停驶现场不是（`off_envelope` 在 evidence 里恰是第 9 个键）。
- */
-export function projectHandoff(h: PilotHandoff): Record<string, unknown> {
-  const why = h.why_stuck;
-  const evidence = why.evidence ?? {};
-  let boundedEvidence: Record<string, unknown> = evidence;
-  try {
-    if (JSON.stringify(evidence).length > MAX_HANDOFF_EVIDENCE_CHARS) {
-      boundedEvidence = { truncated: true, keys: boundedEvidenceKeys(evidence) };
-    }
-  } catch {
-    boundedEvidence = {};
-  }
-  const refs = h.evidence_refs ?? {};
-  const frames = projectFrameExclusions(h.frames_excluded);
-  return {
-    stop_code: h.stop_code,
-    ...(h.low_confidence_kind === undefined ? {} : { low_confidence_kind: h.low_confidence_kind }),
-    ...projectStopFacts(h),
-    ...projectLocatorFacts(h),
-    ...(frames === undefined ? {} : { frames_excluded: frames }),
-    step_id: h.step_id,
-    goal_digest: clip(h.goal_digest),
-    why_stuck: { summary: clip(why.summary, MAX_WHY), evidence: boundedEvidence },
-    what_would_unblock: (h.what_would_unblock ?? []).slice(0, 3).map((s) => clip(s, MAX_WHY)),
-    evidence_refs: {
-      ...(refs.screenshot === undefined ? {} : { screenshot: clip(refs.screenshot, MAX_WHY) }),
-      ...(refs.dom === undefined ? {} : { dom: clip(refs.dom, MAX_WHY) }),
-      ...(refs.pool_snapshot === undefined ? {} : { pool_snapshot: clip(refs.pool_snapshot, MAX_WHY) }),
-      ...(refs.observe === undefined ? {} : { observe: clip(refs.observe, MAX_WHY) }),
-    },
-    url: clip(h.url),
-    ...(h.final_signal === undefined ? {}
-      : { final_signal: h.final_signal === null ? null : clip(h.final_signal, MAX_WHY) }),
-    ...(h.signal_source === undefined ? {} : { signal_source: clip(h.signal_source, 20) }),
-    ...(h.policy_refused === undefined ? {} : {
-      policy_refused: {
-        key: clip(h.policy_refused.key, 40),
-        requested: clip(h.policy_refused.requested, 200),
-        effective: h.policy_refused.effective,
-      },
-    }),
-    ...(h.precondition_named === undefined ? {} : {
-      precondition_named: {
-        name: h.precondition_named.name,
-        evidence: clip(h.precondition_named.evidence, 200),
-      },
-    }),
-    ...(h.abstain_reason === undefined ? {} : { abstain_reason: clip(h.abstain_reason, PILOT_ABSTAIN_REASON_MAX_CHARS) }),
-    ...(h.unblock_actions === undefined ? {} : {
-      unblock_actions: h.unblock_actions.slice(0, 3).map((a) => ({
-        cmd: clip(a.cmd, 20),
-        args: typeof a.args["value"] === "string" ? { value: clip(a.args["value"], 200) } : {},
-      })),
-    }),
-    ...(h.weak_picks === undefined || h.weak_picks.length === 0 ? {} : { weak_picks: projectWeakPicks(h.weak_picks) }),
-  };
-}
-
-/** `started` 事件的有界投影（开车现场：附着与否、落在哪一页、证据目录、被排除的 frame）。 */
-export function projectStarted(obj: Record<string, unknown>): Record<string, unknown> {
-  const frames = projectFrameExclusions(obj["frames_excluded"]);
-  return {
-    type: "started",
-    ok: obj["ok"] === true,
-    ...(obj["attached"] === true ? { attached: true } : {}),
-    ...(nonEmpty(obj["url"]) ? { url: clip(obj["url"]) } : {}),
-    ...(nonEmpty(obj["out_dir"]) ? { out_dir: clip(obj["out_dir"], MAX_WHY) } : {}),
-    ...(nonEmpty(obj["expect_url"]) ? { expect_url: clip(obj["expect_url"]) } : {}),
-    ...(frames === undefined ? {} : { frames_excluded: frames }),
-    ...(obj["code"] === undefined ? {} : { code: clip(obj["code"], 120) }),
-    ...(obj["reason"] === undefined ? {} : { reason: clip(obj["reason"], MAX_WHY) }),
-  };
-}
-
-/** `pilot_end` 摘要的有界投影（只回驱动事实，不回轨迹/证据内容）。 */
-function projectPilotEnd(obj: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const key of PILOT_END_KEYS) {
-    const value = obj[key];
-    if (value === undefined) continue;
-    if (typeof value === "string") out[key] = clip(value, 300);
-    else if (typeof value === "number" || typeof value === "boolean") out[key] = value;
-    else if (key === "effective_policy" && isObj(value)) {
-      const policy = projectEffectivePolicy(value);
-      if (policy !== null) out[key] = policy;
-    } else if (key === "intent") {
-      const intent = projectPilotIntent(value);
-      if (intent !== null) out[key] = intent;
-    } else if (isObj(value) && JSON.stringify(value).length <= 300) out[key] = value;
-  }
-  return out;
-}
-
-/**
- * 单条 pilot 事件 → 会话事件投影。三条硬约束：不回池/候选/槽值、每条带 `pilot:true`、
- * 超过单条上限时退化为「类型 + 截断标记」而不是把大对象塞进响应。
- */
-function projectEvent(obj: Record<string, unknown>): Record<string, unknown> {
-  const type = typeof obj["type"] === "string" ? obj["type"] : "event";
-  let out: Record<string, unknown>;
-  if (type === "handoff") {
-    const handoff = obj["handoff"];
-    out = {
-      type, pilot: true, unsolicited: true,
-      ...(isObj(handoff) ? { handoff: projectHandoff(handoff as unknown as PilotHandoff) } : {}),
-    };
-  } else if (type === "step_request") {
-    // agent 驾驶的候选投影：只回候选**条数**，明细留在 pilot 证据目录/会话 observe 面。
-    out = {
-      type, pilot: true, driver: obj["driver"], step: obj["step"], url: clip(obj["url"]),
-      pool_size: obj["pool_size"],
-      candidate_count: Array.isArray(obj["candidates"]) ? obj["candidates"].length : 0,
-    };
-  } else if (type === "started") {
-    out = { ...projectStarted(obj), pilot: true };
-  } else if (type === "pilot_end") {
-    out = { type, pilot: true, ...projectPilotEnd(obj) };
-  } else if (type === "log") {
-    out = { type, pilot: true, line: clip(obj["line"], 300) };
-  } else {
-    out = { ...obj, pilot: true };
-  }
-  const bytes = Buffer.byteLength(JSON.stringify(out), "utf8");
-  if (bytes <= MAX_EVENT_BYTES) return out;
-  return { type, pilot: true, truncated: true, bytes };
-}
-
-/** 捕获式 sink：把 pilot 运行时写出的 JSONL 事件收成有界缓冲区（按拍取走给响应）。 */
-class CaptureSink implements PilotSink {
-  private readonly buffer: Array<Record<string, unknown>> = [];
-  private readonly emit: ((line: Record<string, unknown>) => void) | undefined;
-
-  constructor(emit?: (line: Record<string, unknown>) => void) {
-    this.emit = emit;
-  }
-
-  respond(obj: Record<string, unknown>): void {
-    const projected = projectEvent(obj);
-    this.buffer.push(projected);
-    if (this.buffer.length > MAX_EVENT_COUNT) this.buffer.shift();
-    // 进度行立即转出（缓冲照旧）：让桥/人看见"这一步走完了"，而不是等 drive 返回。
-    if (this.emit !== undefined) {
-      const line = progressLineOf(obj);
-      if (line !== null) {
-        try { this.emit(line); } catch { /* 进度是旁路：转出失败不影响驾驶 */ }
-      }
-    }
-  }
-
-  /** 取走自上次取走以来的事件（响应里的事件是「本次调用产生的」，不是整段轨迹）。 */
-  take(): Array<Record<string, unknown>> {
-    return this.buffer.splice(0, this.buffer.length);
-  }
-}
 
 /** 取 driver 的模型咨询数：provider 在场走它自己的计数，否则走 pilot 本面计数兜底。 */
 interface PilotAskCounters {
@@ -374,10 +79,11 @@ function askCountOf(rt: PilotRuntime): number {
   }
 }
 
-function mergeEvents(a: Array<Record<string, unknown>>, b: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
-  const out = [...a, ...b];
-  return out.length <= MAX_EVENT_COUNT ? out : out.slice(out.length - MAX_EVENT_COUNT);
-}
+/**
+ * 同一会话最多可起的驾驶段数：完成一段后带新 goal 再 `drive` = 下一段；用满后必须开新会话
+ * （证据链随之断开）。常量而非请求字段/策略键：段数是引擎的生命周期事实，不由调用方调。
+ */
+const MAX_SEGMENTS = 4;
 
 /**
  * 会话内托管驾驶的状态机：持有附着式 PilotRuntime，跨调用保留账本/步史/预算/交接。
@@ -394,6 +100,8 @@ export class SessionPilotDriver {
   private readonly deps: SessionPilotDeps;
   private sink: CaptureSink | null = null;
   private rt: PilotRuntime | null = null;
+  /** 当前驾驶段号（首次 drive = 1；完成段上带新 goal 的 drive 进入下一段）。 */
+  private segment = 1;
   private closed = false;
   private lastStatusName = "idle";
 
@@ -409,12 +117,39 @@ export class SessionPilotDriver {
     return this.deps.runId;
   }
 
-  private get terminal(): boolean {
-    if (this.closed) return true;
+  /**
+   * 不可续终态：会话级关闭（driveClose）/abort/浏览器死亡——再续只能开新会话。
+   * 与「已完成」（`rt.done`）分开：完成段可以**另起一段**，不续跑。
+   */
+  private get nonResumable(): boolean {
     const rt = this.rt;
-    if (rt === null) return false;
-    return rt.done || rt.aborted || rt.stopCode === "final_signal_held"
-      || rt.stopCode === "browser_dead";
+    return this.closed || (rt !== null && (rt.aborted || rt.stopCode === "browser_dead"));
+  }
+
+  /** 已完成段（正因收尾，含 `final_signal_held`）：可另起一段，但本段不再续跑。 */
+  private get completed(): boolean {
+    return this.rt !== null && this.rt.done;
+  }
+
+  private get terminal(): boolean {
+    return this.nonResumable || this.completed;
+  }
+
+  /** 段号只在多段会话的响应里出现（单段响应逐字节不变）。 */
+  private segmentField(): Record<string, unknown> {
+    return this.segment > 1 ? { segment: this.segment } : {};
+  }
+
+  /**
+   * 已完成段让位给新段：先结清旧 run 的 trace 流与终态摘要（同 outDir 下按段命名），
+   * 再把 `rt` 交还给新段构造；旧 sink 的残留事件丢弃（响应只带本段事件）。
+   */
+  private async retireSegment(): Promise<void> {
+    const old = this.rt;
+    if (old === null) return;
+    try { await old.finish(null); } catch { /* 旧段收尾失败不阻断新段 */ }
+    this.rt = null;
+    this.takeEvents();
   }
 
   private statusName(): string {
@@ -446,6 +181,7 @@ export class SessionPilotDriver {
   private statusBody(rt: PilotRuntime): Record<string, unknown> {
     return {
       status: this.statusName(),
+      ...this.segmentField(),
       supervision: PILOT_DEFAULT_SUPERVISION,
       ...(rt.stopCode === null ? {} : { stop_code: rt.stopCode }),
       steps: rt.stepCount,
@@ -463,8 +199,9 @@ export class SessionPilotDriver {
   }
 
   /**
-   * 起驾驶（首次）或复用已存在的 driver：同一 session 只托管一个 pilot，重复 drive 不
-   * 新建第二份账本/浏览器；已终态则返回结构化 `drive_terminal`（不静默重启）。
+   * 起驾驶：首次 = 第 1 段；活跃 driver = 复用（不新建第二份账本/浏览器）；已完成段 + 新 goal
+   * = 下一段（同一 page、段号 +1，段数上限见 `MAX_SEGMENTS`）；不可续或段数用满 = 结构化
+   * `drive_terminal`（不静默重启，也不给续跑旧段的第三套语义）。
    */
   async start(req: Record<string, unknown>): Promise<Record<string, unknown>> {
     const invalid = driveStartProblem(req);
@@ -477,15 +214,32 @@ export class SessionPilotDriver {
         reason: "the pilot driver was closed by driveClose; start a new session to drive again",
       };
     }
-    if (this.rt !== null) {
-      if (this.terminal) {
+    const current = this.rt;
+    if (current !== null) {
+      if (current.aborted || current.stopCode === "browser_dead") {
         return {
           ok: false, session_id: this.sessionId, code: "drive_terminal",
           reason: "the pilot driver is terminal; start a new session to drive again",
-          stop_code: this.rt.stopCode,
+          stop_code: current.stopCode,
         };
       }
-      return { ok: true, session_id: this.sessionId, reused: true, ...this.statusBody(this.rt) };
+      // 完成段 + 新 goal = **新段**（同一 page、新预算/账本、段号 +1）；段数用满或无新 goal
+      // 才维持 `drive_terminal`（不给「续跑旧段」的第三套语义）。
+      if (current.done) {
+        if (!nonEmpty(req["goal"]) || this.segment >= MAX_SEGMENTS) {
+          return {
+            ok: false, session_id: this.sessionId, code: "drive_terminal",
+            reason: this.segment >= MAX_SEGMENTS
+              ? `the pilot driver has run its maximum of ${MAX_SEGMENTS} segments; start a new session to drive again`
+              : "the pilot driver is terminal; start a new session to drive again",
+            stop_code: current.stopCode,
+          };
+        }
+        await this.retireSegment();
+        this.segment += 1;
+      } else {
+        return { ok: true, session_id: this.sessionId, reused: true, ...this.statusBody(current) };
+      }
     }
     try {
       const session = await this.deps.session();
@@ -500,14 +254,19 @@ export class SessionPilotDriver {
         finalSignal: isObj(req["final_signal"]) ? req["final_signal"] as Record<string, unknown> : null,
         intent: isObj(req["intent"]) ? req["intent"] as never : null,
         expectUrl: nonEmpty(req["expect_url"]) ? String(req["expect_url"]) : null,
+        expectArrival: nonEmpty(req["expect_arrival"]) ? String(req["expect_arrival"]) : null,
         maxSteps: typeof req["max_steps"] === "number" ? req["max_steps"] : undefined,
         confFloor: typeof req["conf_floor"] === "number" ? req["conf_floor"] : undefined,
         policy: isObj(req["policy"]) ? req["policy"] as never : null,
+        // 终端授权走 app/engine 层（caller 的 drive.policy 仍被拒）。
+        appPolicy: this.deps.allowLoginWall === true ? { account: { allow_login_wall: true } } : null,
         rowFacts: isObj(req["row_facts"]) ? req["row_facts"] as never : null,
         driver: req["driver"] === "agent" ? "agent" : "model",
         slots: isObj(req["slots"]) ? { ...(req["slots"] as Record<string, string>) } : {},
         captureStates: this.deps.captureStates === true,
         outDir: this.outDir,
+        // 多段会话：同一 outDir 下按段隔离 handoff-/pilot-end-/states 文件名（首段 = 旧名）。
+        artifactTag: this.segment > 1 ? `s${this.segment}` : undefined,
         sessionFactory: this.deps.session,
         ownsSession: false,
         skipStartNavigation: true,
@@ -532,6 +291,7 @@ export class SessionPilotDriver {
       return {
         ok: true,
         session_id: this.sessionId,
+        ...this.segmentField(),
         attached: true,
         started,
         url: started["url"],
@@ -595,6 +355,7 @@ export class SessionPilotDriver {
     return {
       ok: true,
       session_id: this.sessionId,
+      ...this.segmentField(),
       pilot: true,
       attached: true,
       status: this.statusName(),

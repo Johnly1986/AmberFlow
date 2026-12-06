@@ -69,11 +69,15 @@ export function pilotEndSummary(input: PilotEndInput): Record<string, unknown> {
   };
 }
 
-/** 把终态摘要落到 run 目录（`pilot-end.json`），供非门禁 `tools/pilot-stats.ts` 读 asks/fallbacks 等。 */
-export function writePilotEnd(outDir: string, summary: Record<string, unknown>): boolean {
+/**
+ * 把终态摘要落到 run 目录（`pilot-end.json`；多段会话为 `pilot-end-<tag>.json`），
+ * 供非门禁 `tools/pilot-stats.ts` 读 asks/fallbacks 等。
+ */
+export function writePilotEnd(outDir: string, summary: Record<string, unknown>, artifactTag?: string): boolean {
   try {
     fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, "pilot-end.json"), JSON.stringify(summary, null, 2) + "\n");
+    const name = artifactTag === undefined || artifactTag === "" ? "pilot-end.json" : `pilot-end-${artifactTag}.json`;
+    fs.writeFileSync(path.join(outDir, name), JSON.stringify(summary, null, 2) + "\n");
     return true;
   } catch { return false; }
 }

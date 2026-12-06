@@ -23,11 +23,14 @@ const MAX_FAILURES = 3;
 export class PilotStateCapture {
   private readonly dir: string;
   private readonly log: (line: string) => void;
+  /** 多段会话的段标签（文件名前缀 `states/<tag>-*`）；缺省 = 旧名。 */
+  private readonly tag: string | undefined;
   private failures = 0;
 
-  constructor(dir: string, log: (line: string) => void) {
+  constructor(dir: string, log: (line: string) => void, artifactTag?: string) {
     this.dir = dir;
     this.log = log;
+    this.tag = artifactTag === undefined || artifactTag === "" ? undefined : artifactTag;
     // 目录创建失败与捕获失败同档：旁路降级，不把「开记录」变成会话启动失败。
     try { ensureDir(dir); } catch (e) {
       this.log(`state capture dir unavailable (${dir}): ${e instanceof Error ? e.message : String(e)}`);
@@ -43,7 +46,8 @@ export class PilotStateCapture {
   }
 
   private pathFor(step: number, phase: "before" | "after"): string {
-    return path.join(this.dir, `${step}-${phase}.json`);
+    const name = this.tag === undefined ? `${step}-${phase}.json` : `${this.tag}-${step}-${phase}.json`;
+    return path.join(this.dir, name);
   }
 
   /**

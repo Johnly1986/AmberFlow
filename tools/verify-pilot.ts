@@ -25,6 +25,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PilotRuntime, type PilotSink } from "../src/app/pilot-runtime.ts";
+import { resumeActionsFor } from "../src/app/pilot-handoff.ts";
+import { hintMatch } from "../src/engine/rules.ts";
 import { arrivalSuspected } from "../src/app/pilot-arrival.ts";
 import { abstainReasonOf as abstainReasonName } from "../src/app/pilot-attribution.ts";
 import { projectPilotIntent } from "../src/app/pilot-intent.ts";
@@ -186,6 +188,92 @@ async function pageValue(rt: PilotRuntime, selector: string): Promise<string> {
 }
 
 /* ------------------------------------------------------------------ 场景表 */
+
+/**
+ * 离屏目标：折叠线以下的可点目标是**可达**的，pilot 应先滚入视口再执行，
+ * 而不是把 `unhittable:offscreen` 记成拒绝、禁选候选、交权。
+ */
+async function scenarioOffscreenRescue(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/offscreen.html`, goal: "Click the bottom target link",
+    finalSignal: { css_exists: "#detail" }, maxSteps: 3,
+  });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "final_signal_held",
+      `an offscreen target is reachable after scroll: ${JSON.stringify(lastHandoffOrEmpty(events)).slice(0, 400)}`);
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1, "one driving step");
+    assert.equal(drives[0]["ok"], true, "the scroll rescue makes the click succeed");
+    assert.ok(String(drives[0]["url"]).includes("detail.html"), "navigation happened");
+    assert.equal(events.filter((e) => e["type"] === "handoff").length, 0, "no handoff for an offscreen target");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/**
+ * 停驶恢复动作（纯函数）：model-unsure 的低置信给 ≤3 条自证唯一 hint + skip；
+ * 池空/其它归因不给（键缺失 = 旧形状不变）。
+ */
+async function scenarioResumeActionsPure(): Promise<void> {
+  const pool = {
+    e0: { ref: "e0", tag: "a", label: "Learn more", full_label: "Learn more", href: "https://example.com/more" },
+    e1: { ref: "e1", tag: "button", label: "Accept", full_label: "Accept" },
+  } as unknown as Parameters<typeof resumeActionsFor>[0]["pool"];
+  const acts = resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool, forbidden: new Set(), signal: null,
+  });
+  assert.ok(acts.length >= 2, `model-unsure 低置信给出恢复动作：${JSON.stringify(acts)}`);
+  const first = acts[0]!;
+  assert.equal(first.cmd, "resume");
+  assert.equal(typeof first.args.hint, "string", "第一条是照抄即执行的 hint");
+  assert.equal(hintMatch(first.args.hint!, pool!), "e0", "hint 在本池恰好唯一命中");
+  assert.equal(acts[acts.length - 1]!.args.skip, true, "最后一条是 skip 兜底");
+  assert.deepEqual(resumeActionsFor({
+    stop: "low_confidence", kind: "observation-empty", pool: null, forbidden: new Set(), signal: null,
+  }), [], "池空不给 resume_actions");
+  assert.deepEqual(resumeActionsFor({
+    stop: "target_ambiguous", kind: null, pool, forbidden: new Set(), signal: null,
+  }), [], "其它停因本版不给");
+}
+
+/**
+ * 歧义恢复动作：宽 hint 撞多个候选时，交接带 **各自自证唯一** 的 resume 串（互不相同），
+ * 且照抄其中一条能真正执行；ref 不出引擎、只回字符串。
+ */
+async function scenarioAmbiguityResumeActions(origin: string): Promise<void> {
+  const { rt, events } = await boot({ url: `${origin}/ambiguous.html`, goal: "expand the details", maxSteps: 3 });
+  try {
+    // 先跑一次交出交接（决策源不可达 = 诚实停），resume 才有"打开的交接"可解除。
+    assert.equal(await rt.drive(), "no_model_runtime");
+    assert.equal(await rt.handleLine('{"cmd":"resume","hint":"button"}'), "drive");
+    const stop = await rt.drive();
+    assert.equal(stop, "target_ambiguous", `宽 hint 必须歧义停：${JSON.stringify(lastHandoffOrEmpty(events)).slice(0, 300)}`);
+    const handoff = lastHandoff(events);
+    const acts = handoff["resume_actions"] as Array<Record<string, unknown>> | undefined;
+    assert.ok(Array.isArray(acts) && acts.length >= 2, `歧义交接带恢复动作：${JSON.stringify(handoff["resume_actions"])}`);
+    const hints = acts!
+      .map((a) => (a["args"] as Record<string, unknown> | undefined)?.["hint"])
+      .filter((h): h is string => typeof h === "string");
+    assert.equal(hints.length, 2, `两条自证 hint：${JSON.stringify(hints)}`);
+    assert.equal(new Set(hints).size, hints.length, "hint 互不相同");
+    const pool = rt.lastPool;
+    assert.ok(pool !== null, "歧义现场保留了池");
+    for (const hint of hints) {
+      assert.notEqual(hintMatch(hint, pool!), null, `hint 在池内恰好唯一命中：${hint}`);
+    }
+    assert.equal((acts![acts!.length - 1]!["args"] as Record<string, unknown>)["skip"], true, "末尾是 skip 兜底");
+
+    // 照抄一条 → 真正执行（不是再歧义一次）。
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "resume", hint: hints[0] })), "drive");
+    await rt.drive();
+    const clicked = events.filter((e) => e["type"] === "drive" && e["op"] === "click" && e["ok"] === true);
+    assert.ok(clicked.length >= 1, "照抄的 hint 执行了点击");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
 
 /** §3.2①：rules 面零模型到达——goal 词面命中、声明信号成立、零咨询。 */
 async function scenarioArrival(origin: string): Promise<void> {
@@ -960,6 +1048,109 @@ async function scenarioArrivalGate(_origin: string): Promise<void> {
   }), "arrival-suspected", "交接归因用专属原因");
 }
 
+
+/**
+ * 路线准入的运行时臂（事故几何：目标词命中跨源登录入口）。
+ *
+ * 纯函数臂在 `verify:route-class`；这里只钉运行时顺序——候选级过滤发生在规则档**命中之前**，
+ * 所以同一页的同站目标仍被零票命中，而跨源登录入口既不被规则档点、也不被"先点再否决"。
+ */
+async function scenarioRouteCrossOrigin(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-link.html`, goal: "Open the example dashboard", maxSteps: 3,
+  });
+  try {
+    const stop = await rt.drive();
+    // 规则档准入后池内无合格候选 ⇒ 走模型面；本 lane 决策源不可达 ⇒ 如实 no_model_runtime。
+    assert.equal(stop, "no_model_runtime", "the polluted anchor must not be executable by the rule tier");
+    assert.equal(drivesOf(events).length, 0, "zero driving steps: the cross-origin login anchor was never clicked");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioRouteSameSiteKept(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-mixed.html`, goal: "Open the example dashboard", finalSignal: { css_exists: "#detail" },
+    maxSteps: 4,
+  });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "final_signal_held", "the same-site target stays rule-eligible");
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1, "one driving step");
+    assert.equal(drives[0]["picked_by"], "rule", "zero-model rule pick");
+    assert.ok(String(drives[0]["target"]).includes("Example detail"), "the same-site link is the one picked");
+    assert.equal(drives[0]["route_kind"], "on-route", "per-step route class is recorded");
+    assert.equal(drives[0]["pick_authority"], "rule", "pick authority is distinct from picked_by");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 页面级账号墙：已站在登录页（同 host）且未声明授权 ⇒ 0 步、0 票、停在墙前。 */
+async function scenarioWallPageStop(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/login.html`, goal: "Open the dashboard", maxSteps: 3,
+  });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "off_task_page", "a login page is not driven by default");
+    assert.equal(drivesOf(events).length, 0, "no action is attempted on the wall");
+    const handoff = lastHandoff(events);
+    assert.equal(handoff["stop_reason"], "account_wall_after", "derived stop reason names the wall");
+    assert.equal(handoff["route_kind"], "account-wall", "route class is surfaced at the top level");
+    assert.equal("blocked_before_action" in handoff, false, "nothing was blocked before an action here");
+    const hints = (handoff["what_would_unblock"] as string[]).join(" ");
+    assert.ok(hints.includes("--allow-login-wall"), "unblock names the reachable authorization switch");
+    assert.equal(hints.includes("drive.policy"), false,
+      "unblock must not point at the caller-level key (the contract rejects it)");
+    assert.equal(hints.includes("--expect-url"), false, "a wall stop must not blame --expect-url");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 授权后不拦：声明 allow_login_wall 即恢复普通驾驶（本 lane 停在决策源，而不是停在墙前）。 */
+async function scenarioWallAllowed(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/login.html`, goal: "Open the dashboard", maxSteps: 3,
+    appPolicy: { account: { allow_login_wall: true } },
+  });
+  try {
+    const stop = await rt.drive();
+    assert.notEqual(stop, "off_task_page", "the declared wall is drivable");
+    const handoff = lastHandoffOrEmpty(events);
+    assert.notEqual(handoff["stop_reason"], "account_wall_after", "no wall stop after the declaration");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/** 声明式到站：expect_arrival 命中即停（规则档 1 步、0 模型票），完成仍只认信号。 */
+async function scenarioExpectArrival(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/home.html`, goal: "Open the detail page", maxSteps: 4,
+    expectArrival: "/detail.html",
+  });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "low_confidence", "arrival stops without inventing a completion");
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1, "exactly one action before arrival");
+    const handoff = lastHandoff(events);
+    assert.equal(handoff["abstain_reason"], "arrival-suspected", "attribution names the arrival");
+    const hints = (handoff["what_would_unblock"] as string[]).join(" ");
+    assert.ok(hints.includes("--final-signal"), "unblock gives the copyable completion signal");
+    assert.equal(hints.includes("调题面"), false, "arrival is not a wording problem");
+    const summary = String((handoff["why_stuck"] as Record<string, unknown>)["summary"]);
+    assert.ok(summary.includes("已到站"), "the summary names the arrival: " + summary);
+    assert.equal(summary.includes("该调题面或换问法"), false, "arrival is not a wording problem: " + summary);
+    assert.equal(summary.includes("先查抽取"), false, "an arrived empty pool is expected, not a probe defect");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
 
 /**
  * §3.2③ 危险动作：default-deny 拒绝且不可越过——点击被拒（无导航）、连续拒 = inert 停，
@@ -2504,6 +2695,11 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["continue 接上同一驾驶段（预算段可续）", scenarioBudgetContinue],
   ["continue 守卫（越界拒绝/上限）", scenarioContinueGuards],
   ["达成态门（URL 命中且无可行动相关行 → 交接）", scenarioArrivalGate],
+  ["路线准入：跨源登录链接不被规则档点（0 点）", scenarioRouteCrossOrigin],
+  ["路线准入：同页同站目标仍被规则档命中", scenarioRouteSameSiteKept],
+  ["账号墙：页面级守卫 0 步 0 票停（未授权）", scenarioWallPageStop],
+  ["账号墙：声明 allow_login_wall 后不拦", scenarioWallAllowed],
+  ["到站声明：expect_arrival 命中即停（1 步 0 票）", scenarioExpectArrival],
   ["危险 default-deny 不可越过", scenarioDangerous],
   ["app waiver 放行危险动作（声明期+计数）", scenarioDangerousWaiver],
   ["未知异常 → handoff evidence.internal_error", scenarioInternalError],
@@ -2538,6 +2734,9 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["attach：about:blank 起步不造空串信封", scenarioAttachAboutBlank],
   ["frame 排除→显式证据+加入 hosts 建议", scenarioFrameExcluded],
   ["attach：注入会话+跳过导航+不关宿主", scenarioAttachSession],
+  ["停驶恢复：resume_actions 自证唯一 + 只对 model-unsure", scenarioResumeActionsPure],
+  ["歧义恢复：target_ambiguous 带自证 hint + skip", scenarioAmbiguityResumeActions],
+  ["离屏目标：滚入视口再点（不交接）", scenarioOffscreenRescue],
 ];
 
 async function main(): Promise<number> {

@@ -526,6 +526,8 @@ function runCli(args: string[], env: NodeJS.ProcessEnv, dir: string): Promise<Ch
 /** 无 DISPLAY 时 headful 启动失败：config_error + 建议 + 会话不终结。 */
 async function assertHeadfulWithoutDisplay(dir: string): Promise<void> {
   // 显式 unset DISPLAY（env 里给空串等价于"没有可用 X"；这里用 delete 语义的子进程环境）。
+  // 同时显式禁用 Xvfb 兜底：宿主机装了 Xvfb 时应用层会自动补虚拟屏，headful 就不会失败——
+  // 本组钉的是"启动失败 → config_error + 可行动建议"，必须把兜底也钉成不可用。
   const env: NodeJS.ProcessEnv = { ...SESSION_ENV };
   delete env["DISPLAY"];
   const reqFile = path.join(dir, "headful.jsonl");
@@ -533,7 +535,7 @@ async function assertHeadfulWithoutDisplay(dir: string): Promise<void> {
   const out = await runCli([
     "session", "--headful", "--input", reqFile, "--out", path.join(dir, "headful-out"),
     "--idle-timeout-ms", String(SESSION_TIMEOUT_MS),
-  ], { ...env, DISPLAY: "" }, dir);
+  ], { ...env, DISPLAY: "", AMBERFLOW_XVFB_BIN: "/nonexistent/Xvfb" }, dir);
   const lines = out.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "")
     .flatMap((l) => { try { return [JSON.parse(l) as Record<string, unknown>]; } catch { return []; } });
   const ends = lines.filter((o) => o["type"] === "session_end");

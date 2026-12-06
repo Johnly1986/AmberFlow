@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pilot acceptance: wall-mixed</title>
+</head>
+<body>
+  <!-- 同一页同时有：跨源登录入口（href 命中目标词，事故形状）+ 同站目标。
+       准入过滤不得连带误杀同站目标：规则档必须命中后者。 -->
+  <main>
+    <p><a id="signin" href="https://accounts.example.com/ServiceLogin?hl=en&continue=https%3A%2F%2Fwww.example.com%2Fmaps">Sign in</a></p>
+    <p><a id="detail-link" href="detail.html">Example detail</a></p>
+  </main>
+</body>
+</html>

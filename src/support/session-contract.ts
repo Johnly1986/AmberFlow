@@ -34,7 +34,6 @@ export const SESSION_ENGINE_REQUEST_TYPES = [
   "open", "goto", "observe", "act", "read", "extract", "waitFor", "signal", "snapshot", "mark", "tab",
   "drive", "driveCommand", "driveStatus", "driveClose", "close",
 ] as const;
-export type SessionEngineRequestType = (typeof SESSION_ENGINE_REQUEST_TYPES)[number];
 
 /** 引擎支持、桥工具面不暴露的协议内部 op（`mark` = 人工标记写轨迹）。 */
 export const SESSION_INTERNAL_OPS = ["mark"] as const;
@@ -48,7 +47,6 @@ export const SESSION_BRIDGE_OPS = [
   "open", "goto", "observe", "act", "read", "extract", "signal", "wait_for", "snapshot", "tab",
   "drive", "drive_command", "drive_status", "drive_close", "close", "list",
 ] as const;
-export type SessionBridgeOp = (typeof SESSION_BRIDGE_OPS)[number];
 
 /** 桥本地处理、不进引擎请求线的 op。 */
 export const SESSION_BRIDGE_ONLY_OPS = ["list"] as const;
@@ -169,7 +167,7 @@ export const SESSION_WATCHDOG = {
  * 界（原样透传或值域天然有界）。字符类与条数类混在同一列，行注释标明单位——
  * 它们都是「同一字段在不同面的上限」，这才是本表要冻结的事实。
  *
- * 逐列出处：引擎列 = `src/app/session-driver.ts` 的 `projectHandoff`/事件投影；桥列 =
+ * 逐列出处：引擎列 = `src/app/session-driver-projection.ts` 的 `projectHandoff`/事件投影；桥列 =
  * `BRIDGE_HANDOFF_CAPS` 生成物（消费侧在桥 `session.ts` 的 `driveHandoff`；只有带
  * `bridgeKey` 的字符界行进生成物，**键数类**行没有字符界可生成——桥按固定键重建形状）；
  * `why_stuck.evidence` 只存在于引擎响应（桥面整体丢弃，故 `exposed:null`）——桥不是超集。
@@ -181,6 +179,14 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   // 停因闭集字段：值域有界（`PILOT_STOP_CODES` / 步号），三层都不裁剪。
   { field: "step_id", exposed: "step_id", producer: null, engine: null, bridge: null, note: "步号（整数，值域有界）" },
   { field: "stop_code", exposed: "stop_code", producer: null, engine: null, bridge: null, note: "停因闭集（`PILOT_STOP_CODES`，不裁剪）" },
+  // 路线事实（驾驶准入批次）：停因闭集之外的**派生**口径，值域都是闭集/布尔，只做有界化。
+  { field: "stop_reason", exposed: "stop_reason", bridgeKey: "stopReasonMaxChars", producer: null, engine: null, bridge: 32, note: "派生停因闭集（`PILOT_STOP_REASONS`；仅 off_task_page 出现）" },
+  { field: "route_kind", exposed: "route_kind", bridgeKey: "routeKindMaxChars", producer: null, engine: null, bridge: 32, note: "页面级路线类（闭集；本版只产 account-wall/on-route）" },
+  { field: "blocked_before_action", exposed: "blocked_before_action", producer: null, engine: null, bridge: null, note: "动作前否决（布尔；真才出现，键缺省不补）" },
+  { field: "wall", exposed: "wall", producer: 2, engine: 2, bridge: 2, note: "被否决/撞上的账号墙面键数（host/path 两键；无墙不出现）" },
+  { field: "wall[].host", exposed: "wall", bridgeKey: "wallHostMaxChars", producer: 120, engine: 120, bridge: 120, note: "墙面的 host（字符；同源墙为空串）" },
+  { field: "wall[].path", exposed: "wall", bridgeKey: "wallPathMaxChars", producer: 200, engine: 200, bridge: 200, note: "墙面的 path（字符；剥 query/fragment）" },
+  { field: "from_url", exposed: "from_url", bridgeKey: "fromUrlMaxChars", producer: 400, engine: 400, bridge: 400, note: "停下前一刻的任务页 URL（字符；动作前否决时可 redirect 回去）" },
   // 低置信三义分类：值域是闭集（`LOW_CONFIDENCE_KINDS`），桥面只做有界化（闭集外的值原样透传）。
   { field: "low_confidence_kind", exposed: "low_confidence_kind", bridgeKey: "lowConfidenceKindMaxChars", producer: null, engine: null, bridge: 32, note: "低置信三义分类（闭集；仅 low_confidence 停因出现）" },
   // 停因专属事实：文本项 300 三层同界（producer 界 = `pilot-evidence` 的 HANDOFF_FACT_TEXT_MAX）；
@@ -199,6 +205,9 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   { field: "needs_value[]", exposed: "needs_value", bridgeKey: "needsValueItemMaxChars", producer: 300, engine: 300, bridge: 300, note: "单条值需求文本（target/key/ref 各自；字符）" },
   { field: "resume_hint", exposed: "resume_hint", producer: 2, engine: 2, bridge: 2, note: "落空点名事实的键数（hint/missed 两键；仅落空后第一次交接出现）" },
   { field: "resume_hint[].hint", exposed: "resume_hint", bridgeKey: "resumeHintMaxChars", producer: 300, engine: 300, bridge: 300, note: "落空的 resume 点名原文（字符）" },
+  // 可直接执行的停驶恢复（只对 low_confidence(model-unsure) 给；≤3 条，hint 自证唯一）。
+  { field: "resume_actions", exposed: "resume_actions", producer: 3, engine: 3, bridge: 3, note: "照抄即执行的 resume 动作条数（hint 或 skip；其它停因不出现）" },
+  { field: "resume_actions[].args.hint", exposed: "resume_actions", bridgeKey: "resumeActionHintMaxChars", producer: null, engine: 300, bridge: 300, note: "单条恢复 hint（字符；自证唯一，池过期按 missedHint 落空）" },
   // 被排除 frame：`started` 事件与交接块顶层**共用**一份有界投影（引擎 `projectFrameExclusions`）。
   // 条数 producer ≤6（`frameExclusionsOf`；同一份数组也进 `why_stuck.evidence`，那处 ≤6 的旧承诺
   // 不变）→ 引擎/桥投影界 8 条；单条 origin 未设生成侧界 → 120 → 120 字符。

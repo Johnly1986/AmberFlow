@@ -42,9 +42,11 @@ export function abstainReasonOf(a: {
   if (a.hasPrecondition) return null;
   if (a.stop === "needs_value") return "needs-human-value";
   if (a.stop !== "low_confidence") return null;
+  // 到站优先于"池空"：声明式到达时池空正是*预期*（目标页没有可点的东西），
+  // 把它报成 no-valid-target 会把"已到站"误导成"抽取坏了"。
+  if (a.arrivalSuspected === true) return "arrival-suspected";
   if (a.observation !== undefined && a.observation.pool_size === 0) return "no-valid-target";
   if (a.modelAbstained) return "no-valid-target";
-  if (a.arrivalSuspected === true) return "arrival-suspected";
   return null;
 }
 

@@ -41,6 +41,7 @@ import { createShadowRecorder, isRescueShadowEnabled, type ShadowRecorder } from
 import { shadowManualOutcome, RescueRequestBuilder, lastManualFactsFromTrace, rescueField } from "./intervention-adapter.ts";
 import { loadSource } from "../data/datasource.ts";
 import { BrowserMiddleware, browserSession, type BrowserSession, type DecisionStateMetrics, type ExecutedAction, type SkippedAction, type StepStateRecord } from "../engine/executor.ts";
+import { lastXvfbProblem, startHeadfulDisplay, type HeadfulDisplayHandle } from "./headful-display.ts";
 import { urlOf } from "../engine/extraction.ts";
 import { runExecution } from "../engine/run-execution.ts";
 // 未用（**必须保留**）：app-adapters 模块顶层有 5 处 registerAppAdapter() 注册副作用。
@@ -194,12 +195,12 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
   let envUserAgent: string | undefined;
   // task-21/D-1：浏览器启动事实（env.browser 一等证据；会话收尾时从 liveSession 读）。
   let envBrowser: NonNullable<BrowserSession["envBrowser"]> | undefined;
+  let headfulDisplay: HeadfulDisplayHandle | null = null;
   /** 每次 ctx.step/arrive 的执行报告 → 决策账（与 runApp 同一份 `summarizeDecisions`）。 */
   const decisionSteps: TraceStep[] = [];
   /** 每个 `ctx.step` 一次 mw.run；这里按调用顺序保留它的动作 trace，供 step_traces 补 hows/descs/methods。 */
   const decisionStepGroups: TraceStep[][] = [];
-  // §8 步 2 影子模式记录器：仅 AMBERFLOW_RESCUE_SHADOW=1 创建；收尾 flush 到
-  // outDir/rescue-shadow.json（sidecar 不进 result/trace/report；失败静默）。
+  // §8 步 2 影子记录器：仅 AMBERFLOW_RESCUE_SHADOW=1 创建；收尾 flush 到 outDir/rescue-shadow.json（失败静默）。
   let rescueShadow: ShadowRecorder | null = null;
   /**
    * 内核回调里赋值的运行结果事实：TS 的控制流分析看不见闭包内的赋值，收尾读取经这个
@@ -225,6 +226,7 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
     maxSteps: opts.maxSteps,
     createSession: async () => {
       const device = (pack.device ?? null) as Parameters<typeof browserSession>[1];
+      if (own && opts.headful === true && (headfulDisplay = await startHeadfulDisplay(true)) === null && lastXvfbProblem() !== null) console.error(`display: xvfb failed — ${lastXvfbProblem()}`); // browserSession 不收 env：DISPLAY 走进程环境
       return own
         ? browserSession(opts.headful !== true, device, pack.policy?.browser ?? null)
         : opts.sessionFactory!();
@@ -416,8 +418,8 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
       }
       else throw e;
     } finally {
-      // B2（P5）：先读会话事实再关会话（关了就读不到 final_url 了）；读失败按缺键处理，
-      // 不让证据采集影响运行结果本身。字段语义见 `AppRunEnv`。
+      await headfulDisplay?.close();
+      // B2（P5）：先读会话事实再关会话（读失败按缺键处理，不让证据采集影响运行结果）。
       const liveSession = run.peekSession();
       if (liveSession !== null) {
         // task-21/D-1：浏览器启动事实（binary_basename/headless/persistent_profile）——

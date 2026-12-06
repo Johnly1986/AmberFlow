@@ -126,12 +126,18 @@ export const BRIDGE_SESSION_WATCHDOG = {
 
 /** 交接块桥面 cap（`bridge` 列；字段×各层全表见 src/support/session-contract.ts 的 SESSION_HANDOFF_CAP_TABLE）。 */
 export const BRIDGE_HANDOFF_CAPS = {
+  stopReasonMaxChars: 32,
+  routeKindMaxChars: 32,
+  wallHostMaxChars: 120,
+  wallPathMaxChars: 200,
+  fromUrlMaxChars: 400,
   lowConfidenceKindMaxChars: 32,
   navErrorMaxChars: 300,
   offEnvelopeMaxChars: 300,
   expectUrlMaxChars: 300,
   needsValueItemMaxChars: 300,
   resumeHintMaxChars: 300,
+  resumeActionHintMaxChars: 300,
   framesExcludedMaxItems: 8,
   frameExcludedOriginMaxChars: 120,
   goalDigestMaxChars: 300,

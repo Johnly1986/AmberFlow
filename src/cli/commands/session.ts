@@ -174,6 +174,8 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
         "target-resolution": { type: "string" },
         // 有头窗口尺寸：maximized（最大化，保留浏览器 chrome）| fullscreen（全屏，F11 语义）。
         window: { type: "string" },
+        // 操作者显式授权账号墙（缺省拒绝）：驾驶面默认不把用户送进登录页。
+        "allow-login-wall": { type: "boolean" },
       },
     });
   } catch (err) {
@@ -275,6 +277,8 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
     inputFile: typeof v.input === "string" ? path.resolve(ctx.cwd, v.input) : null,
     // A2：缺省 fail（会话不再在歧义上"随便点第一个"）；--on-ambiguous act 恢复旧行为。
     onAmbiguous: onAmbiguousRaw === "act" ? "act" : "fail",
+    // 账号墙授权：终端 flag 是 operator 层，进 pilot 的 appPolicy（不是 caller 的 drive.policy）。
+    ...(v["allow-login-wall"] === true ? { allowLoginWall: true } : {}),
     // P0-C：缺省由 sessionTargetResolution 归一成 "declared"（这里只透传显式声明）。
     ...(targetResolutionRaw === undefined ? {} : { targetResolution: targetResolutionRaw }),
     ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),

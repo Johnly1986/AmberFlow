@@ -5,6 +5,7 @@
  * stopCode/handoffCount、计数与 trace/事件写出，本函数只返回交接块与两项计数事实。
  */
 import type { AnyPage } from "../engine/executor.ts";
+import { hintMatch, suggestHints } from "../engine/rules.ts";
 import type { PickProposal } from "../engine/executor-types.ts";
 import { urlOf } from "../engine/extraction.ts";
 import type { ElemPool } from "../engine/elem-model.ts";
@@ -15,8 +16,9 @@ import {
   topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
 } from "./pilot-evidence.ts";
 import { attributionFacts } from "./pilot-attribution.ts";
+import { pageRouteOf } from "./pilot-route.ts";
 import { unblockHintsFor } from "./pilot-contract.ts";
-import type { FrameExclusion, PilotHandoff, PilotPolicyRefused, PilotStopCode } from "./pilot-contract.ts";
+import type { FrameExclusion, PilotHandoff, PilotPolicyRefused, PilotResumeAction, PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
 import type { PilotLedger } from "./pilot-ledger.ts";
 import type { DrivingStep } from "./pilot-tree.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
@@ -46,12 +48,64 @@ export interface HandoffContext {
   valueNeed: ValueNeed | null;
   missedHint: string | null;
   finalSignal: Record<string, unknown> | null;
+  /** 派生停因（路线类）：`stop_code` 不变，这一类说明"为什么停在这"。 */
+  stopReason?: PilotStopReason | null;
+  /** 撞墙/漂移后要回来的任务页（动作前否决时 = 当前页）。 */
+  routeFromUrl?: string | null;
+  /** 被否决/撞上的账号墙入口面（host+path）。 */
+  wallFace?: string | null;
+  /** 歧义恢复素材（自证唯一 hint 串；只来自 target_ambiguous）。 */
+  stuckHints?: string[];
 }
 
 export interface HandoffResult {
   handoff: PilotHandoff;
   abstain: boolean;
   precondition: boolean;
+}
+
+/** `host/path` 面拆成结构化 `{host, path}`（`/path` 形态 = 同源，host 留空）。 */
+function wallFaceOf(face: string): { host: string; path: string } {
+  if (face.startsWith("/")) return { host: "", path: face };
+  const slash = face.indexOf("/");
+  return slash < 0 ? { host: face, path: "" } : { host: face.slice(0, slash), path: face.slice(slash) };
+}
+
+/**
+ * 停驶恢复动作：把"resume 带 hint 点名"从一句人话变成**可照抄的字符串**。
+ *
+ * 只服务 `low_confidence(model-unsure)`——池空（observation-empty）无串可给，
+ * all-forbidden 给了也会被账本挡，arrival/账号墙不属于这一类。
+ * hint 由 `suggestHints` 自证唯一（`hintMatch` + `hintCandidates` 双证）；池在 resume 前
+ * 过期时，消费端走既有 `missedHint` fail-closed 路径，不会误点。
+ */
+export function resumeActionsFor(a: {
+  stop: PilotStopCode;
+  kind: string | null;
+  pool: ElemPool | null;
+  forbidden: ReadonlySet<string>;
+  signal: { probs?: Record<string, number> } | null | undefined;
+  max?: number;
+}): PilotResumeAction[] {
+  if (a.stop !== "low_confidence" || a.kind !== "model-unsure" || a.pool === null) return [];
+  const max = a.max ?? 3;
+  const refs = Object.keys(a.pool).filter((ref) => !a.forbidden.has(ref));
+  if (refs.length === 0) return [];
+  refs.sort((x, y) => (a.signal?.probs?.[y] ?? 0) - (a.signal?.probs?.[x] ?? 0));
+  const out: PilotResumeAction[] = [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    if (out.length >= max) break;
+    const el = a.pool[ref];
+    if (el === undefined) continue;
+    const hint = suggestHints(el, a.pool)[0];
+    if (hint === undefined || seen.has(hint)) continue;
+    seen.add(hint);
+    out.push({ cmd: "resume", args: { hint } });
+  }
+  if (out.length === 0) return [];
+  out.push({ cmd: "resume", args: { skip: true } });
+  return out;
 }
 
 export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
@@ -77,6 +131,48 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     })
     : {};
   const precondition = (attribution["precondition_named"] as { name?: "all-forbidden" | "modal-blocking" } | undefined)?.name ?? null;
+  const route = pageRouteOf(url);
+  const blockedBefore = a.stopReason === "account_wall_before";
+  const routeKind = a.stopReason === null || a.stopReason === undefined
+    ? (route === "account-wall" ? "account-wall" as const : null)
+    : ("account-wall" as const);
+  const wall = a.wallFace === null || a.wallFace === undefined ? null : wallFaceOf(a.wallFace);
+  // 停驶恢复动作：model-unsure 用池内自证串；target_ambiguous 用歧义现场给的自证串（都 ≤2 + skip）。
+  const ambiguityResume: PilotResumeAction[] = (() => {
+    if (a.stop !== "target_ambiguous") return [];
+    const pool = a.lastPool;
+    const out: PilotResumeAction[] = [];
+    const seenRefs = new Set<string>();
+    const seenHints = new Set<string>();
+    for (const hint of a.stuckHints ?? []) {
+      if (out.length >= 2) break;
+      if (pool === null) continue;
+      // 按**元素 ref**去重：同一候选的不同 hint 串（id vs label）只发一条；池已换代、
+      // 解析不到 ref 时退回按 hint 字符串去重（照抄落空有结构化证据，不在这里吞掉）。
+      const ref = hintMatch(hint, pool);
+      if (ref !== null) {
+        if (seenRefs.has(ref)) continue;
+        seenRefs.add(ref);
+      } else if (seenHints.has(hint)) {
+        continue;
+      }
+      seenHints.add(hint);
+      out.push({ cmd: "resume", args: { hint } });
+    }
+    if (out.length === 0) return out;
+    out.push({ cmd: "resume", args: { skip: true } });
+    return out;
+  })();
+  const resumeActions: PilotResumeAction[] | null = a.stop === "target_ambiguous"
+    ? (ambiguityResume.length === 0 ? null : ambiguityResume)
+    : (() => {
+        const actions = resumeActionsFor({
+          stop: a.stop,
+          kind: observation === undefined ? null : lowConfidenceKindOf(observation),
+          pool: a.lastPool, forbidden: a.forbidden, signal: a.signal, max: 3,
+        });
+        return actions.length === 0 ? null : actions;
+      })();
   const handoff: PilotHandoff = {
     stop_code: a.stop,
     step_id: a.stepCount,
@@ -85,6 +181,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
       summary: whyStuckSummary({
         stop: a.stop, step: a.stepCount, url, observation: observation ?? null,
         precondition, loopTrip: a.ledger.loopTrip,
+        routeKind, blockedBefore, arrivalSuspected: a.arrivalSuspected === true,
       }),
       evidence: handoffWhyEvidence({
         inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence: a.ledger.evidence(),
@@ -95,15 +192,25 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     what_would_unblock: unblockHintsFor(a.stop, {
       framesExcluded: a.excludedFrames.map((f) => f.origin),
       ...(valueNeed === null ? {} : { needsValueKey: valueNeed.key, needsValueTarget: valueNeed.target }),
+      ...(a.stopReason === null || a.stopReason === undefined ? {} : { stopReason: a.stopReason }),
+      ...(blockedBefore ? { blockedBeforeAction: true } : {}),
+      ...(a.arrivalSuspected === true ? { arrivalSuspected: true } : {}),
+      ...(a.finalSignal === null ? {} : { finalSignalDeclared: true }),
     }),
     evidence_refs: page === null ? {} : await a.evidenceRefs(page),
     url,
     ...(observation === undefined || attribution["precondition_named"] !== undefined ? {}
       : { low_confidence_kind: lowConfidenceKindOf(observation) }),
+    ...(resumeActions === null ? {} : { resume_actions: resumeActions }),
     ...topHandoffFacts(facts, { expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint }),
     ...(a.excludedFrames.length === 0 ? {} : { frames_excluded: a.excludedFrames }),
     ...(weakPicks === undefined ? {} : { weak_picks: weakPicks }),
     ...attribution,
+    ...(a.stopReason === null || a.stopReason === undefined ? {} : { stop_reason: a.stopReason }),
+    ...(routeKind === null ? {} : { route_kind: routeKind }),
+    ...(blockedBefore ? { blocked_before_action: true } : {}),
+    ...(wall === null ? {} : { wall }),
+    ...(a.routeFromUrl === null || a.routeFromUrl === undefined ? {} : { from_url: a.routeFromUrl }),
     final_signal: finalSignalFact(a.finalSignal),
     ...(finalSignalFact(a.finalSignal) === null ? {} : { signal_source: "predeclared" as const }),
   };
@@ -111,5 +218,22 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     handoff,
     abstain: attribution["abstain_reason"] !== undefined,
     precondition: attribution["precondition_named"] !== undefined,
+  };
+}
+
+/**
+ * 交接块的**路线事实**投影（additive；`stop_code` 仍是 12 码闭集）。
+ *
+ * 有界：`stop_reason`/`route_kind` 是闭集小值，`wall` 只留 host+path（剥 query 后本来就不含参数），
+ * `from_url` 与其它 URL 字段同口径裁剪。键缺省不补——旧形状逐字节不变。
+ */
+export function routeFactsOf(h: PilotHandoff): Record<string, unknown> {
+  const clip = (v: string, n: number): string => (v.length <= n ? v : `${v.slice(0, n)}…`);
+  return {
+    ...(h.stop_reason === undefined ? {} : { stop_reason: h.stop_reason }),
+    ...(h.route_kind === undefined ? {} : { route_kind: h.route_kind }),
+    ...(h.blocked_before_action === true ? { blocked_before_action: true } : {}),
+    ...(h.wall === undefined ? {} : { wall: { host: clip(h.wall.host, 120), path: clip(h.wall.path, 200) } }),
+    ...(h.from_url === undefined ? {} : { from_url: clip(h.from_url, 400) }),
   };
 }

@@ -126,3 +126,11 @@ export async function verifyStepOf(a: VerifyInput): Promise<VerifyResult> {
   }
   return { ...base, outcome: { result: "as-expected" }, inertRun, retryPending: false };
 }
+
+/**
+ * 状态 `verify` 的应用面：判定体仍是 `verifyStepOf`（单一实现），这里只做命名区分——
+ * 运行时按返回的字段回写黑板，不在这里另写一套记账。
+ */
+export async function verifyStepApplied(a: VerifyInput): Promise<VerifyResult> {
+  return await verifyStepOf(a);
+}

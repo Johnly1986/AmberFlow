@@ -12,11 +12,13 @@
  */
 import type { PilotEffectivePolicy, PilotPolicy, PilotRiskWaiver } from "./pilot-contract.ts";
 
-const MANAGED_KEYS = ["risk", "completion", "drift", "budget", "escalation"] as const;
+const MANAGED_KEYS = ["account", "risk", "completion", "drift", "budget", "escalation"] as const;
 const RISK_MODES = ["deny", "waiver"] as const;
 const ESCALATIONS = ["stop", "handoff"] as const;
 
 export const PILOT_DEFAULT_EFFECTIVE_POLICY: PilotEffectivePolicy = {
+  // 缺省**不**把用户送进登录页；要登录必须由应用/引擎层显式声明（caller 一律不许自授）。
+  account: { allow_login_wall: false },
   risk: { destructive: "deny", waivers: [] },
   completion: { attest: false },
   drift: { audit_every_n: null },
@@ -45,6 +47,14 @@ export function pilotPolicyProblem(raw: unknown): string | null {
   if (!isObj(raw)) return "drive.policy must be a JSON object when present";
   for (const key of Object.keys(raw)) {
     if (!(MANAGED_KEYS as readonly string[]).includes(key)) return `drive.policy.${key} is not a recognized policy key`;
+  }
+  const account = raw["account"];
+  if (account !== undefined) {
+    if (!isObj(account)) return "drive.policy.account must be an object";
+    const allow = account["allow_login_wall"];
+    if (allow !== undefined && typeof allow !== "boolean") {
+      return "drive.policy.account.allow_login_wall must be a boolean";
+    }
   }
   const risk = raw["risk"];
   if (risk !== undefined) {
@@ -190,6 +200,11 @@ export function pilotCallerPolicyProblem(raw: unknown): string | null {
   if (isObj(escalation) && escalation["on_provider_down"] === "handoff") {
     return "drive.policy.escalation.on_provider_down=handoff is only allowed from the app/engine layer, not the caller";
   }
+  // 账号墙授权只能由 app/engine 层给：caller（Agent/会话请求）自授等于把"默认不进登录页"关掉。
+  const account = raw["account"];
+  if (isObj(account) && account["allow_login_wall"] === true) {
+    return "drive.policy.account.allow_login_wall is only allowed from the app/engine layer, not the caller";
+  }
   return null;
 }
 
@@ -214,6 +229,7 @@ export function mergePolicy(
       if (risk.destructive === "waiver" && authoritative) hasWaiver = true;
       if (authoritative) waivers.push(...(risk.waivers ?? []));
     }
+    if (source.account?.allow_login_wall === true && authoritative) eff.account.allow_login_wall = true;
     if (source.completion?.attest === true) eff.completion.attest = true;
     const n = source.drift?.audit_every_n;
     if (typeof n === "number" && Number.isInteger(n) && n > 0) {

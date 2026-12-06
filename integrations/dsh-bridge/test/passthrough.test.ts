@@ -40,6 +40,8 @@ interface Scenario {
 
 interface Harness {
   sid: string
+  /** open 的原始返回（软默认提示等只在 open 结果上出现，测试需要原样断言）。 */
+  open: Record<string, unknown>
   call(args: Partial<SessionToolArgs>): Promise<Record<string, unknown>>
   dispose(): Promise<void>
 }
@@ -76,11 +78,14 @@ async function withHarness(scenario: Scenario, body: (h: Harness) => Promise<voi
     const sid = String(open.session_id)
     await body({
       sid,
+      open,
       call: (args) => handleSessionTool({ ...args, session_id: sid } as SessionToolArgs, manager),
       dispose: () => manager.dispose(),
     })
   } finally {
     await manager.dispose()
+    // teardown 自证：dispose 之后不得再有活着的引擎子进程（残留 = bridge:test 不退出）。
+    assert.equal(manager.liveChildCount(), 0, 'dispose must reap every engine child (no teardown leak)')
   }
 }
 
@@ -268,6 +273,10 @@ test('session drive：有界投影（白名单 + handoff/events 裁剪 + 不泄�
     what_would_unblock: ['resume 带 hint 点名', 'redirect 换目标', 'third', 'fourth'],
     evidence_refs: { screenshot: '/tmp/h3.png', dom: '/tmp/h3.dom.html', pool_snapshot: '/tmp/h3.pool.json', observe: '/tmp/h3.observe.json' },
     pool: ['LEAK'], candidates: ['LEAK'],
+    // 路线事实（驾驶准入批次）：桥面必须转发并裁剪，下游才可按 route_kind 分派。
+    stop_reason: 'account_wall_after', route_kind: 'account-wall', blocked_before_action: true,
+    wall: { host: 'accounts.google.com', path: `/${'p'.repeat(400)}` },
+    from_url: `http://fixture.local/${'u'.repeat(600)}`,
   }
   const events = Array.from({ length: 30 }, (_, i) => ({
     type: 'drive', step: i, op: 'click', target: `t-${i}`, ok: true, changed: i % 2 === 0,
@@ -302,6 +311,14 @@ test('session drive：有界投影（白名单 + handoff/events 裁剪 + 不泄�
     assert.equal(ho.low_confidence_kind, 'observation-empty',
       'the top-level classification reaches the caller (why_stuck.evidence is dropped wholesale)')
     assert.ok(String(ho.summary).length <= 300)
+    // 路线事实：派生停因/页面级路线/动作前否决/墙面/回程 URL 都到得了 Agent；字符按 cap 裁剪。
+    assert.equal(ho.stop_reason, 'account_wall_after')
+    assert.equal(ho.route_kind, 'account-wall')
+    assert.equal(ho.blocked_before_action, true)
+    const wall = ho.wall as Record<string, unknown>
+    assert.equal(wall.host, 'accounts.google.com')
+    assert.ok(String(wall.path).length <= 201, 'wall path clipped to the contract cap')
+    assert.ok(String(ho.from_url).length <= 401, 'from_url clipped to the contract cap')
     assert.equal((ho.what_would_unblock as string[]).length, 3, 'what_would_unblock capped at 3')
     assert.ok(!('pool' in ho) && !('candidates' in ho))
     const ev = r.events as Array<Record<string, unknown>>
@@ -400,6 +417,21 @@ test('session drive：consult 有界透传 + answer 闭集参数', async () => {
     const bad = await h.call({ op: 'drive_command', cmd: 'answer', consult_id: 'run-attest-2', answer: 'yes' as never })
     assert.equal(bad.ok, false)
     assert.equal(bad.code, 'config_error')
+  })
+})
+
+test('决策驾驶提示：open 返回携带一次性 advisory，act 不重复', async () => {
+  await withHarness({
+    routes: [{ type: 'act', respond: { ok: true, changed: true } }],
+  }, async (h) => {
+    assert.equal(typeof h.open.advisory, 'string', 'the open result carries the advisory')
+    const text = String(h.open.advisory)
+    assert.ok(text.includes('drive'), 'the advisory names drive')
+    assert.ok(text.includes('read') && text.includes('extract'),
+      'the advisory says data access stays available (drive is not either/or)')
+    const act = await h.call({ op: 'act', act_op: 'click', target: '#x' })
+    assert.equal(act.ok, true)
+    assert.equal('advisory' in act, false, 'the advisory rides the open result only')
   })
 })
 

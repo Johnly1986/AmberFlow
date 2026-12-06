@@ -44,6 +44,7 @@ import { parseRunDefaults } from "../support/run-defaults.ts";
 import { inputsSha256, newTrace, sha256, writeTrace, type AppTrace } from "./trace.ts";
 import { MockAuditor } from "../engine/audit.ts";
 import { BrowserMiddleware, browserSession, disallowedHost, type AnyPage, type BrowserSession } from "../engine/executor.ts";
+import { lastXvfbProblem, startHeadfulDisplay, type HeadfulDisplayHandle } from "./headful-display.ts";
 import { rowStatsAnyFrame, urlOf, windowAudit, type ElemPool, type PageLike } from "../engine/extraction.ts";
 import { extractElements } from "./candidate-scan.ts";
 // task-34（B1 旁路复用）：与 run 面**同一个**弱档命中诊断（`rules.hintMatchImpl` 的模块态）， 会话只 take 出来回显，不改选择语义、不改 run 面任何代码。
@@ -94,6 +95,7 @@ export class SessionRuntime {
   private readonly recentResolutions = new RecentResolutions();
   /** 惰性单驾驶员：驾驶请求才构造；同一会话复用同一个 pilot（driveClose 后不再复用）。 */
   private driver: SessionPilotDriver | null = null;
+  private headfulDisplay: HeadfulDisplayHandle | null = null;
 
   constructor(opts: SessionOptions, sink: SessionSink, runId?: string) {
     this.opts = opts;
@@ -119,6 +121,7 @@ export class SessionRuntime {
     if (this.holder.session === null) {
       this.log(`starting ${this.opts.headful === true ? "headful" : "headless"} browser${this.opts.window !== undefined && this.opts.window !== null ? ` (${this.opts.window})` : ""}`);
       try {
+        if ((this.headfulDisplay ??= await startHeadfulDisplay(this.opts.headful === true)) !== null) this.log(`display: xvfb ${this.headfulDisplay.display}`); else if (lastXvfbProblem() !== null) this.log(`display: xvfb failed — ${lastXvfbProblem()}`);
         this.holder.session = await browserSession(
           this.opts.headful !== true, null, null, this.opts.window ?? null,
         );
@@ -918,8 +921,7 @@ export class SessionRuntime {
   private driverFor(): SessionPilotDriver {
     this.driver ??= new SessionPilotDriver({
       runId: this.runId,
-      hosts: this.hosts,
-      env: this.opts.env,
+      hosts: this.hosts, env: this.opts.env, allowLoginWall: this.opts.allowLoginWall === true,
       session: () => this.ensureSession(),
       recordPilot: (line) => this.recordPilotLine(line),
       captureStates: this.opts.record !== null && this.opts.record !== undefined, emitProgress: (line) => this.respond(line),
@@ -936,13 +938,9 @@ export class SessionRuntime {
       evidence_dir: this.outDir,
       ...(this.opts.record === null || this.opts.record === undefined ? {} : { record: path.resolve(this.opts.record) }),
     };
-    // close 收口（BACKLOG §14）：close 请求本身即"会话终结"——摘要在本调用内先算好，
-    // 随后完成浏览器终止与句柄清理，**不依赖外层有入口循环替它收尾**。泄漏形态核查结论：
-    // CLI 行循环与桥子进程两条真实路径本就经入口 finally 走 finish（探针实证 exit 0、
-    // chromium 零残留）；泄漏只存在于"无入口循环的直调 dispatch 驱动"（一次性 embedder，
-    // 探针实证事件循环不退出）。把 finish 收进 close 语义后，三种驱动都自然收口；
-    // finish 幂等（finished 旗标），入口 finally 的再次调用是无害 no-op，两条真实路径
-    // 行为不变。
+    // close 请求本身即"会话终结"：摘要在本调用内先算好，随后由 finish 完成浏览器终止与
+    // 句柄清理（不依赖外层入口 finally）；finish 幂等，三种驱动（CLI 行循环 / 桥子进程 /
+    // 直调 dispatch）都自然收口。
     await this.finish("closed");
     return summary;
   }
@@ -967,6 +965,9 @@ export class SessionRuntime {
       try { this.recordStream.end(); } catch { /* 关流失败不影响结论 */ }
       this.recordStream = null;
     }
+    // 会话级 close 也结清最后一段（driveClose 之外的第二条收尾路径；driver.close 不碰浏览器）。
+    await this.driver?.close().catch((e: unknown) => this.log(`pilot close failed: ${errMsg(e)}`));
+    await this.headfulDisplay?.close(); this.headfulDisplay = null;
     const session = this.holder.session;
     this.holder.session = null;
     if (session !== null) {
@@ -981,4 +982,3 @@ export class SessionRuntime {
     this.log(`session closed (${exit}, ${this.requestCount} request(s), ${Date.now() - this.startedAt}ms)`);
   }
 }
-

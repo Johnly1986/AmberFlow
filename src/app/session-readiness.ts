@@ -24,9 +24,6 @@ const READINESS_BLOCK_MAX_CHARS = 300;
 /** 观察时刻的文档就绪态；`unknown` = 读不到（页面已关闭 / 正在导航 / 替身没有 evaluate）。 */
 export type ObserveDocumentState = "loading" | "interactive" | "complete" | "unknown";
 
-/** 两档判决：`loading` = 页面还在加载（**不是**「没有元素」）；`empty` = 已就绪但确实没有候选。 */
-export type ObserveReadinessVerdict = "loading" | "empty";
-
 /**
  * `observe` 结果的**只读子集**：本模块只看这三项。
  * 故意不引用 `ObserveResult`，避免把本模块绑到引擎响应形状上（缺键/换形状都只是不触发）。

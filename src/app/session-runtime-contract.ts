@@ -15,6 +15,7 @@ import type { RangeValue } from "../engine/range.ts";
 import type { LaunchWindowMode } from "../browser/browser-env.ts";
 import { signalProblemText, validateSignalSpec } from "../engine/signals.ts";
 import { pilotCallerPolicyProblem } from "./pilot-policy.ts";
+import { expectArrivalProblem } from "./pilot-contract.ts";
 
 /** `act` 的 MVP 能力面（执行器里 drag/upload/clickAt 也有，但 authoring MVP 不暴露）。 */
 export const SESSION_ACT_OPS = ["click", "check", "fill", "select", "hover", "scroll", "set_range"] as const;
@@ -222,6 +223,12 @@ export interface SessionOptions {
    * 单行请求可用 `onAmbiguous` 覆盖本次（见 `doAct`）。
    */
   onAmbiguous?: "fail" | "act";
+  /**
+   * `--allow-login-wall`（缺省 false）：**操作者在终端显式授权**账号墙，映射到
+   * `PilotOptions.appPolicy.account.allow_login_wall`（app/engine 授权层，不是 caller 层——
+   * 桥面 `drive.policy` 写同一键会被拒）。缺省不把用户送进登录页。
+   */
+  allowLoginWall?: boolean;
   /**
    * declared-DOM 解析（`"off" | "declared"`）。`"declared"` = 池内落空后再在 DOM 里按同一份
    * hint 形状做结构化解析（含 `within:` 容器作用域，见 engine/declared.ts），让 class-only 控件可寻址。
@@ -477,6 +484,8 @@ export function driveStartProblem(req: Record<string, unknown>): string | null {
   if (expectUrl !== undefined && !nonEmpty(expectUrl)) {
     return "drive.expect_url must be a non-empty string when present";
   }
+  const arrivalProblem = expectArrivalProblem(req["expect_arrival"]);
+  if (arrivalProblem !== null) return `drive.${arrivalProblem}`;
   const signal = req["final_signal"];
   if (signal !== undefined && signal !== null) {
     if (!isObj(signal)) return "drive.final_signal must be a JSON object when present";
