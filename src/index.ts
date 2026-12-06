@@ -13,10 +13,12 @@ export * from "./engine/signals.ts";
 // the witness capture it needs. See README: a human should not have to author
 // signals by hand, but nothing here weakens what counts as evidence.
 export {
-  captureStateView, diffStates, induceSignals, isVolatile, selectorFor,
+  captureStateView, diffStates, induceSignals, selectorFor,
   signalReproducible, stableToken, WITNESS_SEL,
 } from "./flow/signal-induction.ts";
 export * as signalInduction from "./flow/signal-induction.ts";
+// 稳定字面量判定是 L0 纯正则：从 support 直接导出（公共名/签名不变，signalInduction 面不再含它）。
+export { isVolatile } from "./support/token-stability.ts";
 // Decision memory: exact-key memoisation of a deterministic model + a JSONL
 // decision log (retries/replans/resumes re-ask what was already answered).
 export { withDecisionCache, type CachedRuntime, type DecisionCacheStats } from "./model/decision-cache.ts";

@@ -92,7 +92,7 @@ function pyTruthy(v: unknown): boolean {
 }
 
 import type { DateEntry, Rendered, Row, Source } from "./datasource.ts";
-import { cliBinOf, transportClient } from "./datasource.ts";
+import { cliBinOf, transportClient } from "./transport.ts";
 import { firstNonEmptyScalar, selectValueField } from "./extract-ops.ts";
 
 /**

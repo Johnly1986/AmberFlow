@@ -27,6 +27,7 @@
  */
 import { evalSignalOnState, matchSelector, type SignalSpec, type StateView } from "../engine/signals.ts";
 import { urlOf } from "../engine/extraction.ts";
+import { isVolatile } from "../support/token-stability.ts";
 
 export type { SignalSpec, StateView };
 
@@ -81,18 +82,6 @@ function identity(e: El): string {
   const nm = String(e.name ?? "");
   if (nm) return `n:${nm}|${tag}`;
   return `x:${tag}|${String(e.near ?? "").slice(0, 40)}|${String(e.label ?? "").slice(0, 40)}`;
-}
-
-/** Volatile literals must never become signal arguments: they differ every run. */
-export function isVolatile(text: string): boolean {
-  const s = String(text ?? "");
-  if (!s.trim()) return true;
-  if (/\d{4,}/.test(s)) return true;                       // counts, years, prices, ids
-  if (/[0-9a-f]{8,}/i.test(s)) return true;                // uuid / hash / token
-  if (/\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}/.test(s)) return true;    // dates
-  if (/\d{1,2}:\d{2}/.test(s)) return true;                       // clock times
-  if (/([a-z])\1{4,}/i.test(s)) return true;               // lorem-ish filler
-  return false;
 }
 
 /** The longest stable token of a text — what `css_text_contains` should look for. */

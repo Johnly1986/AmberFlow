@@ -21,7 +21,7 @@
 import fs from "node:fs";
 import type { Elem, ElemPool } from "../engine/extraction.ts";
 import { hintMatch, suggestHints } from "../engine/rules.ts";
-import { isVolatile } from "../flow/signal-induction.ts";
+import { isVolatile } from "../support/token-stability.ts";
 
 /** Attributes in preference order: the most stable handle the element actually has. */
 const HANDLE_ATTRS: Array<[keyof Elem, string]> = [

@@ -4,6 +4,22 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 分层收口（断 model→flow 反向边 + import 图门禁）
+
+> 高内聚低耦合整改第一批：只搬函数/改 import/补文档与静态 lane，运行行为逐字节不变。
+
+### 变更
+
+- `isVolatile`（稳定字面量判定的纯正则）从 `src/flow/signal-induction.ts` 下沉到 L0
+  `src/support/token-stability.ts`：`model/hint-memory.ts` 改指 L0（model→flow 反向边归零），
+  `signal-induction` 内部照旧消费；`src/index.ts` 的公共导出名/签名不变（改从 support 转出）。
+- `src/data/report-view.ts` 的两个值函数（`cliBinOf`/`transportClient`）改为直接从
+  `src/data/transport.ts` import，`src/data` 内部值环归零（`datasource` 只做转出）。
+- `docs/MAINLINE.md`：`src/flow/*` 从 L6 入口行移除（L2 行已登记 flow 为归纳机制）。
+- 新增静态 lane `tools/verify-import-graph.ts`（`npm run verify:import-graph`）：按 MAINLINE
+  §1.1 目录→层映射禁向上 import（§1.2 反向边白名单 engine↔model）、`src/data` 值环必须为 0、
+  `src/model/**` 不得 import `src/flow/**`；进入 `npm run verify:lanes`（25→26 条）。
+
 ## [Unreleased] — 驾驶路线准入（默认不把用户送进登录页）
 
 > 一次真站事故：规则档零票命中"目标词出现在跨源登录链接 href"的候选，把驾驶带进
