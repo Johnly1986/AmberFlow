@@ -4,6 +4,27 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — BREAKING：会话驾驶段语义收口（未决交接/abort 可换新段）
+
+> 用户报的驾驶断点：`done` 之外的两条段终态（abort 与未决交接）此前会把整个 driver 卡死
+> （abort 永久 `drive_terminal`；未决交接时带新 goal 的 `drive` 一律 `handoff_open` 拒绝）。
+> 架构师/产品方裁决统一判据：**段终态 = `done` | `aborted` | 未决交接**，
+> **运行终态 = `drive_close`（drive_closed）| `browser_dead`**——只有这两个终结会话驾驶面。
+
+### BREAKING
+
+- `drive` 在段终态（done/aborted/未决交接）上**带新 goal** 时不再拒绝：旧段 retire
+  （停因摘要与证据落盘）、`segment` +1、新预算/账本，**同一 page** 开下一段；首包带
+  `previous_stop_code`，若旧段有未决交接另带 `previous_handoff`（桥面同 `handoff_open` 有界投影）
+  与 `next`（明示上一段交接已作废）。
+- 未决交接时**不带 goal** 的 `drive` 仍是 `handoff_open` 拒绝，但**不再出现 `goal_ignored`**；
+  `goal_ignored` 只用于「段未结束却给了不同 goal」的复用场景。
+- `aborted` 不再是整个 driver 的不可续终态：`drive_command resume|redirect` 仍回
+  `drive_terminal`（段终态），但带新 goal 的 `drive` 可开下一段。
+- 第 5 段（超过 `MAX_SEGMENTS=4`）仍 `drive_terminal`，reason 含 `MAX_SEGMENTS`；`driveClose` /
+  `browser_dead` 仍终结驾驶面。原调用方若依赖「abort 后永久 terminal」或「交接未决时新 goal
+  必须 `handoff_open`」需调整。
+
 ## [Unreleased] — 结构收口（拆 app-runner/session-runtime/app-pack 值环 + 全图 SCC 门禁）
 
 > 高内聚低耦合整改第二批：只搬常量/纯 helper、改 import、删 re-export、补静态门禁，运行行为逐字节不变。

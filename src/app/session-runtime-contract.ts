@@ -459,7 +459,11 @@ export const SESSION_DRIVE_NOTE_MAX_CHARS = 300;
  * 同一个 `validateSignalSpec`（signal/waitFor 的加载期校验器），不合法即 config_error。
  */
 export function driveStartProblem(req: Record<string, unknown>): string | null {
-  if (!nonEmpty(req["goal"])) return "drive needs a non-empty goal string";
+  // goal 可缺省：首段由 start() 拒绝（必须给目标），段终态上无 goal = drive_terminal /
+  // handoff_open 的判据，活跃段上无 goal = 复用继续。给了就必须是非空字符串。
+  if (req["goal"] !== undefined && req["goal"] !== null && !nonEmpty(req["goal"])) {
+    return "drive.goal must be a non-empty string when present";
+  }
   // L1 候选事实声明：形状在开浏览器前校验（词汇闭集 + 正则可编译 + 有界），校验不过 = config_error。
   if (req["row_facts"] !== undefined) {
     const problem = rowFactsSpecProblem(req["row_facts"]);

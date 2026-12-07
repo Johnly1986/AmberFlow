@@ -100,8 +100,10 @@ export class SessionPilotDriver {
   private readonly deps: SessionPilotDeps;
   private sink: CaptureSink | null = null;
   private rt: PilotRuntime | null = null;
-  /** 当前驾驶段号（首次 drive = 1；完成段上带新 goal 的 drive 进入下一段）。 */
+  /** 当前驾驶段号（首次 drive = 1；段终态上带新 goal 的 drive 进入下一段）。 */
   private segment = 1;
+  /** 新段首包要回显的上一段事实（stop_code + 被作废的未决交接）；单段会话恒 null。 */
+  private previous: { stop_code: PilotStopCode | null; handoff: Record<string, unknown> | null } | null = null;
   private closed = false;
   private lastStatusName = "idle";
 
@@ -117,22 +119,25 @@ export class SessionPilotDriver {
     return this.deps.runId;
   }
 
-  /**
-   * 不可续终态：会话级关闭（driveClose）/abort/浏览器死亡——再续只能开新会话。
-   * 与「已完成」（`rt.done`）分开：完成段可以**另起一段**，不续跑。
-   */
-  private get nonResumable(): boolean {
+  /** 运行终态：**只有** driveClose（closed）与 browser_dead 终结整个会话驾驶面。 */
+  private get runTerminal(): boolean {
     const rt = this.rt;
-    return this.closed || (rt !== null && (rt.aborted || rt.stopCode === "browser_dead"));
+    return this.closed || (rt !== null && rt.stopCode === "browser_dead");
   }
 
-  /** 已完成段（正因收尾，含 `final_signal_held`）：可另起一段，但本段不再续跑。 */
-  private get completed(): boolean {
-    return this.rt !== null && this.rt.done;
+  /** 段终态：`done` | `aborted` | 未决交接；可被「带新 goal 的 drive」换成下一段。 */
+  private get segmentEnded(): boolean {
+    const rt = this.rt;
+    return rt !== null && (rt.done || rt.aborted || rt.handoffOpen !== null);
   }
 
+  /**
+   * 续跑面终态（`driveCommand resume|redirect` 与 `status.active` 的判据）：运行终态，或段已
+   * 正因/中止收尾。未决交接**不在**此列——resume/redirect 正是解除它的通道。
+   */
   private get terminal(): boolean {
-    return this.nonResumable || this.completed;
+    const rt = this.rt;
+    return this.runTerminal || (rt !== null && (rt.done || rt.aborted));
   }
 
   /** 段号只在多段会话的响应里出现（单段响应逐字节不变）。 */
@@ -199,9 +204,10 @@ export class SessionPilotDriver {
   }
 
   /**
-   * 起驾驶：首次 = 第 1 段；活跃 driver = 复用（不新建第二份账本/浏览器）；已完成段 + 新 goal
-   * = 下一段（同一 page、段号 +1，段数上限见 `MAX_SEGMENTS`）；不可续或段数用满 = 结构化
-   * `drive_terminal`（不静默重启，也不给续跑旧段的第三套语义）。
+   * 起驾驶：首次 = 第 1 段（必须给 goal）；活跃段 = 复用（不新建第二份账本/浏览器）；段终态
+   * （done/aborted/未决交接）+ 新 goal = 下一段（同一 page、段号 +1，段数上限见
+   * `MAX_SEGMENTS`）；段终态无 goal = `drive_terminal`（done/aborted）或 `handoff_open`
+   * （未决交接）；运行终态（browser_dead）或段数用满 = `drive_terminal`。
    */
   async start(req: Record<string, unknown>): Promise<Record<string, unknown>> {
     const invalid = driveStartProblem(req);
@@ -214,27 +220,44 @@ export class SessionPilotDriver {
         reason: "the pilot driver was closed by driveClose; start a new session to drive again",
       };
     }
+    // 首段必须有 goal；后续无 goal 是「段终态探测 / 活跃段复用」的合法请求（见下方分支）。
+    if (this.rt === null && !nonEmpty(req["goal"])) {
+      return { ok: false, session_id: this.sessionId, code: "config_error", reason: "drive needs a non-empty goal string" };
+    }
     const current = this.rt;
     if (current !== null) {
-      if (current.aborted || current.stopCode === "browser_dead") {
+      // 运行终态只有 browser_dead（closed 已在上面 drive_closed）：整个驾驶面结束。
+      if (current.stopCode === "browser_dead") {
         return {
           ok: false, session_id: this.sessionId, code: "drive_terminal",
-          reason: "the pilot driver is terminal; start a new session to drive again",
+          reason: "the pilot driver is terminal (browser_dead); start a new session to drive again",
           stop_code: current.stopCode,
         };
       }
-      // 完成段 + 新 goal = **新段**（同一 page、新预算/账本、段号 +1）；段数用满或无新 goal
-      // 才维持 `drive_terminal`（不给「续跑旧段」的第三套语义）。
-      if (current.done) {
-        if (!nonEmpty(req["goal"]) || this.segment >= MAX_SEGMENTS) {
+      // 段终态（done/aborted/未决交接）：带新 goal = 下一段；没 goal = 各自的拒绝形态。
+      if (this.segmentEnded) {
+        if (!nonEmpty(req["goal"])) {
+          if (current.handoffOpen !== null) return this.handoffOpenReply(current);
           return {
             ok: false, session_id: this.sessionId, code: "drive_terminal",
-            reason: this.segment >= MAX_SEGMENTS
-              ? `the pilot driver has run its maximum of ${MAX_SEGMENTS} segments; start a new session to drive again`
-              : "the pilot driver is terminal; start a new session to drive again",
+            reason: "the pilot driver segment is terminal (done/aborted); send drive with a new goal"
+              + " to start the next segment, or start a new session",
             stop_code: current.stopCode,
           };
         }
+        if (this.segment >= MAX_SEGMENTS) {
+          return {
+            ok: false, session_id: this.sessionId, code: "drive_terminal",
+            reason: `the pilot driver has run its maximum of ${MAX_SEGMENTS} segments (MAX_SEGMENTS);`
+              + " start a new session to drive again",
+            stop_code: current.stopCode,
+          };
+        }
+        // 记录上一段事实（未决交接按有界投影回显，随后随新段作废），再 retire 旧段。
+        this.previous = {
+          stop_code: current.stopCode,
+          handoff: current.handoffOpen === null ? null : projectHandoff(current.handoffOpen),
+        };
         await this.retireSegment();
         this.segment += 1;
       } else {
@@ -288,10 +311,22 @@ export class SessionPilotDriver {
         };
       }
       this.lastStatusName = "driving";
+      const previous = this.previous;
+      this.previous = null;
       return {
         ok: true,
         session_id: this.sessionId,
         ...this.segmentField(),
+        ...(previous === null ? {} : {
+          previous_stop_code: previous.stop_code,
+          ...(previous.handoff === null ? {} : {
+            previous_handoff: previous.handoff,
+            next: [
+              "the previous segment's open handoff was dropped when this new segment started",
+              "continue this segment with driveCommand resume|redirect|finish|abort",
+            ],
+          }),
+        }),
         attached: true,
         started,
         url: started["url"],
@@ -500,6 +535,40 @@ export class SessionPilotDriver {
     };
   }
 
+  /**
+   * 未决交接 + 未给新 goal 的显式拒绝：不静默复用/重放同一交接（steps 不变、页面不动），
+   * 也不出现 `goal_ignored`（请求本就没给 goal）；继续用 resume/redirect/finish/abort，
+   * 或带新 goal 的 drive 开下一段。
+   */
+  private handoffOpenReply(rt: PilotRuntime): Record<string, unknown> {
+    const budgetStop = rt.stopCode === "budget_exceeded";
+    return {
+      ok: false,
+      session_id: this.sessionId,
+      code: "handoff_open",
+      reason: budgetStop
+        ? "the step budget is exhausted; use driveCommand continue to add steps and resume the same pilot,"
+          + " or send drive with a new goal to start the next segment"
+        : "a handoff is open; use driveCommand resume|redirect|finish|abort to continue this segment,"
+          + " or send drive with a new goal to start the next segment",
+      pilot: true,
+      attached: true,
+      reused: true,
+      ...this.statusBody(rt),
+      terminal: this.terminal,
+      ...(budgetStop ? this.budgetBody(rt) : {}),
+      next: budgetStop
+        ? [
+            `driveCommand continue extends the budget by ${PILOT_BUDGET_EXTEND_STEPS} steps and resumes the same pilot state`,
+            "send drive with a new goal to drop this handoff and start the next segment; abort stops on the walked path",
+          ]
+        : [
+            "driveCommand resume|redirect|finish|abort continues the open handoff on this session",
+            "send drive with a new goal to drop this handoff and start the next segment",
+          ],
+    };
+  }
+
   /** 复用分支：请求里的新 goal 是否被忽略（与活跃 driver 的总目标不同即为 true）。 */
   private requestGoalIgnored(req: Record<string, unknown>): boolean {
     const goal = typeof req["goal"] === "string" ? req["goal"].trim() : "";
@@ -508,53 +577,31 @@ export class SessionPilotDriver {
   }
 
   /**
-   * `drive` 协议入口：首次 = start + 一步驾驶；已有 driver = 复用并继续驾驶一步。
-   * **未决交接不是终态**，但也不能静默复用：`handoffOpen !== null` 时不再驾驶一轮
-   * （否则会重放同一交接、`handoffCount+1`、`steps+0`，而新 goal 被忽略却不显眼），
-   * 回执改为显式 `handoff_open` + `goal_ignored` + `next`；继续必须走
-   * `driveCommand resume|redirect|finish|abort`。`reused` 保留为兼容事实。
+   * `drive` 协议入口：首次 = start + 一步驾驶；活跃段 = 复用并继续驾驶一步；段终态 =
+   * 带新 goal 开下一段（start 负责 retire/segment+1）。未决交接**没给 goal** 时由 start 回
+   * `handoff_open`；给了新 goal 则随新段作废并在首包回显 `previous_handoff`。
    */
   async drive(req: Record<string, unknown>): Promise<Record<string, unknown>> {
     const started = await this.start(req);
     if (started["ok"] !== true) return started;
     const goalIgnored = this.requestGoalIgnored(req);
-    const rt = this.rt;
     if (started["reused"] === true) {
-      const open = rt === null ? null : rt.handoffOpen;
-      if (rt !== null && open !== null) {
-        const budgetStop = rt.stopCode === "budget_exceeded";
-        return {
-          ok: false,
-          session_id: this.sessionId,
-          code: "handoff_open",
-          reason: budgetStop
-            ? "the step budget is exhausted; use driveCommand continue to add steps and resume the same pilot"
-            : "a handoff is open; use driveCommand resume|redirect|finish|abort to continue this run,"
-              + " or start a new session to drive a different goal",
-          pilot: true,
-          attached: true,
-          reused: true,
-          ...(goalIgnored ? { goal_ignored: true } : {}),
-          ...this.statusBody(rt),
-          terminal: this.terminal,
-          ...(budgetStop ? this.budgetBody(rt) : {}),
-          next: budgetStop
-            ? [
-                `driveCommand continue extends the budget by ${PILOT_BUDGET_EXTEND_STEPS} steps and resumes the same pilot state`,
-                "ask the user before continuing; abort stops on the walked path (a new session breaks the evidence chain)",
-              ]
-            : [
-                "driveCommand resume|redirect|finish|abort continues the open handoff on this session",
-                "start a new session to drive a different goal",
-              ],
-        };
-      }
+      // 段未结束（段的终态含未决交接，已在 start 里拒绝或换段）：同段复用驾驶。
       const stepped = await this.step();
       return { ...stepped, reused: true, ...(goalIgnored ? { goal_ignored: true } : {}) };
     }
     const stepped = await this.step();
     const startEvents = Array.isArray(started["events"]) ? started["events"] as Array<Record<string, unknown>> : [];
     const stepEvents = Array.isArray(stepped["events"]) ? stepped["events"] as Array<Record<string, unknown>> : [];
-    return { ...stepped, started: started["started"] ?? null, events: mergeEvents(startEvents, stepEvents) };
+    // 新段首包：上一段事实（start 的返回值只在这里合并进 drive 响应）。
+    const previous: Record<string, unknown> = {};
+    for (const key of ["previous_stop_code", "previous_handoff", "next"] as const) {
+      if (started[key] !== undefined) previous[key] = started[key];
+    }
+    return {
+      ...stepped, ...previous,
+      started: started["started"] ?? null,
+      events: mergeEvents(startEvents, stepEvents),
+    };
   }
 }

@@ -847,32 +847,30 @@ async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Prom
       "status exposes the open handoff");
     assert.equal("handoff" in openStatus, false, "the read-only echo keeps its own key (no new handoff happened)");
 
-    // ---- 未决交接时再 drive：不静默复用/再驾驶，新 goal 未被采纳这件事必须可见 ----
-    // 静默复用会再 step 一轮 → 同一交接重放（handoffCount+1、steps+0），新 goal 被忽略
-    // 却看起来像"又驾驶了一步"；回执带结构化 handoff_open + goal_ignored + next。
+    // ---- 未决交接 + **不带 goal** 的 drive：显式 handoff_open（无 goal_ignored） ----
     const stepsBefore = Number(openStatus["steps"]);
-    const reusedDrive = await request("drive", { goal: "一个全新的目标", driver: "agent", max_steps: 9 });
-    assert.equal(reusedDrive["ok"], false, "driving while a handoff is open is an explicit refusal");
-    assert.equal(reusedDrive["code"], "handoff_open", "the refusal names the open handoff");
-    assert.equal(reusedDrive["session_id"], "verify-session-drive-handoff");
-    assert.equal(reusedDrive["reused"], true, "the compat reuse fact stays visible");
-    assert.equal(reusedDrive["goal_ignored"], true, "the new goal is explicitly not adopted");
-    assert.equal(reusedDrive["status"], "handoff");
-    assert.equal(reusedDrive["stop_code"], "off_task_page");
-    assert.equal(reusedDrive["steps"], stepsBefore, "no silent extra driving step");
-    assert.equal("handoff" in reusedDrive, false,
+    const noGoalDrive = await request("drive", { driver: "agent" });
+    assert.equal(noGoalDrive["ok"], false, "drive without a goal while a handoff is open is an explicit refusal");
+    assert.equal(noGoalDrive["code"], "handoff_open", "the refusal names the open handoff");
+    assert.equal(noGoalDrive["session_id"], "verify-session-drive-handoff");
+    assert.equal(noGoalDrive["reused"], true, "the compat reuse fact stays visible");
+    assert.equal("goal_ignored" in noGoalDrive, false, "no goal was sent, so goal_ignored must not appear");
+    assert.equal(noGoalDrive["status"], "handoff");
+    assert.equal(noGoalDrive["stop_code"], "off_task_page");
+    assert.equal(noGoalDrive["steps"], stepsBefore, "no silent extra driving step");
+    assert.equal("handoff" in noGoalDrive, false,
       "the open-handoff echo is NOT renamed to handoff (that key means a newly opened handoff)");
-    const echoed = reusedDrive["handoff_open"] as Record<string, unknown>;
+    const echoed = noGoalDrive["handoff_open"] as Record<string, unknown>;
     assert.ok(echoed !== null && typeof echoed === "object", "the open handoff is echoed structurally");
     assert.equal(echoed["stop_code"], "off_task_page", "the echo carries the open stop code");
     assert.equal(typeof echoed["step_id"], "number", "the echo carries the handoff step");
     assert.equal(typeof echoed["goal_digest"], "string", "the echo carries the active goal digest");
-    const next = reusedDrive["next"] as string[];
+    const next = noGoalDrive["next"] as string[];
     assert.ok(Array.isArray(next)
-      && next.some((s) => s.includes("driveCommand")) && next.some((s) => s.includes("new session")),
-      "next names both ways forward (continue this handoff / new session)");
+      && next.some((s) => s.includes("driveCommand")) && next.some((s) => s.includes("new goal")),
+      "next names both ways forward (continue this handoff / send a new goal for the next segment)");
     assert.equal((await request("driveStatus"))["status"], "handoff", "the handoff stays open and unchanged");
-    assert.equal(hostPage(), page0, "the refused silent reuse touches nothing");
+    assert.equal(hostPage(), page0, "the refused drive touches nothing");
 
     // 预声明信号不成立时 finish 只是单行被拒（交接保持打开，不杀会话）。
     const refused = await request("driveCommand", { cmd: "finish" });
@@ -974,8 +972,8 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     assert.ok(String(refused["reason"]).length > 0, "the budget refusal carries a top-level reason");
     assert.equal((await request("observe", { max: 10 }))["ok"], true, "the session keeps working after the budget refusal");
     assert.equal((await request("driveStatus"))["stop_code"], "budget_exceeded");
-    // 预算停不是终态：复用 drive 回 handoff_open + can_continue/budget（不再 drive_terminal）。
-    const reuse = await request("drive", { goal: "zerblonix frobnicate" });
+    // 预算停是段终态：**不带 goal** 的 drive 回 handoff_open + can_continue/budget（不是 drive_terminal）。
+    const reuse = await request("drive", { driver: "agent" });
     assert.equal(reuse["ok"], false);
     assert.equal(reuse["code"], "handoff_open", "a budget stop keeps the handoff open instead of ending the driver");
     assert.equal(reuse["terminal"], false, "the driver is still alive");
@@ -989,6 +987,16 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     const afterContinue = await request("driveCommand", { cmd: "resume", hint: "#finish" });
     assert.equal(afterContinue["stop_code"], "budget_exceeded", "the extended budget is spent honestly");
     assert.equal((await request("driveStatus"))["steps"], 2, "the same runtime kept its step history");
+
+    // 段终态 + 新 goal = 下一段（预算停与 done/handoff 同一路径）：旧段 retire、segment+1、新预算。
+    const roll = await request("drive", { goal: "next leg", driver: "agent", max_steps: 1 });
+    assert.equal(roll["ok"], true, `预算停上带新 goal 应开新段：${JSON.stringify(roll).slice(0, 300)}`);
+    assert.equal(roll["segment"], 2);
+    assert.equal(roll["steps"], 0, "新段首包 steps 只数本段");
+    assert.equal(roll["previous_stop_code"], "budget_exceeded", "首包回显旧段停因");
+    assert.equal((roll["previous_handoff"] as Record<string, unknown>)["stop_code"], "budget_exceeded",
+      "旧段的未决交接随新段作废并回显");
+    assert.equal((await request("driveStatus"))["steps"], 0, "新段的步账从 0 开始");
     const droveClosed = await request("driveClose");
     assert.equal(droveClosed["ok"], true);
     closed = true;
@@ -1281,22 +1289,31 @@ async function scenarioSecondSegment(env: NodeJS.ProcessEnv, origin: string): Pr
     assert.ok(rows2.slice(rows1.length).some((r) => r["type"] === "drive" && String(r["goal"]).startsWith("quorbit beta")),
       "⑤ 段 2 的驾驶行接在段 1 之后（两段行数 = 各自行数之和）");
 
-    // ---- ⑥ abort 之后同一操作仍 drive_terminal（不可续终态不放宽） ----
+    // ---- ⑥ abort 是段终态：不带 goal 仍 drive_terminal；带新 goal 开下一段 ----
     const aborted = await request("driveCommand", { cmd: "abort" });
     assert.equal(aborted["ok"], true);
     assert.equal(aborted["outcome"], "close");
-    const afterAbortDrive = await request("drive", { goal: "third leg", driver: "agent" });
-    assert.equal(afterAbortDrive["ok"], false);
-    assert.equal(afterAbortDrive["code"], "drive_terminal", "⑥ abort 之后 drive 仍 drive_terminal");
+    const afterAbortNoGoal = await request("drive", { driver: "agent" });
+    assert.equal(afterAbortNoGoal["ok"], false);
+    assert.equal(afterAbortNoGoal["code"], "drive_terminal", "⑥ abort 后不带 goal 仍 drive_terminal");
     const afterAbortResume = await request("driveCommand", { cmd: "resume", hint: "#again" });
     assert.equal(afterAbortResume["ok"], false);
-    assert.equal(afterAbortResume["code"], "drive_terminal", "⑥ abort 之后 resume 也 drive_terminal");
+    assert.equal(afterAbortResume["code"], "drive_terminal", "⑥ abort 后 resume 仍 drive_terminal（段终态不续跑）");
     assert.equal((await request("observe", { max: 10 }))["ok"], true, "abort 不杀会话");
+
+    const seg3 = await request("drive", { goal: "third leg", driver: "agent", max_steps: 2 });
+    assert.equal(seg3["ok"], true, `⑥ abort 后带新 goal 开新段：${JSON.stringify(seg3).slice(0, 400)}`);
+    assert.equal(seg3["segment"], 3, "abort 之后带新 goal = 第 3 段");
+    assert.equal(seg3["steps"], 0, "新段首包 steps 只数本段");
+    assert.equal(seg3["status"], "await_pick");
+    assert.equal(seg3["previous_stop_code"], aborted["stop_code"], "previous_stop_code = abort 时的旧停因");
+    assert.equal("previous_handoff" in seg3, false, "无未决交接时首包不带 previous_handoff");
 
     // 收尾：段 2 的终态摘要按段命名，段 1 的旧名产物保留。
     const droveClosed = await request("driveClose");
     assert.equal(droveClosed["ok"], true);
-    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end-s2.json")), "⑤ 新段终态摘要：pilot-end-s2.json");
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end-s2.json")), "段 2 终态摘要：pilot-end-s2.json");
+    assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end-s3.json")), "段 3 终态摘要：pilot-end-s3.json");
     assert.ok(fs.existsSync(path.join(pilotOutDir, "pilot-end.json")), "段 1 的终态摘要保留旧名 pilot-end.json");
 
     assert.equal(await rt.handleLine(JSON.stringify({ id: 9701, type: "close" })), true);
@@ -1345,6 +1362,7 @@ async function scenarioSegmentCap(env: NodeJS.ProcessEnv, origin: string): Promi
     assert.equal(overflow["code"], "drive_terminal", "第 5 段 = drive_terminal（段数上限）");
     assert.equal("segment" in overflow, false, "超限回执不新增 segment 键");
     assert.ok(String(overflow["reason"]).includes("4"), "reason 点名段数上限 4");
+    assert.ok(String(overflow["reason"]).includes("MAX_SEGMENTS"), "reason 含 MAX_SEGMENTS");
     assert.ok(String(overflow["reason"]).includes("new session"), "reason 明说开新会话");
     assert.equal((await request("driveStatus"))["segment"], 4, "超限不改写当前段号");
     const resume = await request("driveCommand", { cmd: "resume", hint: "#go" });
@@ -1357,6 +1375,131 @@ async function scenarioSegmentCap(env: NodeJS.ProcessEnv, origin: string): Promi
       "会话级 close 也写最后一段的终态摘要（pilot-end-s4.json）");
   } finally {
     if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+  }
+}
+
+/* ------------------------------------------------------------------ 交接段卷段 / 运行终态 */
+
+/**
+ * 未决交接 + **带新 goal** 的 drive = 新段：旧段 retire、segment+1、同一 page、首包回显
+ * `previous_stop_code` / `previous_handoff`（旧段未决交接随新段作废），旧段与新段终态摘要都落盘。
+ */
+async function scenarioHandoffRollover(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-rollover-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const detailUrl = `${origin}/detail.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl, hosts: [new URL(homeUrl).hostname], outDir: dir, quiet: true, idleTimeoutMs: 0, env,
+  }, sink, `${RUN_ID}-rollover`);
+  let closed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const internals = rt as unknown as SessionInternals;
+    const hostPage = (): AnyPage => {
+      const session = internals.holder.session;
+      assert.ok(session !== null, "rollover: host browser session exists");
+      return session!.page;
+    };
+    const page0 = hostPage();
+    const drive1 = await request("drive", {
+      goal: "zerblonix alpha", driver: "agent", expect_url: "/home.html",
+      final_signal: { url_contains: "/never-holds.html" }, max_steps: 4,
+    });
+    assert.equal(drive1["status"], "await_pick");
+    const outDir = String(drive1["out_dir"]);
+    const drift = await request("driveCommand", { cmd: "redirect", url: detailUrl });
+    assert.equal(drift["status"], "handoff");
+    assert.equal(drift["stop_code"], "off_task_page");
+
+    const roll = await request("drive", { goal: "quorbit beta", driver: "agent", max_steps: 2 });
+    assert.equal(roll["ok"], true, `段终态 + 新 goal 必须开新段：${JSON.stringify(roll).slice(0, 400)}`);
+    assert.equal(roll["code"], undefined, "段终态 + 新 goal 不是拒绝");
+    assert.equal(roll["segment"], 2, "旧段未决交接上带新 goal = 第 2 段");
+    assert.equal(roll["steps"], 0, "新段首包 steps 只数本段");
+    assert.equal(roll["status"], "await_pick");
+    assert.equal(roll["previous_stop_code"], "off_task_page", "首包回显旧段停因");
+    const prev = roll["previous_handoff"] as Record<string, unknown> | undefined;
+    assert.ok(prev !== null && typeof prev === "object", "旧段未决交接随首包回显");
+    assert.equal(prev!["stop_code"], "off_task_page", "回显的交接块带原停因");
+    const next = roll["next"] as string[];
+    assert.ok(Array.isArray(next) && next.some((x) => x.includes("dropped")),
+      "next 明示上一段未决交接已随新段作废");
+    const newRt = (internals.driver as unknown as { rt: { page(): Promise<AnyPage> } | null }).rt;
+    assert.ok(newRt !== null);
+    assert.ok(Object.is(await newRt!.page(), page0), "新段复用同一 page（Object.is）");
+
+    // 旧段 retire 已落盘（无 tag），新段由 driveClose 按段命名落盘。
+    assert.ok(fs.existsSync(path.join(outDir, "pilot-end.json")), "旧段终态摘要 pilot-end.json 已落盘");
+    const droveClosed = await request("driveClose");
+    assert.equal(droveClosed["ok"], true);
+    assert.ok(fs.existsSync(path.join(outDir, "pilot-end-s2.json")), "新段终态摘要 pilot-end-s2.json");
+
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9602, type: "close" })), true);
+    closed = true;
+  } finally {
+    if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+  }
+}
+
+/**
+ * 运行终态只有两个：`driveClose`（`drive_closed`）与 `browser_dead`（`drive_terminal`）。
+ * 两者之后带新 goal 的 drive 都开不出下一段。
+ */
+async function scenarioRunTerminals(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  // ① driveClose
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-closed-"));
+    const responses: Array<Record<string, unknown>> = [];
+    const rt = new SessionRuntime({
+      url: `${origin}/home.html`, hosts: [new URL(origin).hostname], outDir: dir,
+      quiet: true, idleTimeoutMs: 0, env,
+    }, { respond: (o) => { responses.push(o); }, log: () => {} }, `${RUN_ID}-closed`);
+    let closed = false;
+    try {
+      await rt.start();
+      const request = makeClient(rt, responses);
+      assert.equal((await request("drive", { goal: "zerblonix alpha", driver: "agent", max_steps: 2 }))["ok"], true);
+      assert.equal((await request("driveClose"))["closed"], true);
+      const after = await request("drive", { goal: "another leg", driver: "agent" });
+      assert.equal(after["ok"], false);
+      assert.equal(after["code"], "drive_closed", "driveClose 之后带新 goal 仍 drive_closed（运行终态）");
+      const resume = await request("driveCommand", { cmd: "resume", hint: "#go" });
+      assert.equal(resume["code"], "drive_closed");
+      assert.equal(await rt.handleLine(JSON.stringify({ id: 9603, type: "close" })), true);
+      closed = true;
+    } finally {
+      if (!closed) { try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ } }
+    }
+  }
+  // ② browser_dead：宿主浏览器死了 = 运行终态——会话自己终结（session_end），不可能再开新段。
+  //    注：死页在会话入口（assertPageAlive）就先判死，轮不到 driver 的 browser_dead 分支；
+  //    这里钉的是更强的事实：浏览器死亡会结束整个驾驶面，而不是静默换段。
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-dead-"));
+    const responses: Array<Record<string, unknown>> = [];
+    const rt = new SessionRuntime({
+      url: `${origin}/home.html`, hosts: [new URL(origin).hostname], outDir: dir,
+      quiet: true, idleTimeoutMs: 0, env,
+    }, { respond: (o) => { responses.push(o); }, log: () => {} }, `${RUN_ID}-dead`);
+    try {
+      await rt.start();
+      const request = makeClient(rt, responses);
+      assert.equal((await request("drive", { goal: "zerblonix alpha", driver: "agent", max_steps: 2 }))["ok"], true);
+      const internals = rt as unknown as SessionInternals;
+      await internals.holder.session!.close();
+      const ended = await rt.handleLine(JSON.stringify({ id: 9402, type: "drive", driver: "agent" }));
+      assert.equal(ended, true, "browser_dead 终结整个会话驾驶面（不可能静默开新段）");
+      const deadResp = responses.find((r) => r["id"] === 9402);
+      assert.equal(deadResp?.["ok"], false);
+      assert.equal(deadResp?.["code"], "browser_dead", "死浏览器的 drive 如实报 browser_dead");
+      const sessionEnd = responses.find((r) => r["type"] === "session_end");
+      assert.equal(sessionEnd?.["code"], "browser_dead", "会话以 session_end(browser_dead) 收口");
+    } finally {
+      try { await rt.finish("eof"); } catch { /* 会话已终结 */ }
+    }
   }
 }
 
@@ -1466,12 +1609,14 @@ async function main(): Promise<number> {
     await scenarioFrameExclusionCaps();
     await scenarioScrollContainer(env, server.origin);
     await scenarioSecondSegment(env, server.origin);
+    await scenarioHandoffRollover(env, server.origin);
     await scenarioSegmentCap(env, server.origin);
+    await scenarioRunTerminals(env, server.origin);
     await scenarioHeadfulDisplayFallback();
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done 后新 goal = 新段，abort 仍终态，4 段上限）十八场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）二十一场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

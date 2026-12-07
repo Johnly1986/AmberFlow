@@ -1114,9 +1114,10 @@ export function apply(ctx: Context, config: Config): void {
     description:
       'Drive first: after `open`, call `drive` with a one-line goal — the pilot picks each step and '
         + 'returns `done`/`handoff` with ledger + evidence; a new goal after `done` starts the next '
-        + 'segment on the same page. A segment may be one small step (narrow goal + `final_signal`); on '
-        + 'handoff, resume with a hint first (`drive_command`), and only hand-drive via `observe`/`act` '
-        + 'when resume is exhausted. If a site hides content from headless (login walls, limited '
+        + 'segment on the same page. With an open handoff, `drive` without a goal returns `handoff_open`; '
+        + 'with a new goal it starts a new segment and echoes the dropped handoff. A segment may be one '
+        + 'small step (narrow goal + `final_signal`); on handoff, resume with a hint first '
+        + '(`drive_command`), and only hand-drive via `observe`/`act` when resume is exhausted. If a site hides content from headless (login walls, limited '
         + 'views), `open{headful:true}` gets a real window (auto-Xvfb when the host has no DISPLAY). '
         + '`*_run` is completion truth; this tool never judges it.',
     parameters: {

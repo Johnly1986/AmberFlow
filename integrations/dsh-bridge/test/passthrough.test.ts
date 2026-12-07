@@ -252,9 +252,9 @@ test('open/goto：基础往返 + engineFailure 投影', async () => {
 
 test('session drive：参数闭集（goal/max_steps/driver/cmd/conf_floor）', async () => {
   await withHarness({}, async (h) => {
+    // 不带 goal 不再本地拒绝：透传引擎（缺省 fake 回 ok:true）。
     const noGoal = await h.call({ op: 'drive' })
-    assert.equal(noGoal.ok, false)
-    assert.equal(noGoal.code, 'config_error')
+    assert.equal(noGoal.ok, true, 'goal-less drive is forwarded to the engine, not rejected by the bridge')
     const badSteps = await h.call({ op: 'drive', goal: 'open detail', max_steps: 0 })
     assert.equal(badSteps.code, 'config_error')
     const badDriver = await h.call({ op: 'drive', goal: 'open detail', driver: 'wizard' as never })
@@ -263,6 +263,36 @@ test('session drive：参数闭集（goal/max_steps/driver/cmd/conf_floor）', a
     assert.equal(badFloor.code, 'config_error')
     const badCmd = await h.call({ op: 'drive_command', cmd: 'fly' as never })
     assert.equal(badCmd.code, 'config_error')
+  })
+})
+
+test('session drive：不带 goal 透传引擎（未决交接 → handoff_open，桥不本地拒绝）', async () => {
+  await withHarness({
+    routes: [{
+      type: 'drive',
+      respond: {
+        ok: false, code: 'handoff_open', reason: 'a handoff is open; use drive_command to continue',
+        status: 'handoff', stop_code: 'off_task_page', reused: true, terminal: false,
+        handoff_open: { step_id: 4, stop_code: 'off_task_page', goal_digest: 'previous goal' },
+        next: [
+          'drive_command resume|redirect|finish|abort continues the open handoff on this session',
+          'send drive with a new goal to drop this handoff and start the next segment',
+        ],
+      },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive' })
+    assert.equal(r.ok, false, 'the engine refusal is passed through (not a bridge-local config_error)')
+    assert.equal(r.code, 'handoff_open', 'goal-less drive reaches the engine: handoff_open passthrough')
+    assert.equal(r.reused, true)
+    assert.equal((r.handoff_open as Record<string, unknown>)['stop_code'], 'off_task_page',
+      'the open handoff echo is projected under its own key')
+    assert.ok(Array.isArray(r.next) && (r.next as string[]).some((x) => x.includes('new goal')),
+      'next explains the new-goal path')
+    // 「给了但空」仍是桥本地 config_error（缺省才透传）。
+    const empty = await h.call({ op: 'drive', goal: '   ' })
+    assert.equal(empty.ok, false)
+    assert.equal(empty.code, 'config_error')
   })
 })
 

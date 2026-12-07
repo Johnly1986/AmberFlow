@@ -1704,10 +1704,16 @@ export class SessionManager {
    * 任何进程/浏览器（会话已由 open 建好）；不新增工具、不新增 CLI 命令。
    */
   private async driveOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!nonEmpty(args.goal)) {
-      throw new SessionToolError('config_error', 'drive needs a non-empty goal (one line describing the step)')
+    // goal 可缺省：缺省 = 透传给引擎（未决交接 → handoff_open；活跃段 → 复用继续；首段 →
+    // 引擎自己 config_error）。桥只在「给了但空」时本地拒绝，错误语义以引擎为准。
+    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.drive }
+    if (args.goal !== undefined && args.goal !== null) {
+      if (!nonEmpty(args.goal)) {
+        throw new SessionToolError('config_error',
+          'goal must be a non-empty string when present (omit it to reuse the active segment or to get handoff_open/drive_terminal)')
+      }
+      body['goal'] = args.goal.trim()
     }
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.drive, goal: args.goal.trim() }
     if (args.max_steps !== undefined) {
       if (typeof args.max_steps !== 'number' || !Number.isInteger(args.max_steps)
         || args.max_steps < BRIDGE_DRIVE_LIMITS.maxStepsMin || args.max_steps > BRIDGE_DRIVE_LIMITS.maxStepsMax) {
@@ -1915,6 +1921,12 @@ export class SessionManager {
     if (handoff !== undefined) out['handoff'] = handoff
     const openHandoff = this.driveHandoff(response['handoff_open'])
     if (openHandoff !== undefined) out['handoff_open'] = openHandoff
+    // 新段首包：上一段停因与被新段作废的未决交接（同一 driveHandoff 有界投影，形状同 handoff_open）。
+    const previousHandoff = this.driveHandoff(response['previous_handoff'])
+    if (previousHandoff !== undefined) out['previous_handoff'] = previousHandoff
+    if (response['previous_stop_code'] === null || typeof response['previous_stop_code'] === 'string') {
+      out['previous_stop_code'] = response['previous_stop_code']
+    }
     const started = this.driveStarted(response['started'])
     if (started !== undefined) out['started'] = started
     const consult = this.driveConsult(response['consult'])

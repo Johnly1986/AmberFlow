@@ -576,11 +576,12 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `row_facts` = **L1 候选事实声明**（可选）：`{row?:{minTimes?,minChars?,maxChars?,climb?}, fields:[{key, pick}]}`，`pick.kind` 闭集 `time|currency|number|keyword|regex`（`time/number` 用 `nth` 取第几个，负数为从尾数；`keyword` 给 `any[]` 与可选 `value`；`regex` 给限长 `pattern` 与可选 `group`）。**未声明 = 不注册候选事实端口 = 请求体与没有该功能时逐字节一致**；声明后也只在「同质候选」或闸门低置信时由引擎取一次。业务字段名只在声明里，引擎与共享适配器不认识任何业务键；形状不合法在开浏览器前 `config_error`。
 - `{"op":"drive_status"}`：只读回显（`status,url,steps,model_asks,out_dir,pilot:true,
   attached:true,active,terminal,supervision,stop_code?,verified?,proof?,degraded?,handoff_open?,consult?`）。已开交接
-  的回显走 `handoff_open`（与下面「交接不是终态」同一键名），`handoff` 只表示**本次新开**的交接。
+  的回显走 `handoff_open`（与下面「段终态 ≠ 运行终态」同一键名），`handoff` 只表示**本次新开**的交接。
 - `{"op":"drive_close"}`：收尾驾驶面（结束 pilot、保留证据；**不关闭宿主浏览器**，session 仍可
   `act/observe/close`）。
 - 响应（有界投影）：`{ok, op, session_id, status?, stop_code?, steps?, model_asks?, out_dir?, cmd?,
   outcome?, pilot?, attached?, terminal?, active?, closed?, already?, note?, reused?, goal_ignored?,
+  segment?, previous_stop_code?|null, previous_handoff?{…同上},
   can_continue?, budget?{granted,used,remaining,extend_default,ceiling},
   supervision?, degraded?{reason,since,scope}, next?≤3,
   url?, started?{ok,attached?,url?,out_dir?,expect_url?,frames_excluded?,code?,reason?},
@@ -627,23 +628,31 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   不在 `pilot_end` 里。`verified:false` 也只表示没有预声明信号证明，不是失败。
   `drive_close.summary.conf_floor` 是本次驾驶的**有效闸门刻度**（CLI > provider 自报 > 全局缺省），
   用来解释 `weak_picks` 的阈值事实。
-- **交接不是终态**（`handoff_open`）：停在交接处返回后，再次 `op:"drive"` **不会静默续驾驶**——
-  回执是显式拒绝 `{ok:false, code:"handoff_open", reused:true, goal_ignored?, status:"handoff",
-  stop_code, handoff_open{step_id,stop_code,goal_digest,…}, next}`（桥面**保留 `handoff_open`
-  键名**，不改写成 `handoff`——后者只表示本次停驶新开的交接），且**不执行任何动作**
-  （`steps` 不变、页面不动）。继续这个 run 用 `drive_command resume|continue|redirect|finish|abort`
-  （预算停因只认 `continue`）；换目标 = 起新 session。`reused:true` 只表示"同一 driver 被复用"，**不表示**新 `goal` 被采纳
-  （被忽略时 `goal_ignored:true` 显式可见）。
-- **已完成段上再 `drive`（新 goal）= 新段**：`done`（`final_signal_held`）之后带新 goal 再 `drive`
-  复用同一 page（列表/筛选/滚动状态保留）、新预算与账本、段号 +1（仅多段响应带 `segment`），
-  产物按段命名（`handoff-s<N>-*` / `states/s<N>-*` / `pilot-end-s<N>.json`，首段保持旧名）；
-  段数上限 4 段，超出后仍返回 `drive_terminal`（明说开新会话）。
+- **段终态 ≠ 运行终态**（`handoff_open`）：**段终态** = `done` | `aborted` | 未决交接；
+  **运行终态** = `drive_closed`（driveClose）| `drive_terminal`（`browser_dead`）——**只有
+  driveClose / browser_dead 终结整个会话驾驶面**（session 本身仍可 `act/observe`）。未决交接时
+  再次 `op:"drive"`：
+  - **不带 goal** → 显式拒绝 `{ok:false, code:"handoff_open", reused:true, status:"handoff",
+    stop_code, handoff_open{step_id,stop_code,goal_digest,…}, next}`（桥面**保留 `handoff_open`
+    键名**，不改写成 `handoff`——后者只表示本次停驶新开的交接），且**不执行任何动作**
+    （`steps` 不变、页面不动）。**不再出现 `goal_ignored`**（请求本就没给 goal）。继续本段用
+    `drive_command resume|continue|redirect|finish|abort`（预算停因只认 `continue`）。
+  - **带新 goal** → 旧段 retire、`segment` +1、新预算/账本，**同一 page** 开下一段；首包回显
+    `previous_stop_code`（旧段停因）与 `previous_handoff`（仅旧段确有未决交接时，形状同
+    `handoff_open`），`next` 明示「上一段未决交接已随新段作废」。
+- **段终态上再 `drive`（新 goal）= 新段**：`done`/`aborted`/未决交接之后带新 goal 再 `drive`
+  复用同一 page（列表/筛选/滚动状态保留；**不重放旧导航**）、新预算与账本、段号 +1（仅多段
+  响应带 `segment`），产物按段命名（`handoff-s<N>-*` / `states/s<N>-*` / `pilot-end-s<N>.json`，
+  首段保持旧名）。段终态上**不带 goal** 的 `drive` 才是 `drive_terminal`（done/aborted）或
+  `handoff_open`（未决交接）；段数上限 4 段，第 5 段仍 `drive_terminal`，reason 含
+  `MAX_SEGMENTS`（明说开新会话）。
 - 终态与拒绝码（`code` 是自由字符串，additive；全部带顶层 `reason`，桥/渲染直接可读）。
   **只有 `handoff_open` 带 `next[]`**（≤3 条）——其余四类的继续方式写在这里，回执本身不带
   `next`：
-  - `drive_terminal` —— driver 已不可续（`aborted`/`browser_dead`）或已完成段的段数用满：
-    `drive` 返回它（`outcome:"stay"` + `stop_code`）；`drive_command{cmd:"resume"|"redirect"}` 也返回它
-    （已完成段同样不续跑）。继续方式 = **起新 session** 重新驾驶。预算停因**不在**此列。
+  - `drive_terminal` —— 运行终态 `browser_dead`；或段终态但**没给新 goal**（done/aborted；
+    未决交接给的是 `handoff_open`）；或段数用满（reason 含 `MAX_SEGMENTS`）。`drive` 返回它
+    （带 `stop_code`）；`drive_command{cmd:"resume"|"redirect"}` 也返回它（段终态同样不续跑）。
+    继续方式 = 带新 goal 开下一段（段数未满时）或**起新 session**。预算停因**不在**此列。
   - `budget_exhausted` —— 预算停因（`stop_code:"budget_exceeded"`）下 `drive_command{cmd:"resume"|
     "redirect"}` 的专属码：该停因只认 `continue`。继续方式 = `drive_command{cmd:"continue",
     extend_steps?}`（接上同一驾驶段），或 `abort` 停在已走轨迹；**不要**默认起新 session
@@ -651,8 +660,9 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   - `drive_closed` —— 已 `drive_close` 终结的驾驶面：`drive`/`drive_command` 均拒绝（`drive_status`
     仍可只读回显、`drive_close` 幂等收尾）；session 本身仍可 `act/observe`。继续方式 = 起新
     session（或继续用 session 手工步）。
-  - `handoff_open` —— 交接未决时再次 `op:"drive"` 的显式拒绝（完整语义见上方「交接不是终态」）：
-    它是本节**唯一带 `next`** 的码（回执另带 `reused:true`、`handoff_open` 回显、`goal_ignored?`）。
+  - `handoff_open` —— 交接未决时**不带 goal** 的 `op:"drive"` 的显式拒绝（完整语义见上方
+    「段终态 ≠ 运行终态」）；带新 goal 则不是拒绝，而是开下一段（回执 `ok:true` + `segment`）。
+    它是本节**唯一带 `next`** 的码（回执另带 `reused:true`、`handoff_open` 回显；不再带 `goal_ignored`）。
   - `config_error` —— 参数形状错（未知 cmd、`hint`/`target`/`url`/`goal`/`note` 空串、`note`
     超 300 字符、`max_steps`/`conf_floor` 越界等）；不消费会话、session 仍可用。继续方式 =
     按 `reason` 改参数重发（回执不带 `next`）。
