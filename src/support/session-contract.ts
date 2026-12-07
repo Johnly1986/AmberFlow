@@ -174,6 +174,9 @@ export const SESSION_WATCHDOG = {
  *
  * 改一个值 = 改本表 + `tools/session-contract-gen.ts --write`；生成器会拿引擎投影的
  * 实测行为交叉校验引擎列（见 `tools/session-contract-gen.ts` 的 `checkHandoffCaps`）。
+ *
+ * `previous_handoff`（新段首包回显的旧段未决交接）**复用本表的 handoff caps**：它是同一个交接块
+ * 形状的第二次投影（engine `projectHandoff` + 桥 `driveHandoff`），不新增字段/表行。
  */
 export const SESSION_HANDOFF_CAP_TABLE = [
   // 停因闭集字段：值域有界（`PILOT_STOP_CODES` / 步号），三层都不裁剪。

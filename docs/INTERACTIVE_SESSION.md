@@ -87,7 +87,7 @@ amber session --url https://books.toscrape.com/ --on-ambiguous act
 | `snapshot` | `screenshot?`(缺省 true), `poolMax?`(120) | `snapshot_file,pool_file,screenshot_file?,counts` | `io_error` |
 | `mark` | `note` | `note`（只进 `--record` 轨迹，不动页面） | `config_error` |
 | `tab` | `action?`(`list` 缺省 \| `switch`), `match?`(`{index}` \| `{urlContains}` \| `{titleContains}`，多键 AND) | `list`：`action:"list",tabs:[{index,url,title,active}],active`（免费只读，**不写轨迹、不记动作**）；`switch`：`action:"switch",switched:{index,url,title}`（写一条 JSONL record） | `config_error`（缺/空/未知 match 键、0 个或多于 1 个匹配）/ `host_not_allowed` |
-| `drive` | `goal`(必填), `max_steps?`(1..200), `final_signal?`(对象), `conf_floor?`(0..1), `expect_url?`, `driver?`(`model`\|`agent`), `slots?`(`{k:v}` 字符串) | `pilot:true,attached:true,status,stop_code?,url,steps,model_asks,out_dir,terminal,handoff?{…},handoff_open?{…},started?（仅首次＝引擎 started 事件；桥面同样投影该块与其 `events[]` 行）,reused?,goal_ignored?,next?,events?≤20`（有界投影；不回池/候选/槽值；`handoff` = 本次新开交接，`handoff_open` = 交接未决时再 `drive` 的拒绝回显；完整形状见下「drive 系列响应形状」） | 引擎停因（`low_confidence`/`needs_value`/`target_*`/`off_task_page`/`budget_exceeded`…，交接结构化返回；`handoff_open` 拒绝也走 `ok:false`）/ `config_error`（参数形状错，不消费驾驶面） |
+| `drive` | `goal?`(首段必填；缺省 = 段终态探测/活跃段复用), `max_steps?`(1..200), `final_signal?`(对象), `conf_floor?`(0..1), `expect_url?`, `driver?`(`model`\|`agent`), `slots?`(`{k:v}` 字符串) | `pilot:true,attached:true,status,stop_code?,url,steps,model_asks,out_dir,terminal,segment?,previous_stop_code?,previous_handoff?{…},handoff?{…},handoff_open?{…},started?（仅首次＝引擎 started 事件；桥面同样投影该块与其 `events[]` 行）,reused?,goal_ignored?,next?,events?≤20`（有界投影；不回池/候选/槽值；`handoff` = 本次新开交接，`handoff_open` = 未决交接时**不带 goal** 的拒绝回显；带新 goal 则开下一段并回显 `previous_*`） | 引擎停因（`low_confidence`/`needs_value`/`target_*`/`off_task_page`/`budget_exceeded`…，交接结构化返回；`handoff_open` 拒绝也走 `ok:false`）/ `config_error`（参数形状错，不消费驾驶面） |
 | `driveCommand` | `cmd`(`resume/redirect/finish/abort`), `signal?`, `hint?`, `value?`, `target?`, `skip?`, `goal?`, `url?`, `note?` | 按 outcome 三形（见下）：`outcome:"drive"` = 继续一轮驾驶后的 drive 形状 + `cmd/outcome/command(null|object)`；`outcome:"close"` = `cmd,outcome,command(null|object),pilot,attached,status,stop_code?,steps,model_asks,out_dir,events?`（`command` 带 `finished/signal_held`）；`outcome:"stay"` = `cmd,outcome,command(null|object),pilot,attached,status,code?,reason?`；终态短路 = `ok:false,cmd,outcome:"stay",code,reason,stop_code?,status` | 同上（单行失败 = 结构化回执，会话与驾驶面继续） |
 | `driveStatus` | — | `pilot:true,attached:true,active,terminal,status,supervision,stop_code?,verified?,proof?,degraded?,url?,steps,model_asks,out_dir,handoff_open?`（`verified/proof` 在有 `stop_code` 时出现；`degraded` 仅降级时出现；`supervision` 当前恒 `"rescue"`） | — |
 | `driveClose` | — | `pilot:true,attached:true,closed,stop_code?,steps,model_asks,out_dir,summary(null|object),events?≤20`（驾驶面已收尾；浏览器仍归 session）。未起驾驶 = `{closed:false,note}`、重复关闭 = `{closed:true,already:true,out_dir}`（桥面同样保留 `note`/`already`/`out_dir`，不再只留 `closed`/`out_dir`）。**不含交接回显**：`handoff_open` / `handoff` 都不在这里——需要交接事实用 `driveStatus` | — |
@@ -119,10 +119,12 @@ amber session --url https://books.toscrape.com/ --on-ambiguous act
 
 ### drive：在会话现场驾驶（与 pilot 共用同一 page）
 
-- `{"type":"drive","goal":"…","max_steps?":8,"final_signal?":{…},"conf_floor?":0.5,"expect_url?":
+- `{"type":"drive","goal?":"…","max_steps?":8,"final_signal?":{…},"conf_floor?":0.5,"expect_url?":
   "/maps","driver?":"model","slots?":{…}}`：在**当前会话页**上开始一轮 pilot 驾驶（附着式
   `PilotRuntime`：`ownsSession:false`、`skipStartNavigation:true`，不新开浏览器、不重新导航）。
   驾驶到下一个停因交接处返回；`driver:"agent"` = 每步等 `resume` 点名（零模型票，便于验收）。
+  段终态 = `done`/`aborted`/未决交接；此时**带新 goal** 的 `drive` 开下一段（`segment+1`、新预算），
+  **不带 goal** 则 `handoff_open`（未决交接）或 `drive_terminal`（done/aborted）；首段无 goal = `config_error`。
 - `{"type":"driveCommand","cmd":"resume","hint":"Open the detail page"}`：交接后继续；`cmd` 闭集
   `resume/redirect/finish/abort`，字段 `hint?/value?/target?/skip?/goal?/url?/note?` 与引擎 pilot
   驾驶协议的 stdin 指令同一套语义。`resume`/`redirect` 成功会继续驾驶并返回下一步结果。

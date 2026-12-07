@@ -619,6 +619,8 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `verified:false`）。`drive_status` 在有 `stop_code` 时（含未决交接）同样带 `verified`/`proof`。
   预算用尽是**预算段的边界**：最后一步用满 `max_steps` 后不再补判完成（既有 `ok` 语义不变），
   此时 `pilot_end.proof` 为 `none`；`continue` 追加预算后从同一状态继续，但"完成"仍只由信号决定。
+  **`continue` = 同段加钱（追加预算、段号不变）；滚段 = 新预算段**（带新 goal 开下一段，预算/账本
+  从头、段号 +1）。
   **预算停不是终态**：回执带 `status:"handoff"`、`stop_code:"budget_exceeded"`、`terminal:false`、
   `can_continue:true`、`budget{granted,used,remaining,extend_default,ceiling}` 与
   `unblock_actions:[{cmd:"continue"}]`。**询问是否继续是宿主/Agent 的事**：引擎只陈事实与通道，

@@ -256,7 +256,9 @@ export class SessionPilotDriver {
         // 记录上一段事实（未决交接按有界投影回显，随后随新段作废），再 retire 旧段。
         this.previous = {
           stop_code: current.stopCode,
-          handoff: current.handoffOpen === null ? null : projectHandoff(current.handoffOpen),
+          // abort 不清 handoffOpen（driveStatus 形状不变），但用户主动放弃的交接**不是**被新段丢弃的：
+          // aborted 时一律不回显 previous_handoff。
+          handoff: current.aborted || current.handoffOpen === null ? null : projectHandoff(current.handoffOpen),
         };
         await this.retireSegment();
         this.segment += 1;
@@ -301,6 +303,7 @@ export class SessionPilotDriver {
       const started = events.find((e) => e["type"] === "started");
       if (started === undefined || started["ok"] !== true) {
         this.lastStatusName = "browser_dead";
+        this.previous = null;   // 失败分支同样消费掉上一段事实，避免跨段泄漏到下一次成功开段
         return {
           ok: false,
           session_id: this.sessionId,
@@ -318,7 +321,7 @@ export class SessionPilotDriver {
         session_id: this.sessionId,
         ...this.segmentField(),
         ...(previous === null ? {} : {
-          previous_stop_code: previous.stop_code,
+          ...(previous.stop_code === null ? {} : { previous_stop_code: previous.stop_code }),
           ...(previous.handoff === null ? {} : {
             previous_handoff: previous.handoff,
             next: [
@@ -337,6 +340,7 @@ export class SessionPilotDriver {
       };
     } catch (e) {
       this.lastStatusName = "browser_dead";
+      this.previous = null;     // 同上：attach/start 抛错也不能留下 previous
       return { ok: false, session_id: this.sessionId, code: "browser_dead", reason: errMsg(e), out_dir: this.outDir };
     }
   }

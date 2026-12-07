@@ -1710,7 +1710,7 @@ export class SessionManager {
     if (args.goal !== undefined && args.goal !== null) {
       if (!nonEmpty(args.goal)) {
         throw new SessionToolError('config_error',
-          'goal must be a non-empty string when present (omit it to reuse the active segment or to get handoff_open/drive_terminal)')
+          'drive.goal must be a non-empty string when present (omit it to reuse the active segment or to get handoff_open/drive_terminal)')
       }
       body['goal'] = args.goal.trim()
     }
