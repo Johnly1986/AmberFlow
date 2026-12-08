@@ -559,7 +559,9 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `continue` 只在 `stop_code:"budget_exceeded"` 的交接上可用：追加 `extend_steps` 步（缺省 32、
   单次 1..200、累计上限 400）并**接上同一驾驶段**（步史/禁选/账本/trace/record 全保留，不是新 run）；
   显式值越界一律 `config_error`（不 clamp），累计超上限回 `budget_ceiling` + `can_continue:false`。
-  `answer` 只应答 `consult`（`{id,kind,question_digest,answer_set,deadline_ms,evidence}`）；`deadline_ms` 是绝对 epoch；consult 打开期间只放行 `answer`/`redirect`/`abort`，`finish`/`resume` 返回 `consult_open`；approve 前会重验信封与信号，越界回 `consult_off_envelope`、信号不成立回 `consult_stale`；reject 成功回 `{ok:true,answer:"rejected"}`，同一 consult 再 approve 回 `consult_rejected`；`answer` 值必须在 `answer_set` 内，`consult_id` 必须匹配；拒绝/超时不伪造 `verified`。
+  `answer` 只应答 `consult`（`{id,kind,question_digest,answer_set,deadline_ms,evidence}`；`kind` 闭集 = `attest` 终点见证 / `login_wall` 动作前登录墙批准）。**内部单一事实源 = intervention 的 `RescueRequest`**（`RescueRequest.id` = `consult.id`；`consult` 只是对外投影），pilot 不调 `resolveRescue`（会话串行 + 同步挂起会死锁，通道只有 driver 挂起 / `answer`）。TTL：`attest` 30s、`login_wall` 120s。`deadline_ms` 是绝对 epoch；consult 打开期间只放行 `answer`/`redirect`/`abort`，`finish`/`resume` 返回 `consult_open`。
+  - `attest`：approve 前会重验信封与信号，越界回 `consult_off_envelope`、信号不成立回 `consult_stale`；reject 成功回 `{ok:true,answer:"rejected"}`，同一 consult 再 approve 回 `consult_rejected`；拒绝/超时不伪造 `verified`。
+  - `login_wall`：rescue `kind` 注册在 `RESCUE_KINDS`、文案在 `RESCUE_TEXTS.login_wall`；approve 只搬**一次性**批准（不直接点），下一轮在新池按元素签名（esig）重定位同一元素再执行；找不到 = `low_confidence`（绝不误点），批准过期 = 回原停因 `account_wall_before`。reject/超时 = rescue outcome `declined`/`timeout` 经 `OUTCOME_TEXTS` 映射回 `account_wall_before`（零动作、`steps` 不变），trace 里同 `request_id` 记 `rescue_outcome`。consult 不耗驾驶步，approve 后那一步正常计 1；每段最多 4 次，超出直接落停因；`redirect` 清 consult；滚段时 consult 随旧段作废（不跨段挂起）。
   兜底指令闭集（与引擎 pilot 驾驶协议的兜底指令同一套语义）；`resume`/`redirect` 会继续驾驶并返回
   下一步结果；单行失败 = 结构化回执（顶层带 `reason`）、会话与驾驶面继续。
   `note?` = 指令备注（非空字符串、≤300 字符）：只随该指令记入 pilot 自身 trace/record
@@ -572,7 +574,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `resume 带 value：{"<key>":"<值>"}` 形状：基础建议按停因查表顺序给（value 形状是基础建议的
   第一条），**存在被排除 frame 时** frame 建议固定插在最前，value 形状随之为第二条——按形状找
   那一条，不要死认 `[0]`（生成规则唯一出处 = `unblockHintsFor`，总条数 ≤3）。
-- `{"op":"drive", "goal": "...", "intent"?: {...}, "policy"?: {...}, "row_facts"?: {...}}`：`intent.constraints[]` 是声明式事实（enforced/violated/undecidable），引擎只判声明值、不改动作；`policy` 只允许收紧；`completion.attest` 开启终点 consult，caller 不能授 waiver/handoff；非法 policy 在构造 pilot 前 `config_error`。
+- `{"op":"drive", "goal": "...", "intent"?: {...}, "policy"?: {...}, "row_facts"?: {...}}`：`intent.constraints[]` 是声明式事实（enforced/violated/undecidable），引擎只判声明值、不改动作；`policy` 只允许收紧；`completion.attest` 开启终点 consult，caller 不能授 waiver/handoff；`consult.login_wall:"off"|"ask"|"shadow"`（动作前登录墙：问 Agent / 只记影子）**只能由 app/engine 层声明**，caller 自授 = `config_error`；`shadow` 复用 `intervention-shadow` 写 `outDir/rescue-shadow.json`、**不挂起且响应形状不变**；`account.allow_login_wall=true` 时永不问（allow 优先）。非法 policy 在构造 pilot 前 `config_error`。
   `row_facts` = **L1 候选事实声明**（可选）：`{row?:{minTimes?,minChars?,maxChars?,climb?}, fields:[{key, pick}]}`，`pick.kind` 闭集 `time|currency|number|keyword|regex`（`time/number` 用 `nth` 取第几个，负数为从尾数；`keyword` 给 `any[]` 与可选 `value`；`regex` 给限长 `pattern` 与可选 `group`）。**未声明 = 不注册候选事实端口 = 请求体与没有该功能时逐字节一致**；声明后也只在「同质候选」或闸门低置信时由引擎取一次。业务字段名只在声明里，引擎与共享适配器不认识任何业务键；形状不合法在开浏览器前 `config_error`。
 - `{"op":"drive_status"}`：只读回显（`status,url,steps,model_asks,out_dir,pilot:true,
   attached:true,active,terminal,supervision,stop_code?,verified?,proof?,degraded?,handoff_open?,consult?`）。已开交接
@@ -591,7 +593,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   abstain_reason?,unblock_actions?≤3,summary,url,what_would_unblock≤3,evidence_refs,final_signal?,signal_source?,weak_picks?≤6}, handoff_open?{…同上},
   command?{ok,code?,reason?,resumed?,skipped?,closed?,finished?,signal_held?,proof?,answer?},
   intent?{status,constraints?≤8[{key,status,requested,observed,reason?}]},
-  consult?{id,kind,question_digest,answer_set,deadline_ms,evidence}, summary?{ok?,verified?,proof?,degraded?,supervision?,pilot?,attached?,driver?,stop_code?,
+  consult?{id,kind:"attest"|"login_wall",question_digest,answer_set,deadline_ms,evidence}, summary?{ok?,verified?,proof?,degraded?,supervision?,pilot?,attached?,driver?,stop_code?,
   aborted?,url?,out_dir?,expect_url?,steps?,max_steps?,conf_floor?,model_asks?,rule_picks?,model_picks?,
   retries?:number,abstains?:number,precondition_named?:number,
   effective_policy?:{risk:{destructive,waiver_count},completion:{attest},drift,budget,escalation},
@@ -905,7 +907,7 @@ stdin 兜底指令闭集（每行一个 JSON 对象；单行失败纪律与 sess
 |---|---|---|
 | `resume` | `{hint?, value?, target?, skip?}` | `value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
 | `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot） |
-| `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（v1 只终点见证）。`approve` 仅把已成立的预声明信号落成终态；`reject`/超时保持 consult、不 `verified`；无 consult 或 id 不匹配 = `config_error` |
+| `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（`kind:"attest"` 终点见证 / `kind:"login_wall"` 动作前登录墙）。`attest.approve` 仅把已成立的预声明信号落成终态，`reject`/超时保持 consult、不 `verified`；`login_wall.approve` 只搬一次性批准，下一轮按 esig 重定位执行（找不到 = `low_confidence`），`reject`/超时落 `account_wall_before`、零动作；无 consult 或 id 不匹配 = `config_error` |
 | `finish` | `{signal?}` | 声明最终信号（或复用预声明的 `--final-signal`）；`checkSignal` 验证成立才记 `final_signal_held`。**预声明成立优先**（记 `proof:"predeclared"`、`verified:true`）；预声明不成立而 Agent 信号成立 → `proof:"agent_declared"`；都不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开。`signal` 走 `drive_command` 白名单（`validateSignalSpec` 同一校验器） |
 | `abort` | `{}` | 终止，落已走轨迹（exit 3） |
 

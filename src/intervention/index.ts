@@ -15,11 +15,16 @@
 
 import type { RescueChannel, RescueKind, RescueOutcome, RescueRequest, RescueShadowRecord } from "../support/intervention-contract.ts";
 
-/** kind 注册表实例（v1 三 kind；credential 依赖保险箱未建——不注册）。 */
+/**
+ * kind 注册表实例（v1 四 kind）：`login_wall` = pilot 动作前撞到登录墙候选时的一次性批准
+ * （会话串行通道：driver 挂起/answer 应答，不调 `resolveRescue` 的同步挂起）。
+ * credential 依赖保险箱未建——不注册。
+ */
 export const RESCUE_KINDS = {
   action:       { stop_code: "needs_human", who_can_fix: "human-action",        text: "action",        },
   value:        { stop_code: "needs_value", who_can_fix: "human-value",         text: "value",         },
   authorization:{ stop_code: "needs_human", who_can_fix: "human-authorization", text: "authorization"  },
+  login_wall:   { stop_code: "off_task_page", who_can_fix: "human-authorization", text: "login_wall"   },
 } as const;
 
 /** 结构化拒收（形状/大小校验失败）：宿主把它映射成 config_error，不抛裸栈。 */

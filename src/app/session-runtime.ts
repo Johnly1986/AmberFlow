@@ -921,6 +921,7 @@ export class SessionRuntime {
     this.driver ??= new SessionPilotDriver({
       runId: this.runId,
       hosts: this.hosts, env: this.opts.env, allowLoginWall: this.opts.allowLoginWall === true,
+      consultLoginWall: (() => { const v = this.opts.consultLoginWall ?? (this.opts.env ?? process.env).AMBERFLOW_CONSULT_LOGIN_WALL; return v === "ask" || v === "shadow" ? v : "off"; })(),
       session: () => this.ensureSession(),
       recordPilot: (line) => this.recordPilotLine(line),
       captureStates: this.opts.record !== null && this.opts.record !== undefined, emitProgress: (line) => this.respond(line),

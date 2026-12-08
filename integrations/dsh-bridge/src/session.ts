@@ -2131,15 +2131,16 @@ export class SessionManager {
   }
 
   /** drive_command 的单行回执（command_result/error）有界投影：ok/code/reason + 少量事实键。 */
-  /** 终点见证 consult 的有界投影（只认 v1 的 attest 六字段）。 */
+  /** consult 的有界投影（kind 闭集 = attest + RESCUE_KINDS，v1 另有 login_wall；六字段同形）。 */
   private driveConsult(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
-    if (typeof raw['id'] !== 'string' || raw['kind'] !== 'attest') return undefined
+    const kind = raw['kind'] === 'attest' || raw['kind'] === 'login_wall' ? raw['kind'] : undefined
+    if (typeof raw['id'] !== 'string' || kind === undefined) return undefined
     if (typeof raw['question_digest'] !== 'string' || typeof raw['evidence'] !== 'string') return undefined
     if (typeof raw['deadline_ms'] !== 'number' || !Array.isArray(raw['answer_set'])) return undefined
     const answerSet = raw['answer_set'].filter((x): x is string => typeof x === 'string')
     return {
-      id: clip(raw['id'], BRIDGE_EVIDENCE_CONSULT_CAPS.idMaxChars), kind: 'attest',
+      id: clip(raw['id'], BRIDGE_EVIDENCE_CONSULT_CAPS.idMaxChars), kind,
       question_digest: clip(raw['question_digest'], BRIDGE_EVIDENCE_CONSULT_CAPS.questionDigestMaxChars),
       answer_set: answerSet.slice(0, BRIDGE_EVIDENCE_CONSULT_CAPS.answerSetMaxItems),
       deadline_ms: raw['deadline_ms'],

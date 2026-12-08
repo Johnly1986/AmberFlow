@@ -61,6 +61,8 @@ import type { Elem } from "../src/engine/elem-model.ts";
 const REPO = path.resolve(import.meta.dirname, "..");
 const FIXTURES = path.join(REPO, "fixtures", "engine", "pilot");
 const UNREACHABLE_PROVIDER = "http://127.0.0.1:1";
+/** 登录墙咨询场景的本地决策桩（SystemOne choice：投票「Sign in」候选）。 */
+let DECISION_ORIGIN = UNREACHABLE_PROVIDER;
 
 interface SinkEvent extends Record<string, unknown> { type?: string }
 
@@ -103,6 +105,31 @@ async function startFixtureServer(bindHost = "127.0.0.1"): Promise<{ origin: str
  * 注意 `resolveProviderSpec` 读的是**进程 env**（CLI 面即 process.env）——lane 在进程内直驱
  * 运行时，所以这里直接改 process.env，`opts.env` 只承载 AMBERFLOW_HOME 落点。
  */
+/** 登录墙咨询场景的决策桩：SystemOne choice，命中候选行含 "Sign in" 的 ref；其它问题弃权。 */
+async function startLoginWallDecisionStub(): Promise<{ origin: string; close(): Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    let buf = "";
+    req.on("data", (c) => { buf += c; });
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(buf) as Record<string, unknown>; } catch { /* 坏请求按弃权回 */ }
+      const questions = (body["questions"] ?? {}) as Record<string, unknown>;
+      const act = (questions["act"] ?? {}) as Record<string, unknown>;
+      const criteria = (act["criteria"] ?? {}) as Record<string, string>;
+      const ref = Object.keys(criteria).find((k) => String(criteria[k]).toLowerCase().includes("sign in"));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ answers: { act: { type: "choice", choice: ref ?? "<none>", confidence: 0.95,
+        probabilities: { [ref ?? "<none>"]: 0.95 } } } }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e === undefined ? resolve() : reject(e)))),
+  };
+}
+
 function laneEnv(decisionBaseUrl: string = UNREACHABLE_PROVIDER): NodeJS.ProcessEnv {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-pilot-home-"));
   Object.assign(process.env, {
@@ -1122,6 +1149,140 @@ async function scenarioWallAllowed(origin: string): Promise<void> {
     assert.notEqual(stop, "off_task_page", "the declared wall is drivable");
     const handoff = lastHandoffOrEmpty(events);
     assert.notEqual(handoff["stop_reason"], "account_wall_after", "no wall stop after the declaration");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/**
+ * 动作前登录墙咨询（`consult.login_wall:"ask"`）：off 与今天逐字节相同；ask 时先 consult，
+ * approve 后按 esig 重定位同一元素再执行（history 带 `wall_approved` + `route_kind:"account-wall"`），
+ * reject/超时落原停因、零动作；每段上限 4 次；`allow_login_wall=true` 时永不问（allow 优先）。
+ */
+async function scenarioLoginWallConsultOff(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+  }, DECISION_ORIGIN);
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "off_task_page", "off（缺省）仍是既有墙前停");
+    assert.equal(drivesOf(events).length, 0, "zero driving steps");
+    assert.equal(lastHandoff(events)["stop_reason"], "account_wall_before");
+    assert.equal(rt.pendingConsult, null, "off 不产生 consult");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultApprove(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "await_consult", "ask 时先挂起等批准");
+    const consult = rt.pendingConsult;
+    assert.ok(consult !== null);
+    assert.equal(consult.kind, "login_wall");
+    assert.deepEqual([...consult.answer_set], ["approve", "reject"]);
+    assert.equal(rt.stepCount, 0, "consult 不耗驾驶步");
+    assert.equal(await rt.answerConsult("approve"), "approved");
+    const stop2 = await rt.drive();
+    assert.equal(rt.stepCount, 1, "批准后那一步正常计 1");
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1);
+    assert.equal(drives[0]["route_kind"], "account-wall", "执行的是墙候选");
+    assert.equal(drives[0]["wall_approved"], true, "history/event 带 wall_approved");
+    assert.equal(stop2, "off_task_page", "点进登录页后按页面级墙停（account_wall_after）");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultStaleTarget(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    assert.equal(await rt.drive(), "await_consult");
+    // 批准前换页：原元素签名在新池里不存在 → 只能如实 low_confidence，绝不误点别的候选。
+    await (await rt.page()).goto(`${origin}/home.html`);
+    assert.equal(await rt.answerConsult("approve"), "approved");
+    const stop = await rt.drive();
+    assert.equal(stop, "low_confidence", "esig 失效 = low_confidence（不误点）");
+    assert.equal(rt.stepCount, 0, "零动作");
+    assert.equal(drivesOf(events).length, 0);
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultReject(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    assert.equal(await rt.drive(), "await_consult");
+    assert.equal(await rt.answerConsult("reject"), "rejected");
+    assert.equal(rt.stepCount, 0, "reject 零动作、steps 不变");
+    assert.equal(rt.stopCode, "off_task_page");
+    assert.equal(lastHandoff(events)["stop_reason"], "account_wall_before", "落原停因");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultExpiry(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    assert.equal(await rt.drive(), "await_consult");
+    const realNow = Date.now;
+    Date.now = () => realNow() + 121_000;
+    try {
+      assert.equal(await rt.answerConsult("approve"), "expired", "过期不挂住");
+    } finally { Date.now = realNow; }
+    assert.equal(rt.stepCount, 0);
+    assert.equal(rt.stopCode, "off_task_page");
+    assert.equal(lastHandoff(events)["stop_reason"], "account_wall_before");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultCap(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    // 每段上限 4：白盒把本段计数推到 4，第 5 次墙票必须直接落停因、不再问。
+    (rt as unknown as { consultCounts: Map<string, number> }).consultCounts.set("login_wall", 4);
+    const stop = await rt.drive();
+    assert.equal(stop, "off_task_page", "第 5 次直接落停因");
+    assert.equal(rt.pendingConsult, null, "不再打开 consult");
+    assert.equal(drivesOf(events).length, 0);
+    assert.equal(lastHandoff(events)["stop_reason"], "account_wall_before");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+async function scenarioLoginWallConsultAllowWins(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/wall-gate.html`, goal: "Enter the customer console", maxSteps: 3,
+    appPolicy: { account: { allow_login_wall: true }, consult: { login_wall: "ask" } },
+  }, DECISION_ORIGIN);
+  try {
+    await rt.drive();
+    assert.equal(rt.pendingConsult, null, "allow 优先：永不问");
+    assert.equal(rt.stepCount, 1, "墙候选被直接执行");
+    assert.equal(drivesOf(events)[0]?.["wall_approved"], undefined, "直接执行不是「批准后执行」");
   } finally {
     await rt.closeBrowser();
   }
@@ -2727,6 +2888,13 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["交接 evidence 超限保现场（off_envelope 不被切）", scenarioEvidenceKeysPriority],
   ["任务页漂移→off_task_page", scenarioOffTaskPage],
   ["信封只来自声明：未声明/空串=不设防", scenarioHostEnvelopeDefaults],
+  ["登录墙咨询 off：墙前停与今天一致（无 consult）", scenarioLoginWallConsultOff],
+  ["登录墙咨询 ask+approve：按 esig 重定位执行（wall_approved）", scenarioLoginWallConsultApprove],
+  ["登录墙咨询 ask+reject：落 account_wall_before、零动作", scenarioLoginWallConsultReject],
+  ["登录墙咨询 approve 后 esig 失效：low_confidence、零动作", scenarioLoginWallConsultStaleTarget],
+  ["登录墙咨询 ask+超时：落原停因、不挂住", scenarioLoginWallConsultExpiry],
+  ["登录墙咨询每段第 5 次：直接落停因", scenarioLoginWallConsultCap],
+  ["登录墙咨询 allow 优先：不问、直接放行", scenarioLoginWallConsultAllowWins],
   ["导航信封：走出 hosts→host_not_allowed", scenarioHostEnvelope],
   ["改道丢弃旧 resume 点名（不在新页执行）", scenarioRedirectDropsResumeHint],
   ["导航失败≠越界（unreachable/config_error 带原文）", scenarioNavFailureNotEnvelope],
@@ -2741,6 +2909,8 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
 
 async function main(): Promise<number> {
   const server = await startFixtureServer();
+  const decision = await startLoginWallDecisionStub();
+  DECISION_ORIGIN = decision.origin;
   const failures: string[] = [];
   try {
     for (const [name, run] of SCENARIOS) {
@@ -2754,6 +2924,7 @@ async function main(): Promise<number> {
     }
   } finally {
     await server.close();
+    await decision.close();
   }
   if (failures.length > 0) {
     console.error(`verify:pilot: ${failures.length}/${String(SCENARIOS.length)} 场景未过（${failures.join("、")}）`);

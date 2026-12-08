@@ -47,6 +47,8 @@ export interface DrivingStep {
   pick_authority?: PickAuthority;
   /** 该步选中的候选的路线类（账号墙/跨站/同站）。 */
   route_kind?: RouteClass;
+  /** 动作前登录墙经 Agent 批准后执行（一次性证据；普通步骤不出现）。 */
+  wall_approved?: true;
   /** 观察侧可照抄候选（`suggestHints` 自证；≤4；只进记录/导出证据，不进驾驶问句）。 */
   observe_hints?: string[];
 }

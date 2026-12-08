@@ -177,6 +177,9 @@ export const SESSION_WATCHDOG = {
  *
  * `previous_handoff`（新段首包回显的旧段未决交接）**复用本表的 handoff caps**：它是同一个交接块
  * 形状的第二次投影（engine `projectHandoff` + 桥 `driveHandoff`），不新增字段/表行。
+ *
+ * `consult.kind` = `attest` + `RESCUE_KINDS`（v1 另有 `login_wall`；同一六字段形状，内部由
+ * `RescueRequest` 投影；桥 `driveConsult` 只做 kind 白名单 + 有界裁剪），不新增表行。
  */
 export const SESSION_HANDOFF_CAP_TABLE = [
   // 停因闭集字段：值域有界（`PILOT_STOP_CODES` / 步号），三层都不裁剪。

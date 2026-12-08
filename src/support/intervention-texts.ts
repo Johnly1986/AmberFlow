@@ -71,6 +71,22 @@ export const RESCUE_TEXTS: Readonly<Record<string, RescueTextSpec>> = {
       stop_condition: "do not retry with a guessed or empty value",
     },
   },
+  login_wall: {
+    summary:
+      "这一步会进入登录/SSO 页：批准只对**这一个候选**生效，动作后照常驾驶；"
+      + "需要持续访问请声明 allow_login_wall（会话面 --allow-login-wall），而不是反复批准。",
+    human_question: "允许这一次进入登录墙前的入口吗？（approve = 只此一次；reject = 停在墙前）",
+    next_actions: [
+      "确认要登录：approve（只对这一个候选生效，动作后正常驾驶）",
+      "需要持续访问：声明 allow_login_wall（会话面 --allow-login-wall），不要反复批准",
+      "不确认：reject，流程停在墙前（零动作，steps 不变）",
+    ],
+    agent_hint: {
+      fact: "CONSULT login_wall: the next candidate leads into a login/SSO page; approval is one-shot",
+      recommended_action: "ask the user once; approve only if they intend to sign in now",
+      stop_condition: "approve applies to this candidate only; declare allow_login_wall for ongoing access",
+    },
+  },
   authorization: {
     summary:
       "这步操作不可逆（如删除、支付、授权），引擎默认不执行。确认是你本人的意图后，"

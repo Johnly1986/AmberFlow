@@ -210,3 +210,43 @@ export function journeyRescueInput(
   }
   return { stopCode: pathStop?.code };
 }
+
+/**
+ * pilot 动作前登录墙：构造一次 **suspend 模式** 的求援请求（kind = login_wall）。
+ *
+ * 与 `buildRescueRequest` 同族，但不走 `rescueKindForStopCode`——`account_wall_before` 是
+ * **派生停因**（不是停因码），触发点只有 pilot 的选点否决分支；请求 id 同时是 consult id。
+ * 不调 `resolveRescue`：pilot 的通道是 driver 挂起 / `answer` 应答（会话串行，阻塞会死锁）。
+ */
+export function buildLoginWallRescueRequest(input: {
+  readonly runId: string;
+  readonly seq: number;
+  readonly pageUrl: string | null;
+  readonly wall: string | null;
+  readonly from: string;
+  readonly label: string;
+}): RescueRequest {
+  const texts = RESCUE_TEXTS.login_wall;
+  const from = urlWithoutQuery(input.from);
+  const request: RescueRequest = {
+    request_id: `${input.runId}:${input.seq}`,
+    run_id: input.runId,
+    seq: input.seq,
+    kind: "login_wall" as RescueKind,
+    mode: "suspend",
+    why_stuck: {
+      summary: texts.summary.length <= 400 ? texts.summary : `${texts.summary.slice(0, 399)}…`,
+      stop_code: "account_wall_before",
+      step_id: `login-wall-${input.seq}`,
+      evidence: {
+        trigger: "account_wall_before",
+        ...(from === null ? {} : { from }),
+        ...(input.wall === null || input.wall === "" ? {} : { wall: input.wall }),
+        candidate: clipText(input.label.replace(/\s+/g, " ").trim(), 120),
+      },
+    },
+    what_would_unblock: [...texts.next_actions].slice(0, 3),
+  };
+  validateRescueRequest(request);
+  return request;
+}

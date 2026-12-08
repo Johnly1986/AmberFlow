@@ -34,6 +34,11 @@ export const RESCUE_AGENT_HINTS: Readonly<Record<string, { fact: string; recomme
     "recommended_action": "report the missing slot to the caller and ask for the real value",
     "stop_condition": "do not retry with a guessed or empty value"
   },
+  "login_wall": {
+    "fact": "CONSULT login_wall: the next candidate leads into a login/SSO page; approval is one-shot",
+    "recommended_action": "ask the user once; approve only if they intend to sign in now",
+    "stop_condition": "approve applies to this candidate only; declare allow_login_wall for ongoing access"
+  },
   "authorization": {
     "fact": "STOP needs_human: irreversible action requires explicit human authorization",
     "recommended_action": "report the blocked action to the user and wait for explicit consent",

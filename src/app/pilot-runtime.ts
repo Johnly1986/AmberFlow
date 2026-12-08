@@ -65,12 +65,19 @@ import { runAttachStart } from "./pilot-attach.ts";
 import { arrivalSuspectedOfPage } from "./pilot-arrival.ts";
 import { evaluateIntent } from "./pilot-intent.ts";
 import { PilotTraceWriter } from "./pilot-trace-writer.ts";
-import { PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_DEFAULT_SUPERVISION, drivingGoalText, pilotExitCode, type PilotHandoff, type PilotRecordLine, type PilotStopCode } from "./pilot-contract.ts";
+import {
+  PILOT_ATTEST_TTL_MS, PILOT_AWAIT_ATTEST, PILOT_AWAIT_CONSULT, PILOT_AWAIT_PICK,
+  PILOT_DEFAULT_SUPERVISION, drivingGoalText, pilotExitCode,
+  type PilotEffectivePolicy, type PilotHandoff, type PilotConsultKind, type PilotRecordLine, type PilotStopCode,
+} from "./pilot-contract.ts";
 import { degradedOf } from "./pilot-degraded.ts";
 import { waiverFor } from "./pilot-policy.ts";
 import { pilotEndSummary, writePilotEnd } from "./pilot-end.ts";
 import { policyRefusedFor } from "./pilot-attribution.ts";
 import { PilotRuntimeState } from "./pilot-runtime-state.ts";
+import {
+  answerPilotConsult, expirePilotConsult, maybeOpenPilotConsult, resolveApprovedPilotConsult,
+} from "./intervention-adapter.ts";
 export type { PilotSink } from "./pilot-runtime-state.ts";
 const MAX_LABEL = 40;
 /** 动作目标上限：与 hint 匹配口径一致（`full_label` ≤200）。`label` 只是模型视图的 40 字前缀，
@@ -82,6 +89,9 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
   }
   valueNeedKey(): string | null {
     return this.valueNeed === null ? null : this.valueNeed.key;
+  }
+  policyOf(): PilotEffectivePolicy | null {
+    return this.effectivePolicy;
   }
   /** 驾驶面 middleware（惰性建）。公开是给证据/校验面读同一份实例，不是给状态改它。 */
   mw(): BrowserMiddleware {
@@ -167,7 +177,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
    * 不可绕过——守卫先于完成裁决与抽池，漂走后的候选不是任务语境。
    * 返回 null = 本轮收尾；PilotStopCode = 停止（兜底协议接管）；PILOT_AWAIT_PICK = agent 步间等待。
    */
-  private async driveOnce(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | null> {
+  private async driveOnce(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_CONSULT | null> {
     const page = await this.page();
     const urlNow = urlOf(page);
     this.excludedFrames = [];
@@ -187,7 +197,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       // 预算边界钉在调用方：一次 walk 一次动作尝试（状态再多也不通胀）。
       shouldContinue: () => this.stepCount < this.maxSteps,
     });
-    if (out.kind === "suspend") return PILOT_AWAIT_PICK;
+    if (out.kind === "suspend") return out.reason === "await-consult" ? PILOT_AWAIT_CONSULT : PILOT_AWAIT_PICK;
     if (out.kind === "stop") return out.code as PilotStopCode;
     return null;
   }
@@ -216,8 +226,18 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     }
     const hint = await this.takeResumeHint(elems, b.page);
     if (hint.kind === "ambiguous") { b.stopCode = "target_ambiguous"; return { result: "ambiguous" }; }
-    // Agent 点名 = 一次性授权：点名即执行（含账号墙候选），不花模型票。
-    if (hint.kind === "picked") return this.picked(b, elems, hint.ref, "hint", null, poolSize, classes);
+    // Agent 点名 = 一次性授权：点名即执行（含账号墙候选），不花模型票；未执行的批准随之作废。
+    if (hint.kind === "picked") { this.consultApproved = null; return this.picked(b, elems, hint.ref, "hint", null, poolSize, classes); }
+    // 已批准的 consult（一次性）：在新池按 spec.approve 重定位同一元素再执行；
+    // 找不到 = low_confidence（绝不误点别的候选），批准过期 = 回 spec 声明的原停因。
+    if (this.consultApproved !== null) {
+      const approval = resolveApprovedPilotConsult(this, elems);
+      if (approval.outcome === "hit") { this.consultRef = approval.ref; return this.picked(b, elems, approval.ref, "model", null, poolSize, classes); }
+      if (approval.outcome === "expired") {
+        this.stopReason = "account_wall_before"; this.routeFromUrl = b.urlNow; b.stopCode = "off_task_page";
+      } else b.stopCode = "low_confidence";
+      return { result: "below-floor" };
+    }
     const want = this.retryPick; this.retryPick = null;
     const retryRef = want === null ? undefined : Object.entries(elems).find(([, el]) => el.tag === want.tag
       && esig(el).join("\u0000") === want.sig)?.[0];
@@ -259,7 +279,14 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     // 题面里没有路线标签，同一枚硬币只会再抛一次，而这次真站的代价是离开任务页 + 上下文重建。
     if (classes.get(vote.ref) === "account-wall" && !allowLoginWall(this.effectivePolicy)) {
       this.stopReason = "account_wall_before"; this.routeFromUrl = b.urlNow;
-      this.wallFace = matchFace(elems[vote.ref]?.href_full ?? elems[vote.ref]?.href);
+      const wallEl = elems[vote.ref];
+      this.wallFace = matchFace(wallEl?.href_full ?? wallEl?.href);
+      // 动作前登录墙咨询：注册表决定 ask/shadow/off（off 时逐字节不变）。
+      if (this.maybeConsult("login_wall", wallEl, b.urlNow, {
+        trigger: "account_wall_before", wall: this.wallFace, from: b.urlNow,
+      })) {
+        return { suspend: "await-consult" };
+      }
       return { stop: "off_task_page" };
     }
     const evidence: PickEvidence = { ref: vote.ref, conf: vote.conf, shape: vote.shape,
@@ -403,7 +430,10 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     const elapsedMs = Date.now() - started;
     const urlAfter = urlOf(b.page);
     await this.stateCapture?.after(stepNo, b.page);
+    const approved = this.consultRef !== null && b.pick?.ref === this.consultRef;
+    if (approved) this.consultRef = null;
     const step: DrivingStep = { op, target, ref: out.ref ?? null, how: out.how ?? null, ok: out.ok === true,
+      ...(approved ? { wall_approved: true as const } : {}),
       changed: out.changed === true, step: this.stepCount + 1, picked_by: pick.by,
       pick_authority: pick.authority, route_kind: pick.routeClass,
       ...(pick.evidence === null ? {} : { conf: pick.evidence.conf }),
@@ -428,6 +458,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       type: "drive", ok: out.ok === true, step: this.stepCount, picked_by: pick.by,
       pick_authority: pick.authority, route_kind: pick.routeClass,
       op, target, ref: step.ref, changed: step.changed, url: urlAfter, elapsed_ms: elapsedMs,
+      ...(approved ? { wall_approved: true as const } : {}),     // 仅动作前登录墙批准后的那一步
       ...(drift === null ? {} : { value_target_drift: drift }),   // 只出现在 fill/select 步
       ...(out.resolved_via === undefined ? {} : { resolved_via: out.resolved_via }),
       ...(pick.evidence === null ? {} : { conf: pick.evidence.conf, shape: pick.evidence.shape, pool_size: pick.poolSize, via: pick.evidence.via }),
@@ -492,6 +523,21 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     this.attestConsult = null;
     return "approved";
   }
+  /** 动作前咨询入口（adapter 裁决 policy/上限/shadow）；shadow 不挂起、返回值不变。 */
+  private maybeConsult(kind: PilotConsultKind, el: Elem | undefined, url: string, facts: { trigger: string; wall: string | null; from: string }): boolean {
+    return maybeOpenPilotConsult(this, kind, el, url, facts);
+  }
+
+  /** 未决 consult 的应答：adapter 记录 rescue outcome；stop 由本方法交接。 */
+  async answerConsult(answer: "approve" | "reject"): Promise<"approved" | "rejected" | "expired" | "none"> {
+    const d = answerPilotConsult(this, answer);
+    if (d.stop !== undefined && d.reason !== undefined) {
+      this.stopReason = d.reason;
+      await this.handoff(d.stop);
+    }
+    return d.outcome;
+  }
+
   /* ---------------------------------------------------------------- 兜底协议 */
   /** 停止时投影交接块（intervention 合同形状）并写记录；返回交接块。
    *  停因同时钉进 this.stopCode：无人应答（EOF/idle）时终态摘要不失停因。 */
@@ -552,6 +598,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     this.resumeHint = null;
     this.gate = null;
     this.attestConsult = null; this.attestApproved = false; this.attestRejected = false;
+    this.pendingConsult = null; this.pendingRescue = null; this.consultTarget = null;
+    this.consultApproved = null; this.consultRef = null;
   }
   /** 起飞：解析决策源 → 开入口页 → 驾驶直到停因/预算/信号。 */
   async start(): Promise<void> {
@@ -619,8 +667,14 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
    * 驾驶主循环：每轮先判信封/导航失败、再判最终信号 → 驾驶一步 → 停因投影交接 → 等兜底指令。
    * 返回最终停因（null = 被中断/abort）；agent 模式另返回 PILOT_AWAIT_PICK（等 resume{hint}）。
    */
-  async drive(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | null> {
+  async drive(): Promise<PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | typeof PILOT_AWAIT_CONSULT | null> {
     if (this.attestConsult !== null) return PILOT_AWAIT_ATTEST;   // 见证期间重入只回同一 consult，不继续驾驶
+    if (this.pendingConsult !== null) {
+      // 未决的动作前 consult：过期走 adapter 的 timeout outcome 落原停因；否则只回同一 consult。
+      if (Date.now() <= this.pendingConsult.deadline_ms) return PILOT_AWAIT_CONSULT;
+      const expired = expirePilotConsult(this);
+      if (expired !== null) { this.stopReason = expired.reason; await this.handoff(expired.code); return expired.code; }
+    }
     // 每次进入驾驶轮都清瞬时归因：resume/成功动作不应复用上一段的拒绝/异常。
     this.policyRefused = null; this.lastError = null; this.modalCovered = null;
     this.retryUsed = false; this.retryPending = false; this.retryPick = null; this.retryInFlight = false;
@@ -642,7 +696,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
             id: `${this.runId}-attest-${this.stepCount}`, kind: "attest",
             question_digest: clipText(this.opts.goal, 200),
             answer_set: ["approve", "reject"] as const,
-            deadline_ms: Date.now() + 30_000,
+            deadline_ms: Date.now() + PILOT_ATTEST_TTL_MS,
             evidence: `final signal held at step ${this.stepCount}`,
           };
           return PILOT_AWAIT_ATTEST;
@@ -651,7 +705,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
         this.finished = true;
         return this.stopCode;
       }
-      let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | null = null;
+      let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_CONSULT | null = null;
       try {
         stop = await this.driveOnce();
       } catch (e) {
@@ -665,6 +719,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       }
       this.degraded = this.degraded
         ?? degradedOf(this.applied, this.mw().providerDegraded, this.stepCount, this.mw().rulesOnly, this.mw().configError ?? "");
+      if (stop === PILOT_AWAIT_CONSULT) return stop;   // 登录墙咨询：挂起等 answer，不交接
       if (stop === PILOT_AWAIT_PICK) {
         // agent 驾驶的步间等待：投影候选（step_request）后回入口等 resume{hint}；不是停因。
         await this.emitStepRequest();
@@ -719,6 +774,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       attached: this.attached, expectUrl: this.expectUrl, outDir: this.outDir, note, lastError: this.lastError,
     });
     if (!writePilotEnd(this.outDir, summary as unknown as Record<string, unknown>, this.opts.artifactTag)) this.log("pilot-end write failed");
+    this.shadowRecorder?.flush(this.outDir);
     if (this.traceRef !== null) {
       try { writeTrace(path.join(this.outDir, "pilot-trace.json"), this.traceRef); } catch { /* 落盘失败不掩盖停因 */ }
     }

@@ -14,7 +14,10 @@ import { amberflowHome } from "../support/amberflow-home.ts";
 import { DEFAULT_CONF_FLOOR } from "../support/config-schema.ts";
 import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
 import { mergePolicy, pilotPolicyProblem } from "./pilot-policy.ts";
-import { expectArrivalProblem, PILOT_DEFAULT_MAX_STEPS, type PilotConsult, type PilotDegraded, type PilotHandoff, type PilotOptions , type PilotProof, type PilotRecordLine, type PilotStopCode, type PilotStopReason } from "./pilot-contract.ts";
+import { expectArrivalProblem, PILOT_DEFAULT_MAX_STEPS, type PilotConsult, type PilotConsultKind, type PilotDegraded, type PilotHandoff, type PilotOptions , type PilotProof, type PilotRecordLine, type PilotStopCode, type PilotStopReason } from "./pilot-contract.ts";
+import type { PilotConsultTarget } from "./intervention-adapter.ts";
+import type { RescueRequest } from "../support/intervention-contract.ts";
+import type { ShadowRecorder } from "./intervention-shadow.ts";
 import { PilotLedger } from "./pilot-ledger.ts";
 import { PilotAskAdapter } from "./pilot-ask-adapter.ts";
 import { PilotStateCapture } from "./pilot-state-capture.ts";
@@ -101,6 +104,22 @@ export abstract class PilotRuntimeState {
   readonly forbidden = new Set<string>();
   handoffOpen: PilotHandoff | null = null;
   attestConsult: PilotConsult | null = null;
+  /** 未决的动作前 consult（v1 = login_wall）；与 attestConsult 互斥使用。 */
+  pendingConsult: PilotConsult | null = null;
+  /** consult 的内部单一事实源：rescue 请求（id 与 pendingConsult.id 相同）。 */
+  pendingRescue: RescueRequest | null = null;
+  /** 待批准的元素身份（approve 时搬进 consultApproved；按 esig 一次性重定位）。 */
+  consultTarget: PilotConsultTarget | null = null;
+  /** Agent 已批准、等待下一轮按 esig 重定位执行的目标（一次性）。 */
+  consultApproved: { kind: PilotConsultKind; target: PilotConsultTarget } | null = null;
+  /** 本步执行的 ref 是否来自 consultApproved（证据标记，不参与选点）。 */
+  consultRef: string | null = null;
+  /** 每 kind 本段已打开次数（上限见 adapter 的 per-kind 规则）。 */
+  readonly consultCounts = new Map<string, number>();
+  /** rescue 请求的 run 级计数（request_id = `${runId}:${seq}`）。 */
+  rescueSeq = 0;
+  /** 影子 recorder（policy=shadow 时按需创建；sidecar 写 outDir/rescue-shadow.json）。 */
+  shadowRecorder: ShadowRecorder | null = null;
   protected intentResult: PilotIntentResult | null = null;
   protected attestApproved = false;
   protected attestRejected = false;

@@ -450,6 +450,32 @@ test('session drive：consult 有界透传 + answer 闭集参数', async () => {
   })
 })
 
+test('session drive：login_wall consult kind 透传（桥不吞新 kind）', async () => {
+  await withHarness({
+    routes: [
+      { type: 'drive', respond: { ok: true, status: 'consult', steps: 0, url: 'http://fixture.local/dash',
+        consult: { id: 'run-login-wall-0-1', kind: 'login_wall', question_digest: 'account wall before acting: Sign in',
+          answer_set: ['approve', 'reject'], deadline_ms: 1700000000000, evidence: 'wall face /login.html' } } },
+      { type: 'driveCommand', lineIncludes: '"answer":"reject"', respond: {
+        ok: true, status: 'handoff', stop_code: 'off_task_page', steps: 0, url: 'http://fixture.local/dash',
+        command: { type: 'command_result', ok: true, answer: 'rejected' } } },
+    ],
+  }, async (h) => {
+    const step = await h.call({ op: 'drive' })
+    assert.equal(step.ok, true)
+    assert.equal(step.status, 'consult')
+    assert.equal('stop_code' in step, false, 'a consult is not a stop')
+    const consult = step.consult as Record<string, unknown>
+    assert.equal(consult.kind, 'login_wall', 'the bridge keeps the new consult kind')
+    assert.equal(consult.id, 'run-login-wall-0-1')
+    assert.deepEqual(consult.answer_set, ['approve', 'reject'])
+    const rejected = await h.call({ op: 'drive_command', cmd: 'answer', consult_id: 'run-login-wall-0-1', answer: 'reject' })
+    assert.equal(rejected.ok, true)
+    assert.equal(rejected.stop_code, 'off_task_page')
+    assert.equal((rejected.command as Record<string, unknown>).answer, 'rejected')
+  })
+})
+
 test('决策驾驶提示：open 返回携带一次性 advisory，act 不重复', async () => {
   await withHarness({
     routes: [{ type: 'act', respond: { ok: true, changed: true } }],

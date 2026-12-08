@@ -12,7 +12,7 @@
  */
 import type { PilotEffectivePolicy, PilotPolicy, PilotRiskWaiver } from "./pilot-contract.ts";
 
-const MANAGED_KEYS = ["account", "risk", "completion", "drift", "budget", "escalation"] as const;
+const MANAGED_KEYS = ["account", "risk", "completion", "consult", "drift", "budget", "escalation"] as const;
 const RISK_MODES = ["deny", "waiver"] as const;
 const ESCALATIONS = ["stop", "handoff"] as const;
 
@@ -21,6 +21,7 @@ export const PILOT_DEFAULT_EFFECTIVE_POLICY: PilotEffectivePolicy = {
   account: { allow_login_wall: false },
   risk: { destructive: "deny", waivers: [] },
   completion: { attest: false },
+  consult: { login_wall: "off" },
   drift: { audit_every_n: null },
   budget: { max_steps: null },
   escalation: { on_provider_down: "stop" },
@@ -80,6 +81,14 @@ export function pilotPolicyProblem(raw: unknown): string | null {
     if (!isObj(completion)) return "drive.policy.completion must be an object";
     if (completion["attest"] !== undefined && typeof completion["attest"] !== "boolean") {
       return "drive.policy.completion.attest must be a boolean";
+    }
+  }
+  const consult = raw["consult"];
+  if (consult !== undefined) {
+    if (!isObj(consult)) return "drive.policy.consult must be an object";
+    const v = consult["login_wall"];
+    if (v !== undefined && v !== "off" && v !== "ask" && v !== "shadow") {
+      return "drive.policy.consult.login_wall must be off|ask|shadow";
     }
   }
   const drift = raw["drift"];
@@ -200,6 +209,11 @@ export function pilotCallerPolicyProblem(raw: unknown): string | null {
   if (isObj(escalation) && escalation["on_provider_down"] === "handoff") {
     return "drive.policy.escalation.on_provider_down=handoff is only allowed from the app/engine layer, not the caller";
   }
+  // 登录墙咨询 = 暂停驾驶等人类批准，caller 自授等于给自己开免费暂停通道。
+  const consult = raw["consult"];
+  if (isObj(consult) && (consult["login_wall"] === "ask" || consult["login_wall"] === "shadow")) {
+    return "drive.policy.consult.login_wall=ask|shadow is only allowed from the app/engine layer, not the caller";
+  }
   // 账号墙授权只能由 app/engine 层给：caller（Agent/会话请求）自授等于把"默认不进登录页"关掉。
   const account = raw["account"];
   if (isObj(account) && account["allow_login_wall"] === true) {
@@ -231,6 +245,11 @@ export function mergePolicy(
     }
     if (source.account?.allow_login_wall === true && authoritative) eff.account.allow_login_wall = true;
     if (source.completion?.attest === true) eff.completion.attest = true;
+    // 登录墙咨询只能由 app/engine 层打开（caller 自授在 pilotCallerPolicyProblem 拒绝）。
+    if (authoritative && source.consult?.login_wall === "ask") eff.consult.login_wall = "ask";
+    else if (authoritative && source.consult?.login_wall === "shadow" && eff.consult.login_wall === "off") {
+      eff.consult.login_wall = "shadow";
+    }
     const n = source.drift?.audit_every_n;
     if (typeof n === "number" && Number.isInteger(n) && n > 0) {
       eff.drift.audit_every_n = eff.drift.audit_every_n === null ? n : Math.min(eff.drift.audit_every_n, n);

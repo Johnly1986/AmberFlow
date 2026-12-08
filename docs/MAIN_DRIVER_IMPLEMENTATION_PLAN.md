@@ -54,7 +54,7 @@ P0 真相修复 ──┬─> P1 命名与回环 ──> P2 F2b 复测 ──┬
 | **D1** | **记录格式单一化**：pilot 动作适配成会话 `--record` 契约，`session export` 仍是唯一导出器；pilot trace 只作证据 | 一个消费者才不会被两套格式漂移咬；`readRecord` 只认顶层 `op`，适配器加平铺字段即可复用 | 让 `readRecord` 也认 pilot 嵌套行——两种格式长期并存，导出器分叉 |
 | **D2** | **产物最小形态**：零接管导出单决策步；有接管/失败才加锚点（方向文档 §3.2） | 产物 = 不可再推导的知识；步骤可重推导，验收不能 | 一律导出录制步——确定性强但脆，且把偶然写死 |
 | **D3** | **证明分层**：`pilot_end.ok` 语义不变；新增 `verified: boolean` + `proof: predeclared｜agent_declared｜none`；`finish{signal}` 只算 `attested` | 不破坏既有消费者；落地率只认 `verified` | 改 `ok` 语义——旧调用方全部受影响 |
-| **D4** | **监督点复用 `suspend`**，v1 只在步边界（终点见证）；`risk` 先做**声明期 waiver**，不做 mid-walk 挂起 | `suspend` 返回即中止整次 walk，不是续跑游标；mid-walk 批准需要 cursor | 新增 `consult` 状态 kind——可被"少挂一个节点"绕过（设计文档反模式②） |
+| **D4** | **监督点复用 `suspend`**，v1 只在步边界（终点见证）；`risk` 先做**声明期 waiver**，不做 mid-walk 挂起 | `suspend` 返回即中止整次 walk，不是续跑游标；mid-walk 批准需要 cursor | 新增 `consult` 状态 kind——可被"少挂一个节点"绕过（设计文档反模式②）。**例外（已实现）**：`login_wall` 是**动作前特例**——consult 在 `selectTool` 的墙否决分支内部打开，approve 后重走 select、按 esig 重定位同一元素，不需要 walker cursor；仍只挂起、不新增状态 kind |
 | **D5** | **leg 由调用方声明**（`drive.legs[]`），不是树节点；预算仍按**动作**计 | 顺序与路由是应用数据；树只认状态 | 把 leg 放进树——预算单位与跨步账本会被拆散 |
 | **D6** | **策略三层 + 单调收紧**（引擎/应用/调用方取最紧）；策略**不进树** | 进树就能被"少声明一个节点"绕过 | 只放 `meta.policy`——调用方无法再收紧 |
 | **D7** | **证据四义**：模型不确定 / `precondition_named` / `observation` / `policy_refused`；全部顶层键 | 桥整体丢 `why_stuck.evidence`，只有顶层到得了 Agent | 继续塞 evidence——Agent 永远读不到 |

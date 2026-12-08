@@ -93,11 +93,23 @@ export type PilotAgentCommand = (typeof PILOT_AGENT_COMMANDS)[number];
 export const PILOT_AWAIT_PICK = "await_pick";
 /** 完成信号已成立、等待 Agent 终点见证（consult）的哨兵；不是停因。 */
 export const PILOT_AWAIT_ATTEST = "await_attest";
+/** 动作前登录墙等待 Agent 批准（consult）的哨兵；不是停因。 */
+export const PILOT_AWAIT_CONSULT = "await_consult";
 
-/** 一次咨询（v1 只做终点 `attest`；形状沿用方向文档 `consult`）。 */
+/** 终点见证（attest）的一次性期限；动作前 consult 的 TTL 由各自 kind spec 声明。 */
+export const PILOT_ATTEST_TTL_MS = 30_000;
+
+/**
+ * consult 的 kind 闭集：`attest` 终点见证 / `login_wall` 动作前登录墙批准。
+ * `human_verification` 为将来预留（需新的停因码与人工验证语义，v1 不注册）。
+ */
+export const PILOT_CONSULT_KINDS = ["attest", "login_wall"] as const;
+export type PilotConsultKind = (typeof PILOT_CONSULT_KINDS)[number];
+
+/** 一次咨询（`attest` 终点见证 / `login_wall` 动作前登录墙批准；形状沿用方向文档 `consult`）。 */
 export interface PilotConsult {
   id: string;
-  kind: "attest";
+  kind: PilotConsultKind;
   question_digest: string;
   answer_set: readonly string[];
   deadline_ms: number;
@@ -430,7 +442,17 @@ export interface PilotCommandRecord {
   rejected?: "consult_open";
 }
 
-export type PilotRecordLine = PilotStepRecord | PilotHandoffRecord | PilotCommandRecord;
+/** 一次 consult 的 rescue Outcome 事实（与 rescue 请求同 id；进 trace）。 */
+export interface PilotRescueOutcomeRecord {
+  i: number;
+  ts: string;
+  type: "rescue_outcome";
+  request_id: string;
+  status: string;
+  reason?: string;
+}
+
+export type PilotRecordLine = PilotStepRecord | PilotHandoffRecord | PilotCommandRecord | PilotRescueOutcomeRecord;
 
 /** 风险豁免条目（P3-2 消费；声明期授权，不挂起）。 */
 export interface PilotRiskWaiver {
@@ -455,6 +477,11 @@ export interface PilotPolicy {
   account?: { allow_login_wall?: boolean };
   risk?: { destructive?: "deny" | "waiver"; waivers?: PilotRiskWaiver[] };
   completion?: { attest?: boolean };
+  /**
+   * 登录墙咨询：`ask` = 动作前撞到账号墙候选时先问 Agent（approve/reject），缺省 `off`。
+   * 只允许 app/engine 层声明；`account.allow_login_wall=true` 时永不问（allow 优先）。
+   */
+  consult?: { login_wall?: "off" | "ask" | "shadow" };
   drift?: { audit_every_n?: number };
   budget?: { max_steps?: number };
   escalation?: { on_provider_down?: "stop" | "handoff" };
@@ -465,6 +492,7 @@ export interface PilotEffectivePolicy {
   account: { allow_login_wall: boolean };
   risk: { destructive: "deny" | "waiver"; waivers: PilotRiskWaiver[] };
   completion: { attest: boolean };
+  consult: { login_wall: "off" | "ask" | "shadow" };
   drift: { audit_every_n: number | null };
   budget: { max_steps: number | null };
   escalation: { on_provider_down: "stop" | "handoff" };

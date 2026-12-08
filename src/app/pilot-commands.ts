@@ -35,6 +35,7 @@ export interface PilotCommandTarget {
   maxSteps: number;
   handoffOpen: PilotHandoff | null;
   attestConsult: PilotConsult | null;
+  pendingConsult: PilotConsult | null;
   resumeHint: string | null;
   /** resume 字符串值的待注入值（hint 命中时按命中目标的键落地）。 */
   pendingValue: string | null;
@@ -51,6 +52,7 @@ export interface PilotCommandTarget {
   redirectReset(): void;
   signalHeld(spec: Record<string, unknown>): Promise<boolean>;
   answerAttest(answer: "approve" | "reject"): Promise<"approved" | "rejected" | "expired" | "stale" | "off_envelope" | "none">;
+  answerConsult(answer: "approve" | "reject"): Promise<"approved" | "rejected" | "expired" | "none">;
   record(line: PilotRecordLine): void;
 }
 
@@ -111,7 +113,8 @@ function maskAnswerArgs(args: Record<string, unknown>): Record<string, unknown> 
 }
 
 function consultGate(target: PilotCommandTarget, cmd: PilotAgentCommand): "stay" | null {
-  if (target.attestConsult !== null && cmd !== "answer" && cmd !== "redirect" && cmd !== "abort") {
+  if ((target.attestConsult !== null || target.pendingConsult !== null)
+    && cmd !== "answer" && cmd !== "redirect" && cmd !== "abort") {
     target.record({ i: target.stepCount, ts: new Date().toISOString(), type: "command", command: cmd, args: {}, rejected: "consult_open" });
     target.respond({ type: "command_result", ok: false, code: "consult_open", reason: `consult is open; answer or redirect/abort (got ${cmd})` });
     return "stay";
@@ -120,8 +123,8 @@ function consultGate(target: PilotCommandTarget, cmd: PilotAgentCommand): "stay"
 }
 
 /** `answer` 的应答面：只认 open consult + 匹配 id + answer_set 内的值；超时不落终态。 */
-async function answerConsult(target: PilotCommandTarget, args: Record<string, unknown>): Promise<"stay" | "close"> {
-  const consult = target.attestConsult;
+async function answerConsult(target: PilotCommandTarget, args: Record<string, unknown>): Promise<"stay" | "close" | "drive"> {
+  const consult = target.pendingConsult ?? target.attestConsult;
   if (consult === null) {
     target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer without an open consult" });
     return "stay";
@@ -137,6 +140,30 @@ async function answerConsult(target: PilotCommandTarget, args: Record<string, un
   if (args["answer"] !== "approve" && args["answer"] !== "reject") {
     target.respond({ type: "command_result", ok: false, code: "config_error", reason: "answer must be approve|reject" });
     return "stay";
+  }
+  // 登录墙咨询：approve 只搬一次性批准并回驾驶轮（真正执行在 selectTool 按 esig 重定位）；
+  // reject/过期落原停因 account_wall_before（零动作、不耗步）。
+  if (consult.kind !== "attest") {
+    if (args["answer"] === "reject") {
+      const rejected = await target.answerConsult("reject");
+      if (rejected === "expired") {
+        target.respond({ type: "command_result", ok: false, code: "consult_expired", reason: "consult deadline passed" });
+        return "stay";
+      }
+      target.respond({ type: "command_result", ok: true, answer: "rejected" });
+      return "stay";
+    }
+    const approved = await target.answerConsult("approve");
+    if (approved === "expired") {
+      target.respond({ type: "command_result", ok: false, code: "consult_expired", reason: "consult deadline passed" });
+      return "stay";
+    }
+    if (approved === "none") {
+      target.respond({ type: "command_result", ok: false, code: "config_error", reason: "consult has no pending wall candidate" });
+      return "stay";
+    }
+    target.respond({ type: "command_result", ok: true, answer: "approved" });
+    return "drive";
   }
   if (args["answer"] === "reject") {
     const rejected = await target.answerAttest("reject");

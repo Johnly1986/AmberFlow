@@ -25,6 +25,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { SessionRuntime } from "../src/app/session-runtime.ts";
+import { OUTCOME_TEXTS } from "../src/support/intervention-texts.ts";
 import { lastXvfbProblem, startHeadfulDisplay } from "../src/app/headful-display.ts";
 import type { SessionSink } from "../src/app/session-runtime-contract.ts";
 import {
@@ -65,6 +66,9 @@ const PAGES: Record<string, string> = {
     </div>
     <div id="scrim" style="position:absolute;top:0;left:0;width:240px;height:60px;background:rgba(0,0,0,0.02)"></div>
   </body></html>`,
+  "/wall-gate.html": `<!doctype html><html><head><meta charset="utf-8"><title>wall gate</title></head><body>
+<main><h1>Dashboard</h1><a id="signin" href="/login.html">Sign in to continue</a><p>nothing else here</p></main>
+</body></html>`,
   "/login.html": `<!doctype html><html><head><meta charset="utf-8"><title>Sign in</title></head><body>
 <main><h1>Sign in</h1><p><label for="email">Email or phone</label></p>
 <p><input id="email" name="identifier" type="text"></p>
@@ -79,6 +83,36 @@ const PAGES: Record<string, string> = {
 <div id="panel"><div style="height:800px">panel content</div></div>
 </body></html>`,
 };
+
+/** 读 pilot 自己的 trace（rescue_outcome 行的证据面）；文件缺失返回空数组。 */
+function pilotsTraceOf(outDir: string): Array<Record<string, unknown>> {
+  const file = path.join(outDir, "pilot-trace.jsonl");
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, "utf-8").split("\n").filter((l) => l.trim() !== "")
+    .map((l) => { try { return JSON.parse(l) as Record<string, unknown>; } catch { return {}; } });
+}
+
+/** 登录墙咨询场景的本地决策桩（SystemOne choice：投票候选行含 "Sign in" 的 ref）。 */
+async function startLoginWallDecisionStub(): Promise<{ origin: string; close(): Promise<void> }> {
+  const server = http.createServer((req, res) => {
+    let buf = "";
+    req.on("data", (c) => { buf += c; });
+    req.on("end", () => {
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(buf) as Record<string, unknown>; } catch { /* 坏请求按弃权回 */ }
+      const questions = (body["questions"] ?? {}) as Record<string, unknown>;
+      const act = (questions["act"] ?? {}) as Record<string, unknown>;
+      const criteria = (act["criteria"] ?? {}) as Record<string, string>;
+      const ref = Object.keys(criteria).find((k) => String(criteria[k]).toLowerCase().includes("sign in"));
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ answers: { act: { type: "choice", choice: ref ?? "<none>", confidence: 0.95,
+        probabilities: { [ref ?? "<none>"]: 0.95 } } } }));
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+  return { origin: `http://127.0.0.1:${port}`, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
 
 async function startFixtureServer(
   bind = "127.0.0.1", extra: Record<string, string> = {},
@@ -699,6 +733,204 @@ async function scenarioSessionLoginWall(env: NodeJS.ProcessEnv, origin: string):
     assert.notEqual(drive["stop_code"], "off_task_page", "no wall stop after the declaration");
   } finally {
     try { await on.rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+  }
+}
+
+/**
+ * 动作前登录墙咨询（会话面两臂 + 边界）：
+ *   off（缺省）→ 与今天逐字节相同（handoff + `stop_reason:account_wall_before`、无 `consult` 键）；
+ *   ask → `status:"consult"`（无 `stop_code`）→ approve 后同一元素执行（event 带 `wall_approved`）；
+ *   reject/超时 → 落原停因、零动作；每段第 5 次直接落停因；allow 优先 → 不问。
+ */
+async function scenarioSessionLoginWallConsult(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const stub = await startLoginWallDecisionStub();
+  // `resolveProviderSpec` 读进程 env（app 面不把 env 透传给 provider）；本场景临时指向本地桩。
+  const saved = {
+    base: process.env.AMBERFLOW_DECISION_BASE_URL,
+    key: process.env.AMBERFLOW_DECISION_API_KEY,
+    model: process.env.AMBERFLOW_DECISION_MODEL,
+  };
+  process.env.AMBERFLOW_DECISION_BASE_URL = stub.origin;
+  process.env.AMBERFLOW_DECISION_API_KEY = "unused-lane-key";
+  process.env.AMBERFLOW_DECISION_MODEL = "unused-lane-model";
+  const wallEnv = { ...env };
+  const open = async (extra: Record<string, unknown> = {}): Promise<{ rt: SessionRuntime; request: Request }> => {
+    const responses: Array<Record<string, unknown>> = [];
+    const rt = new SessionRuntime({
+      url: `${origin}/wall-gate.html`, hosts: [new URL(origin).hostname],
+      outDir: fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-consult-")),
+      quiet: true, idleTimeoutMs: 0, env: wallEnv, ...extra,
+    }, { respond: (o) => { responses.push(o); }, log: () => {} }, `${RUN_ID}-consult-${Math.random().toString(36).slice(2)}`);
+    await rt.start();
+    return { rt, request: makeClient(rt, responses) };
+  };
+  const wallDrive = { goal: "Enter the customer console", driver: "model" as const, max_steps: 3 };
+  try {
+    // ① off（缺省）：既有 handoff，无 consult 键。
+    {
+      const { rt, request } = await open();
+      try {
+        const drive = await request("drive", wallDrive);
+        assert.equal(drive["status"], "handoff");
+        assert.equal(drive["stop_code"], "off_task_page");
+        assert.equal("consult" in drive, false, "off 不产生 consult 键");
+        const handoff = drive["handoff"] as Record<string, unknown>;
+        assert.equal(handoff["stop_reason"], "account_wall_before");
+        assert.equal(drive["steps"], 0);
+        assert.equal(((drive["events"] as Array<Record<string, unknown>>) ?? []).some((e) => e["type"] === "drive"), false);
+      } finally { await rt.finish("eof"); }
+    }
+    // ② shadow：复用 intervention-shadow 写 rescue-shadow.json；响应形状不变、不挂起。
+    {
+      const { rt, request } = await open({ consultLoginWall: "shadow" });
+      try {
+        const drive = await request("drive", wallDrive);
+        assert.equal(drive["status"], "handoff", "shadow 不挂起");
+        assert.equal(drive["stop_code"], "off_task_page");
+        assert.equal("consult" in drive, false, "shadow 响应形状不变（无 consult 键）");
+        assert.equal(drive["steps"], 0, "shadow 不耗驾驶步");
+        await request("driveClose");
+        const sidecar = JSON.parse(fs.readFileSync(path.join(String(drive["out_dir"]), "rescue-shadow.json"), "utf-8")) as Array<Record<string, unknown>>;
+        assert.equal(sidecar.length, 1, "影子只记一条");
+        const req = sidecar[0]!["request"] as Record<string, unknown>;
+        assert.equal(typeof req["request_id"], "string");
+        assert.equal(req["kind"], "login_wall");
+        assert.equal((req["why_stuck"] as Record<string, unknown>)["stop_code"], "account_wall_before");
+      } finally { await rt.finish("eof"); }
+    }
+    // ③ ask + approve：consult（无 stop_code）→ 同一元素执行（wall_approved）。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask" });
+      try {
+        const drive = await request("drive", wallDrive);
+        assert.equal(drive["ok"], true);
+        assert.equal(drive["status"], "consult", `ask 先挂起等批准：${JSON.stringify(drive).slice(0, 300)}`);
+        assert.equal("stop_code" in drive, false, "consult 不是停因");
+        assert.equal(drive["steps"], 0, "consult 不耗驾驶步");
+        const consult = drive["consult"] as Record<string, unknown>;
+        assert.equal(consult["kind"], "login_wall");
+        assert.deepEqual(consult["answer_set"], ["approve", "reject"]);
+        const blocked = await request("driveCommand", { cmd: "resume", hint: "#signin" });
+        assert.equal(blocked["code"], "consult_open", "consult 期间只放行 answer/redirect/abort");
+        const answered = await request("driveCommand", { cmd: "answer", consult_id: consult["id"], answer: "approve" });
+        assert.equal(answered["ok"], true);
+        assert.equal(answered["outcome"], "drive", "approve 回到驾驶轮执行");
+        assert.equal(answered["steps"], 1, "批准后那一步正常计 1");
+        const driveRows = ((answered["events"] as Array<Record<string, unknown>>) ?? []).filter((e) => e["type"] === "drive");
+        assert.equal(driveRows.length, 1);
+        assert.equal(driveRows[0]!["wall_approved"], true, "事件带 wall_approved");
+        assert.equal(driveRows[0]!["route_kind"], "account-wall");
+        assert.equal(answered["stop_code"], "off_task_page", "点进登录页后按页面级墙停");
+        assert.equal(((answered["handoff"] as Record<string, unknown>)?.["stop_reason"]), "account_wall_after");
+        const fulfilled = pilotsTraceOf(String(answered["out_dir"]))
+          .filter((l) => l["type"] === "rescue_outcome" && l["request_id"] === consult["id"]);
+        assert.equal(fulfilled.length, 1, "trace 里同 id 有且只有一条 rescue_outcome");
+        assert.equal(fulfilled[0]!["status"], "fulfilled", "approve = fulfilled");
+        assert.equal(fulfilled[0]!["i"], Number(String(consult["id"]).split(":").pop()),
+          "trace 行号 = rescue 的 run 级序号（同段内单调、可与 request_id 末段对齐）");
+        assert.ok(Number(fulfilled[0]!["i"]) >= 1, "行号从 1 起（不再是恒 0）");
+      } finally { await rt.finish("eof"); }
+    }
+    // ④ ask + reject：落原停因、零动作、steps 不变。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask" });
+      try {
+        const drive = await request("drive", wallDrive);
+        const consult = drive["consult"] as Record<string, unknown>;
+        const rejected = await request("driveCommand", { cmd: "answer", consult_id: consult["id"], answer: "reject" });
+        assert.equal(rejected["ok"], true);
+        assert.equal(rejected["outcome"], "stay");
+        assert.equal((rejected["command"] as Record<string, unknown>)["answer"], "rejected");
+        const status = await request("driveStatus");
+        assert.equal(status["status"], "handoff");
+        assert.equal(status["stop_code"], "off_task_page");
+        assert.equal((status["handoff_open"] as Record<string, unknown>)["stop_reason"], "account_wall_before");
+        assert.equal(status["steps"], 0, "reject 零动作");
+        const declined = pilotsTraceOf(String(status["out_dir"]))
+          .filter((l) => l["type"] === "rescue_outcome" && l["request_id"] === consult["id"]);
+        assert.equal(declined.length, 1);
+        assert.equal(declined[0]!["status"], "declined");
+        assert.equal(declined[0]!["reason"], OUTCOME_TEXTS.declined, "declined 经 OUTCOME_TEXTS 映射");
+      } finally { await rt.finish("eof"); }
+    }
+    // ⑤ ask + 超时（120s）：consult_expired，落原停因、不挂住。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask" });
+      try {
+        const drive = await request("drive", wallDrive);
+        const consult = drive["consult"] as Record<string, unknown>;
+        const realNow = Date.now;
+        Date.now = () => realNow() + 121_000;
+        let expired: Record<string, unknown>;
+        try {
+          expired = await request("driveCommand", { cmd: "answer", consult_id: consult["id"], answer: "approve" });
+        } finally { Date.now = realNow; }
+        assert.equal(expired["ok"], false);
+        assert.equal((expired["command"] as Record<string, unknown>)["code"], "consult_expired");
+        const status = await request("driveStatus");
+        assert.equal(status["stop_code"], "off_task_page");
+        assert.equal(status["steps"], 0);
+        assert.equal((status["handoff_open"] as Record<string, unknown>)["stop_reason"], "account_wall_before");
+        const timedOut = pilotsTraceOf(String(status["out_dir"]))
+          .filter((l) => l["type"] === "rescue_outcome" && l["request_id"] === consult["id"]);
+        assert.equal(timedOut.length, 1);
+        assert.equal(timedOut[0]!["status"], "timeout");
+        assert.equal(timedOut[0]!["reason"], OUTCOME_TEXTS.timeout, "timeout 经 OUTCOME_TEXTS 映射");
+      } finally { await rt.finish("eof"); }
+    }
+    // ⑥ 每段第 5 次：直接落停因，不再问。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask" });
+      try {
+        const internals = rt as unknown as SessionInternals & {
+          driverFor(): { start(req: Record<string, unknown>): Promise<unknown>; rt: { consultCounts: Map<string, number> } | null };
+        };
+        const driver = internals.driverFor();
+        await driver.start({ goal: wallDrive.goal, driver: "model", max_steps: 3 });
+        assert.ok(driver.rt !== null);
+        driver.rt!.consultCounts.set("login_wall", 4);
+        const drive = await request("drive", wallDrive);
+        assert.equal(drive["status"], "handoff");
+        assert.equal(drive["stop_code"], "off_task_page");
+        assert.equal("consult" in drive, false, "第 5 次不再打开 consult");
+        assert.equal((drive["handoff"] as Record<string, unknown>)["stop_reason"], "account_wall_before");
+      } finally { await rt.finish("eof"); }
+    }
+    // ⑧ 滚段：consult 随旧段作废并计入 previous_* 证据，不跨段挂起。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask" });
+      try {
+        const first = await request("drive", wallDrive);
+        assert.equal(first["status"], "consult");
+        assert.equal((await request("driveCommand", { cmd: "abort" }))["outcome"], "close",
+          "consult 期间允许 abort（旧段带未决 consult 收尾）");
+        const rolled = await request("drive", { goal: "second leg", driver: "model", max_steps: 3 });
+        assert.equal(rolled["segment"], 2, "带新 goal = 新段");
+        assert.equal(rolled["previous_stop_code"], "off_task_page", "旧段 consult 按原停因记入 previous 证据");
+        assert.equal("previous_handoff" in rolled, false, "consult 不是交接，不回显 previous_handoff");
+        assert.equal(rolled["status"], "consult", "新段自己的 consult 照常打开（旧段的不跨段挂起）");
+        const oldConsult = first["consult"] as Record<string, unknown>;
+        const consult = rolled["consult"] as Record<string, unknown>;
+        assert.equal(typeof consult["id"], "string");
+        assert.notEqual(consult["id"], oldConsult["id"], "新段 consult 是新的 rescue 请求（旧段的不跨段挂起）");
+      } finally { await rt.finish("eof"); }
+    }
+    // ⑦ allow 优先：allow_login_wall=true + ask → 不问、直接放行。
+    {
+      const { rt, request } = await open({ consultLoginWall: "ask", allowLoginWall: true });
+      try {
+        const drive = await request("drive", wallDrive);
+        assert.equal("consult" in drive, false, "allow 优先：永不问");
+        assert.equal(drive["steps"], 1, "墙候选被直接执行");
+        const driveRows = ((drive["events"] as Array<Record<string, unknown>>) ?? []).filter((e) => e["type"] === "drive");
+        assert.equal(driveRows[0]?.["wall_approved"], undefined, "直接执行不是「批准后执行」");
+      } finally { await rt.finish("eof"); }
+    }
+  } finally {
+    for (const [k, v] of [["AMBERFLOW_DECISION_BASE_URL", saved.base], ["AMBERFLOW_DECISION_API_KEY", saved.key], ["AMBERFLOW_DECISION_MODEL", saved.model]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    await stub.close();
   }
 }
 
@@ -1790,6 +2022,7 @@ async function main(): Promise<number> {
   await scenarioSessionIntent(env, server.origin);
   await scenarioSessionAttest(env, server.origin);
   await scenarioSessionLoginWall(env, server.origin);
+  await scenarioSessionLoginWallConsult(env, server.origin);
     await scenarioHandoffPlay(env, server.origin);
     await scenarioValidationBeforeBrowser(env);
     await scenarioBudgetTerminal(env, server.origin);
@@ -1806,7 +2039,7 @@ async function main(): Promise<number> {
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）二十三场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）二十四场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

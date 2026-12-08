@@ -4,6 +4,36 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 登录墙咨询（接入 intervention 模块）
+
+> 动作前模型票命中账号墙候选时，除既有「否决并 handoff」外，新增**经 Agent 批准后继续**的
+> 窄通道；只覆盖 `account_wall_before`，其余停因仍是交接。咨询复用既有
+> `src/intervention/` 模块（不新增平行模块）：内部单一事实源 = `RescueRequest`，对外仍是
+> `consult{id,kind,question_digest,answer_set,deadline_ms,evidence}`。
+
+### Added
+
+- `RESCUE_KINDS.login_wall` + `RESCUE_TEXTS.login_wall`（不复用 authorization 文案）；
+  `buildRescueRequest` 同族的 `buildLoginWallRescueRequest`（`mode:"suspend"`，
+  `why_stuck.stop_code:"account_wall_before"`；`request_id` = consult id）。
+- 策略 `consult.login_wall:"off"|"ask"|"shadow"`，缺省 `off`；只允许 app/engine 层声明（caller
+  自授 = `config_error`），`account.allow_login_wall=true` 时永不问（allow 优先）。
+  会话面开关 `SessionOptions.consultLoginWall` / 环境变量 `AMBERFLOW_CONSULT_LOGIN_WALL`。
+- `ask`：`drive` 返回 `status:"consult"`、无 `stop_code`；approve 经 `fulfilled` 只搬一次性批准，
+  下一轮在新池按 esig 重定位同一元素执行（找不到 = `low_confidence`）；reject/120s 超时 =
+  `declined`/`timeout` 经 `OUTCOME_TEXTS` 映射回 `account_wall_before`（零动作）。每段上限 4 次，
+  consult 不耗驾驶步，`redirect` 清 consult，滚段随旧段作废并计入 `previous_*` 证据。
+- `shadow`：复用 `intervention-shadow` 写 `outDir/rescue-shadow.json`（`request_id`/`kind`/
+  `why_stuck.stop_code`），不挂起、响应形状不变；不自造计数。
+- 桥 `driveConsult` kind 白名单 = `attest` + `RESCUE_KINDS`。
+- `verify:import-graph` 新增静态断言：`src/app/pilot-*.ts` 不得引用 `resolveRescue`（pilot 只
+  挂起/应答，不阻塞）。
+
+### Compatibility
+
+- `consult.login_wall` 缺省 `off` 时，登录墙路径与旧响应**逐字节相同**（handoff + resume_actions，
+  无 `consult`/`rescue-shadow.json`）；本功能不引入通用阻断咨询。
+
 ## [Unreleased] — BREAKING：会话驾驶段语义收口（未决交接/abort 可换新段）
 
 > 用户报的驾驶断点：`done` 之外的两条段终态（abort 与未决交接）此前会把整个 driver 卡死

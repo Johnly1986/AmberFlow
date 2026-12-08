@@ -230,6 +230,13 @@ export interface SessionOptions {
    */
   allowLoginWall?: boolean;
   /**
+   * 登录墙咨询（app/engine 层）：`"ask"` = 动作前撞到账号墙候选先问 Agent（approve/reject），
+   * 缺省/`"off"` = 既有 handoff。caller 的 `drive.policy.consult.login_wall=ask` 会被拒；
+   * `allowLoginWall=true` 时永不问（allow 优先）。环境变量 `AMBERFLOW_CONSULT_LOGIN_WALL=ask`
+   * 是同一开关的部署级入口。
+   */
+  consultLoginWall?: "off" | "ask" | "shadow";
+  /**
    * declared-DOM 解析（`"off" | "declared"`）。`"declared"` = 池内落空后再在 DOM 里按同一份
    * hint 形状做结构化解析（含 `within:` 容器作用域，见 engine/declared.ts），让 class-only 控件可寻址。
    * 缺省 `"declared"`（与 app-runner 的 meta.policy.target_resolution 缺省同档）；`"off"` = opt-out。

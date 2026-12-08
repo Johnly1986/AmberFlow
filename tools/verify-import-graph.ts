@@ -280,7 +280,15 @@ function main(): number {
     }
   }
 
-  // 4) 全图值 SCC ⊆ 允许清单（唯一执行循环的阶段拆分组）。
+  // 4) pilot 不得 import resolveRescue（会话串行 + 同步挂起会死锁；pilot 的通道 = driver 挂起/应答）。
+  for (const f of files) {
+    if (!/^src\/app\/pilot-[^/]+\.ts$/.test(f.rel)) continue;
+    if (/\bresolveRescue\b/.test(fs.readFileSync(f.abs, "utf-8"))) {
+      problems.push(`[pilot-blocking] ${f.rel} 引用了 resolveRescue（pilot 只挂起/应答，不得同步阻塞）`);
+    }
+  }
+
+  // 5) 全图值 SCC ⊆ 允许清单（唯一执行循环的阶段拆分组）。
   const sccs = valueSccs(all);
   for (const scc of sccs) {
     if (ALLOWED_VALUE_SCCS.some((allowed) => sameScc(scc, allowed))) continue;
@@ -299,7 +307,7 @@ function main(): number {
     : reportSccs.map((scc) => `{${scc.map((f) => f.replace(/^src\//, "")).join(", ")}}`).join("；");
   console.log(
     `verify-import-graph: OK — ${String(files.length)} 个 src 文件 / ${String(all.length)} 条相对依赖（其中值依赖 ${String(valueEdges)} 条）：`
-    + ` 0 向上 import（§1.2 反向边白名单 engine↔model）、0 个 src/data 值环、0 条 model→flow；`
+    + ` 0 向上 import（§1.2 反向边白名单 engine↔model）、0 个 src/data 值环、0 条 model→flow、0 条 pilot→resolveRescue；`
     + ` 全图值 SCC ${String(reportSccs.length)} 个（允许清单 engine 5 节点组）=${members}`,
   );
   return 0;

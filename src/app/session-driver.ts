@@ -21,10 +21,11 @@ import path from "node:path";
 import { amberflowHome } from "../support/amberflow-home.ts";import type { AnyPage, BrowserSession } from "../engine/executor.ts";
 import { urlOf } from "../engine/extraction.ts";
 import {
-  PILOT_AWAIT_ATTEST, PILOT_AWAIT_PICK, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
+  PILOT_AWAIT_ATTEST, PILOT_AWAIT_CONSULT, PILOT_AWAIT_PICK, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
   PILOT_DEFAULT_SUPERVISION, type PilotOptions, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { PilotRuntime } from "./pilot-runtime.ts";
+import { PILOT_CONSULT_STOP_CODES } from "./intervention-adapter.ts";
 import {
   driveCommandLine, driveCommandProblem, driveStartProblem, errMsg, isObj, nonEmpty,
 } from "./session-runtime-contract.ts";
@@ -55,6 +56,8 @@ export interface SessionPilotDeps {
   /** 会话开了 `--record` 才捕获 before/after 状态（导出归纳 done 的原料；缺省不捕获）。 */
   captureStates?: boolean;
   allowLoginWall?: boolean;   // --allow-login-wall：终端授权 → PilotOptions.appPolicy（app/engine 层）
+  /** 登录墙咨询（app/engine 层）：`ask` = 动作前墙候选先问 Agent；缺省/`off` = 既有 handoff。 */
+  consultLoginWall?: "off" | "ask" | "shadow";
   /** 每步进度行出口（`type:"drive_progress"`，无 `id`）；缺省不转出（纯 pilot 路径逐字节不变）。 */
   emitProgress?: (line: Record<string, unknown>) => void;
 }
@@ -164,7 +167,7 @@ export class SessionPilotDriver {
     if (rt.aborted) return "aborted";
     if (rt.stopCode === "final_signal_held" || rt.done) return "done";
     if (rt.stopCode === "browser_dead") return "browser_dead";
-    if (rt.attestConsult !== null) return "consult";
+    if (rt.attestConsult !== null || rt.pendingConsult !== null) return "consult";
     if (rt.handoffOpen !== null) return "handoff";
     return this.lastStatusName;
   }
@@ -199,7 +202,8 @@ export class SessionPilotDriver {
         }),
       ...(rt.degraded === null ? {} : { degraded: rt.degraded }),
       ...(rt.handoffOpen === null ? {} : { handoff_open: projectHandoff(rt.handoffOpen) }),
-      ...(rt.attestConsult === null ? {} : { consult: rt.attestConsult }),
+      ...(rt.attestConsult === null && rt.pendingConsult === null
+        ? {} : { consult: rt.attestConsult ?? rt.pendingConsult }),
     };
   }
 
@@ -255,7 +259,9 @@ export class SessionPilotDriver {
         }
         // 记录上一段事实（未决交接按有界投影回显，随后随新段作废），再 retire 旧段。
         this.previous = {
-          stop_code: current.stopCode,
+          // 未决的登录墙咨询随旧段作废；它没有 stopCode，按它本会落到的原停因记入 previous 证据。
+          stop_code: current.stopCode ?? (current.pendingConsult === null
+            ? null : PILOT_CONSULT_STOP_CODES[current.pendingConsult.kind] ?? null),
           // abort 不清 handoffOpen（driveStatus 形状不变），但用户主动放弃的交接**不是**被新段丢弃的：
           // aborted 时一律不回显 previous_handoff。
           handoff: current.aborted || current.handoffOpen === null ? null : projectHandoff(current.handoffOpen),
@@ -284,7 +290,12 @@ export class SessionPilotDriver {
         confFloor: typeof req["conf_floor"] === "number" ? req["conf_floor"] : undefined,
         policy: isObj(req["policy"]) ? req["policy"] as never : null,
         // 终端授权走 app/engine 层（caller 的 drive.policy 仍被拒）。
-        appPolicy: this.deps.allowLoginWall === true ? { account: { allow_login_wall: true } } : null,
+        appPolicy: this.deps.allowLoginWall === true || (this.deps.consultLoginWall ?? "off") !== "off"
+          ? {
+              ...(this.deps.allowLoginWall === true ? { account: { allow_login_wall: true } } : {}),
+              ...((this.deps.consultLoginWall ?? "off") === "off" ? {} : { consult: { login_wall: this.deps.consultLoginWall! } }),
+            }
+          : null,
         rowFacts: isObj(req["row_facts"]) ? req["row_facts"] as never : null,
         driver: req["driver"] === "agent" ? "agent" : "model",
         slots: isObj(req["slots"]) ? { ...(req["slots"] as Record<string, string>) } : {},
@@ -378,7 +389,7 @@ export class SessionPilotDriver {
         stop_code: rt.stopCode,
       };
     }
-    let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | null;
+    let stop: PilotStopCode | typeof PILOT_AWAIT_PICK | typeof PILOT_AWAIT_ATTEST | typeof PILOT_AWAIT_CONSULT | null;
     try {
       stop = await rt.drive();
     } catch (e) {
@@ -386,7 +397,7 @@ export class SessionPilotDriver {
       return { ok: false, session_id: this.sessionId, code: "browser_dead", reason: errMsg(e), events: this.takeEvents() };
     }
     this.lastStatusName = stop === PILOT_AWAIT_PICK ? "await_pick"
-      : stop === PILOT_AWAIT_ATTEST ? "consult"
+      : stop === PILOT_AWAIT_ATTEST || stop === PILOT_AWAIT_CONSULT ? "consult"
         : stop === "final_signal_held" ? "done"
         : stop === "browser_dead" ? "browser_dead"
           : stop !== null ? "handoff"
@@ -398,8 +409,10 @@ export class SessionPilotDriver {
       pilot: true,
       attached: true,
       status: this.statusName(),
-      ...(stop === null || stop === PILOT_AWAIT_PICK || stop === PILOT_AWAIT_ATTEST ? {} : { stop_code: stop }),
-      ...(rt.attestConsult === null ? {} : { consult: rt.attestConsult }),
+      ...(stop === null || stop === PILOT_AWAIT_PICK || stop === PILOT_AWAIT_ATTEST || stop === PILOT_AWAIT_CONSULT
+        ? {} : { stop_code: stop }),
+      ...(rt.attestConsult === null && rt.pendingConsult === null
+        ? {} : { consult: rt.attestConsult ?? rt.pendingConsult }),
       url: await this.urlNow(),
       steps: rt.stepCount,
       model_asks: askCountOf(rt),
