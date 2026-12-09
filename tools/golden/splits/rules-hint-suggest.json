@@ -1,12 +1,11 @@
 {
   "_doc": "纯搬移等价 manifest（tools/split-check.ts）：files→symbols→源码文本 sha256。拆分 PR 只许改 files 路径，hash 必须不变。文件名以 _ 开头的被 --check 跳过。",
   "id": "rules-hint-suggest",
-  "note": "rules.ts 的 suggestHints / HintSuggestOptions 纯搬到 hint-suggest.ts（同层 L2 sibling）；validSeg 随搬移从函数内提升到模块作用域（后续档位复用，禁写第二份）。录制于搬移前的等价文本，拆后只改 files 路径。",
+  "note": "rules.ts 的 suggestHints / HintSuggestOptions 纯搬到 hint-suggest.ts（同层 L2 sibling）；validSeg 随搬移从函数内提升到模块作用域（后续档位复用，禁写第二份）；录制于搬移前的等价文本，拆后只改 files 路径。候选生成第 7 档（角色词 + 祖先锚）有意修改 suggestHints 本体，按 split-check 纪律把该符号移出 manifest（validSeg / HintSuggestOptions 仍为纯搬移 hash 不动）。",
   "files": {
     "src/engine/hint-suggest.ts": {
       "symbols": {
         "HintSuggestOptions": "8f4e3ecf3ee9a758cda84d85e8c4b8b2df1fe7d339bf1274b0f518145f5bd4d4",
-        "suggestHints": "e4375e48398d855e4f0b1878904e22bfc6c3f0a936bc3d19892dd2b5eef2ddbe",
         "validSeg": "c2e2c5dc3400416a6f1d183b15f1132fdfccc3b2b61f7ee5fbe68b97547addd4"
       }
     }

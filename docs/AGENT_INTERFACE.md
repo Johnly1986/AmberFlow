@@ -756,6 +756,16 @@ Google 地图的评价页就有 3 个同名「查看更多」，裸词永远 `ta
 给出的容器链才能精确点到评论正文那一个（实测：点前正文 70 字符折叠，点后 493 字符全文，
 另外两条评论不受影响）。
 
+**label 不可用时的兜底形态（角色词 + 祖先锚）**：`label` 不可用（空 / 1 字符 / >80——
+单字符图标按钮 `×` 是典型）时，上面那条 `<label> within:#…` 根本生成不出来；此时若元素
+`tag` 是**闭集五角色词**（`button`/`a`/`input`/`textarea`/`select`，分别映射为
+`button`/`link`/`input`/`textarea`/`select`）且带 `anchor_ids`，`hint_candidates` 会改给
+`<角色词> within:#最近祖先` → `<角色词> within:#次近>#最近`…（锚链从最近祖先向外生长、
+≤4 段，每条仍经同一 `hintMatch` 自证「恰好唯一命中」，首次成功即停）。**不产出的情形**：
+无 `anchor_ids`（数组守——非数组值不产也不抛）、`tag` 不在闭集（`div`/`span` 自绘控件仍
+不覆盖，任意 tag + 限定后缀不是 hint 闭集）、`label` 可用（label 档已覆盖）。照抄前仍需
+用一次默认观察/运行复核锚在当前页唯一。
+
 **`target_resolution`（open 参数）：class-only 控件的可达性开关**
 
 `open` 传 `target_resolution: "off" | "declared"`。`declared`（引擎缺省）表示：池内落空后，
@@ -788,7 +798,7 @@ Google 地图的评价页就有 3 个同名「查看更多」，裸词永远 `ta
 | 字段 | 引擎 observe | 引擎 inspect | 出现面 | 可作地址 | 上限 | 语义 / 契约事实 |
 |---|---|---|---|---|---|---|
 | `ref` | `ref` | `ref` | 两面 | 否 | — | 展示/对账锚：observe 面是观察序号 `oN`，inspect 面是池 ref `eN`；不是动作地址：act/read/extract 的 target 只认 hint 字符串或 CSS |
-| `hint_candidates` | `hint_candidates` | `hint_candidates` | 两面 | **✅ 地址** | ≤6 条 × ≤200 字符 | 自证 hint 候选：每条经同一个 `hintMatch` 在对应集合上验证「恰好唯一命中该元素」；**唯一可作动作地址的字段**；跨帧为 `<label> frame:<origin链>`，同名组为 `within:`，同文案重复组为 `in-row:`/`row-index:` |
+| `hint_candidates` | `hint_candidates` | `hint_candidates` | 两面 | **✅ 地址** | ≤6 条 × ≤200 字符 | 自证 hint 候选：每条经同一个 `hintMatch` 在对应集合上验证「恰好唯一命中该元素」；**唯一可作动作地址的字段**；跨帧为 `<label> frame:<origin链>`，同名组为 `within:`，同文案重复组为 `in-row:`/`row-index:`，label 不可用时为 `<角色词> within:#…`（闭集五角色词 + 祖先链 ≤4 段；无 `anchor_ids` 或 `div`/`span` 等非闭集标签不产） |
 | `tag` | `tag` | `tag` | 两面 | 否 | — | 元素标签名（小写） |
 | `role` | `role` | `role` | 两面 | 否 | ≤60 字符 | 显式 ARIA 角色（`role` 属性，小写）；没有角色时缺键 |
 | `label` | `label` | `label` | 两面 | 否 | ≤200 | 可见标签（匹配口径是引擎 `full_label` 的 ≤200 前缀）；人读信息：可读、不可当地址；照抄进 target 不构成寻址 |

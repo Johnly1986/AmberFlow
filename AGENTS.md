@@ -32,7 +32,7 @@ npm run verify:offline                 # 非门禁等价验证（fixtures 抽取
 npm run verify:runtime:offline         # 非门禁运行期等价 lane（fixtures + BrowserMiddleware.run；需 chromium）
 npm run verify:pilot                  # 非门禁：PILOTED_WALKTHROUGH §3.2 走查验收矩阵（停因/兜底/危险拒绝/降级；需 chromium）
 npm run verify:pilot-loop              # 非门禁：P0 产物链 lane（pilot 动作→会话 record→export 骨架 dry 通过；需 chromium）
-npm run verify:lanes                   # 非门禁：顺序跑本批证据面 26 条 lane（需 chromium；清单见「测试」节）
+npm run verify:lanes                   # 非门禁：顺序跑本批证据面 27 条 lane（需 chromium；清单见「测试」节）
 npm run test -- --tier smoke         # 真实站点快速可达性
 npm run test -- --tier core          # 短流程
 npm run test -- --tier deep          # 长流程
@@ -91,15 +91,15 @@ online/cases/probe/*.json
 
 非门禁证据 lane（本地 fixtures / 静态源码，不是完成裁决；单条 script = `verify:<lane>`，脚本清单唯一出处是 `package.json`）：
 
-- 抽取/运行期：`verify:offline`（15 个夹具页的抽取面，比较按元素身份归一、ref 编号漂移不算差异）、`verify:runtime:offline`（唯一执行循环 8 场景）
+- 抽取/运行期：`verify:offline`（16 个夹具页的抽取面，比较按元素身份归一、ref 编号漂移不算差异）、`verify:runtime:offline`（唯一执行循环 8 场景）
 - 编排/话术：`verify:run-execution`（四源归一化产物 vs golden；池构成/排序/容量变更后须重录基线）、`golden-manual`（六条人工路径话术基线；静态源码扫描，毫秒级）
 - 会话/动作面：`verify:act-lock`、`verify:session-range`、`verify:session-drive`、`verify:poolless-actions`、`verify:dedup-controls`、`verify:frame-budget`、`verify:frame-exempt`、`verify:walk-r1`
 - 决策/结果面：`verify:app-stop-context`、`verify:decision-accounting`、`verify:decision-ask-parity`、`verify:decision-endpoint-parity`（端点归一化差异白名单）、`verify:decision-headers`（额外请求头真的上路：路由头与 Authorization 分离、坏配置降级不崩）、`verify:run-view-parity`（agent/桥 run 视图差异白名单）
-- 规则/词面：`verify:rule-vocab`（规则词面归一单源 + 泛化/过拟合护栏：正向命中、明确内容词反例、无关场景反例、纯通用按钮反例、无新词面）
+- 规则/词面：`verify:rule-vocab`（规则词面归一单源 + 泛化/过拟合护栏：正向命中、明确内容词反例、无关场景反例、纯通用按钮反例、无新词面）、`verify:role-within-hints`（候选生成第 7 档「角色词 + 祖先锚」：单字符 label 正靶、无锚/非法段不产、4 段上限、label 可用与 div 不产、submit 偏好 fail-closed、既有候选逐字节回归；合成池、毫秒级）
 - 走查/产物链：`verify:pilot-loop`（pilot 的 `type:"drive"` 行 → 会话 `--record` 平铺行 → `export` 骨架过 `apps check` 同源 dry；含格式判别与纯证据 trace 零动作）
 - 失败路径/校验：`verify:record-failure`（`--record` 写失败不崩）、`verify:ctx-validate`（extract maxItems 等入参）、`verify:rehydrate-rescan`（strict-miss 重扫证据）、`verify:act-failure-evidence`（遮挡宽扫发放正反向 + 落空 diag 有界归档）、`verify:element-eval-timeout`（元素卸载时取证读取限时返回：30s 默认超时黑洞的正反向自证）、`verify:kill-tree`（POSIX 引擎进程组杀树：正常 killTree 带走孙进程 / 引擎崩溃后 terminate(dead) 仍杀组 / 组已散时幂等不抛；win32 skip）
 - 静态结构：`verify:import-graph`（按 MAINLINE §1.1 目录→层映射静态扫描：禁向上 import（§1.2 反向边白名单 engine↔model）、`src/data` 值环必须为 0、`src/model/**` 不得 import `src/flow/**`、**全图值 SCC ⊆ 允许清单**（仅 engine 唯一执行循环 5 节点阶段拆分组；import type / 再导出 / 动态 import 不进 SCC））
-- 聚合：`npm run verify:lanes` 顺序跑上述 26 条（不含较重的 `verify:runtime:offline`），任一红即停。
+- 聚合：`npm run verify:lanes` 顺序跑上述 27 条（不含较重的 `verify:runtime:offline`），任一红即停。
 
 ## 架构
 

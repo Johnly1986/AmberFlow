@@ -1027,6 +1027,16 @@ ctx.hint("add to basket row-index:3 in-row:america");
   词元全被护栏拒绝或全不自证）才产出 `row-index:N` 候选——内容可分时内容候选（in-row）
   优先；**不产组合候选**（作者需要双保险时手写）。`why_not_admitted` 在行内容全同时指向
   `row-index:N`。
+- **生成纪律 · 角色词 + 祖先锚（label 不可用时的最后一档）**：元素 `label` **不可用**
+  （空串、1 字符、或 >80 字符——与 label 档的 `labelUsable` 同一口径；单字符图标按钮
+  `×` 是典型）且 `tag` 落在**闭集五角色词**（`button`→`button`、`a`→`link`、`input`→
+  `input`、`textarea`→`textarea`、`select`→`select`）且带 `anchor_ids` 时，生成
+  `<角色词> within:#最近祖先` → `<角色词> within:#次近>#最近`…（锚链**从最近祖先向外生长**、
+  最多 4 段，每条都经同一个 `hintMatch` 自证「恰好唯一命中该元素」，**首次自证成功即停**）。
+  **不产出的情形**：无 `anchor_ids`（或它不是数组）、tag 不在闭集（`div`/`span` 等自绘控件
+  **仍不覆盖**——hint 闭集没有「任意 tag + 限定后缀」，`div within:#modal` 会被解析成裸词
+  的死 hint）、label 可用（label 档已覆盖）。它是**照抄候选**，不是新语法：产出仍是既有
+  闭集形状，照抄前用 `ctx.observe`/run 复核该锚在当前页面仍唯一。
 - **诊断四案**（stopCode 不加新码）：① 越界（N > K）→ reason 报网格组大小 K + 真实行词元；
   ② 序号已定位但行内无 base/守卫不符 → 核对 token 或改 base；③ 组合后仍多候选 →
   `target_ambiguous` 零动作；④ 尾缀形状非法（0/负数/非数字/重复）→ 整组回退 + 点名

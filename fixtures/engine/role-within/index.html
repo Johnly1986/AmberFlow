@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <title>role-within 夹具</title>
+  <style>
+    body { margin: 24px; font-family: sans-serif; }
+    #modal { border: 1px solid #999; border-radius: 6px; padding: 16px; width: 320px; }
+    .close { width: 32px; height: 32px; font-size: 18px; }
+    .icon { width: 24px; height: 24px; background: #ccc; display: inline-block; }
+  </style>
+</head>
+<body>
+  <!-- 单字符 label 图标按钮：入池但 label 不可用 —— 第 7 档的正靶（within:#modal）。 -->
+  <div id="modal" role="dialog">
+    <button class="close" type="button">×</button>
+  </div>
+  <!-- 锚外同 label 按钮：逼出 within 的唯一性（裸词/单字符 label 两份都在池）。 -->
+  <button class="close" type="button">×</button>
+  <!-- div 负向钉：非闭集角色词，任何锚下都不产 `<div> within:#…`（hint 闭集无任意 tag + 后缀）。 -->
+  <div class="icon"></div>
+  <!-- 真无文本按钮：a/button 空 label 不入池（池面缺口，observe 面才可见）。 -->
+  <div id="modal2"><button class="x"></button></div>
+</body>
+</html>

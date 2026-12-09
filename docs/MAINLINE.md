@@ -116,7 +116,7 @@ S5 唯一循环    BrowserMiddleware.run（不变，不重写）
 | 运行期等价 lane | `tools/verify-runtime-offline.ts`、`tools/golden/runtime/**` | 非门禁（需 chromium）；跑 `BrowserMiddleware.run` 的 **8 个确定性场景**（成功/停因/遮挡/precondition/upload/scroll/range/actionable-ancestor-retarget） | 稳定 | 运行期重构前后对比；`--record` 同场景两次一致才入库 |
 | 编排等价 lane | `tools/verify-run-execution.ts`、`tools/golden/run-execution/**`、`fixtures/engine/run-execution/**`（§6.10） | 非门禁（需 chromium）；四源（flow/declared-flow/plan/suite）canonical JSON，rules-only 零模型、外部请求 0 | 稳定 | 内核/适配器迁移前后对比；基线在干净 HEAD 副本 `--record` 两次一致才入库 |
 
-> 非门禁证据 lane 的分组与用途见 `AGENTS.md`「测试」节；`npm run verify:lanes` 顺序跑其中 23 条（不含较重的 `verify:runtime:offline`）。脚本清单唯一出处 = `package.json`，本文不抄全表。
+> 非门禁证据 lane 的分组与用途见 `AGENTS.md`「测试」节；`npm run verify:lanes` 顺序跑其中 27 条（不含较重的 `verify:runtime:offline`）。脚本清单唯一出处 = `package.json`，本文不抄全表。
 
 > **规则词面归一单源**（`src/engine/rules.ts` 的 goal 侧与候选 label 侧）：切词模式唯一出处 = `src/engine/rule-vocab.ts`（`ASCII2`/`ASCII4`/`CJK1`/`CJK2`/`words`），两侧不得各持一套正字面量；`namedPhraseOverrides` 只把「goal 逐词点名了哪个多词 label」这一**字面事实**补回 `affordanceRule`（仅在本已有点名结果上重排、绝不把无命中变成命中），命中词仍只来自 `STOP_TOKENS`/`ROLE_TOKENS`/`FILLER_TOKENS` 三张通用词表——引擎词面不认具体站点/业务词。证据 lane = `tools/verify-rule-vocab.ts`（非门禁、零网络、合成池：正向 + 三类反例 + 归一对称性）。
 

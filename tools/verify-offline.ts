@@ -336,8 +336,37 @@ async function observePoolDedup(ctx: ObservationContext, html: string): Promise<
   };
 }
 
+/**
+ * 角色词 + 祖先锚夹具（fixtures/engine/role-within/）的观测：池投影 + 池面 hint 事实 +
+ * 观察面逐行 `anchor_ids`/`hint_candidates`。golden 钉三件事：单字符 label 图标按钮在池内
+ * 拿 `button within:#modal`（唯一性由锚外同 label 按钮逼出）；div 负向钉拿不到任何
+ * `<div> within:#…`；真无文本按钮**不在池**但在观察面可见且带自己的 `within:#modal2`
+ *（池面缺口不归本档修，见该 case 的 note）。
+ */
+async function observeRoleWithin(ctx: ObservationContext): Promise<Record<string, unknown>> {
+  await ctx.page.goto(`${ctx.origin}/role-within/index.html`, { waitUntil: "load", timeout: 15_000 });
+  const pool = await extractElements(ctx.page as unknown as PageLike, true);
+  const observed = await observePage(ctx.page as unknown as PageLike, { max: 60 });
+  return {
+    dom: await ctx.page.evaluate(DOM_EXPR),
+    pool: poolProjection(pool),
+    hints: hintFacts(["×", "button within:#modal", "button within:#modal2"], pool),
+    observe: {
+      elements: observed.elements.map((e) => ({
+        tag: e.tag,
+        label: e.label ?? "",
+        anchor_ids: e.anchor_ids ?? [],
+        hint_candidates: e.hint_candidates ?? [],
+        admitted: e.admitted,
+      })),
+    },
+  };
+}
+
 interface ObservationCase {
   name: string;
+  /** 入库 golden 的 note（只给人读；`--check` 只比 expected）。 */
+  note?: string;
   run(ctx: ObservationContext): Promise<Record<string, unknown>>;
 }
 
@@ -461,6 +490,14 @@ const CASES: ObservationCase[] = [
       };
     },
   },
+  {
+    name: "role-within",
+    // 第 7 档（角色词 + 祖先锚）的离线夹具：单字符 label 图标按钮（入池、label 不可用）在
+    // `#modal` 内，锚外再来一个同 label 按钮逼出 within 唯一性；div 负向钉；`#modal2` 里是
+    // 真无文本按钮（a/button 空 label 不入池，只在观察面可见）。
+    note: "池面缺口：空文本 a/button 不入池（EXTRACT_JS 的 a/button 空 label 跳过），需另行提案；本夹具只钉生成面第 7 档，不改变池构成。",
+    run: async (ctx) => await observeRoleWithin(ctx),
+  },
 ];
 
 /**
@@ -526,7 +563,14 @@ function goldenPath(name: string): string {
 }
 
 function goldenOf(name: string, observations: Record<string, unknown>): Record<string, unknown> {
-  return { _doc: GOLDEN_DOC, schema_version: 1, fixture: name, expected: observations };
+  const testCase = CASES.find((c) => c.name === name);
+  return {
+    _doc: GOLDEN_DOC,
+    schema_version: 1,
+    fixture: name,
+    ...(testCase?.note === undefined ? {} : { note: testCase.note }),
+    expected: observations,
+  };
 }
 
 /** 每个 case 的 expected 都带外部请求清单（必须恒为 []；本 lane 的不联网自证入库）。 */

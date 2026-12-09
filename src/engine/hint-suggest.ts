@@ -44,6 +44,11 @@ import { hintCandidates, hintMatch } from "./rules.ts";
  * 纯数字标号被数值/时段 deny 模式误杀时的外科调优出口（deny 追加不解决误杀，放行才
  * 解决——按语义命名 `tokenAllow` 不按"deny-list"代号，实施记录报备）。结构约束（非空/
  * 禁 `>`/≤40 字符）不受放行表影响（词法卫生不退让）。
+ *
+ * 第 7 档（角色词 + 祖先锚）：label 不可用（空 / 1 字符 / >80）且元素 tag 是闭集角色词
+ * （button/a/input/textarea/select）且 `anchor_ids` 为数组时，从最近祖先向外生长
+ * `<角色词> within:#a>` → `<角色词> within:#a2>#a1>`…（≤4 段，每条同一 push 自证、首次
+ * 成功即停）。无 anchor_ids、tag 不在闭集（div/span 等）或 label 可用时不产。
  */
 export interface HintSuggestOptions {
   /**
@@ -178,6 +183,28 @@ export function suggestHints(
   // `label_source:"none"`，同 labelUsable）不产。**单用 only**（生成器不产组合候选，Q3 仲裁）。
   if (labelUsable && !inRowPushed && elem.row_index !== undefined) {
     push(`${label} row-index:${elem.row_index}`);
+  }
+  // 第 7 档（角色词 + 祖先锚）：label 不可用（空 / 1 字符 / >80，同 labelUsable）时，用**闭集
+  // 角色词** + within 链换身份——这是 label 档不再可用时唯一还能自证的形状。链从 `anchor_ids`
+  // （内→外）取前 k 段反转成声明链（外→内），与 label 档同口径：首个非法段停、≤4 段，每条仍走
+  // 同一个 push 自证「恰好唯一命中」，首次自证成功即停（更长的链只会更窄，继续生长无意义）。
+  // 不产出：无 `anchor_ids`（`Array.isArray` 守——非数组值会在 inspect/observe 主路径抛穿）、
+  // tag 不在闭集五角色词（div/span 等**不覆盖**：hint 闭集没有「任意 tag + 限定后缀」，
+  // `div within:#modal` 会被 parseHint 解析成裸词 = 死 hint，宁可不产）、label 可用（label 档
+  // 已覆盖）。记忆面不学本档（`hint-memory` 只复用 label 档的 in-row 内容候选）。
+  const ROLE_OF: Record<string, string> = { button: "button", a: "link", input: "input", textarea: "textarea", select: "select" };
+  const role = ROLE_OF[String(elem.tag ?? "").toLowerCase()];
+  if (!labelUsable && role !== undefined && Array.isArray(elem.anchor_ids)) {
+    const segs: string[] = [];
+    for (const raw of elem.anchor_ids) {
+      const a = String(raw);
+      if (!validSeg(a)) break;          // 与 label 档同口径：首个非法段停
+      segs.push(a);
+    }
+    for (let k = 1; k <= Math.min(segs.length, 4); k += 1) {
+      const chain = segs.slice(0, k).reverse();   // anchor_ids 内→外 ⇒ 声明链外→内
+      if (push(`${role} within:${chain.map((a) => `#${a}`).join(">")}`)) break;  // 首次自证唯一即停
+    }
   }
   return out.slice(0, 4);
 }

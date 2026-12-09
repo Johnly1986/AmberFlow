@@ -1,0 +1,111 @@
+{
+  "_doc": "verify-offline 基线（tools/verify-offline.ts，非门禁）：本地静态夹具 + 无头 chromium 的确定性观测。页面/代码变化后显式 --record 更新；端口已归一为 <LOCAL>，不得手改。",
+  "expected": {
+    "dom": {
+      "body_text_prefix": "× ×",
+      "counts": {
+        "button": 3,
+        "input": 0,
+        "li": 0,
+        "link": 0,
+        "role_dialog": 1
+      },
+      "texts": {
+        "dialogs": [
+          "×"
+        ],
+        "first_buttons": [
+          "×",
+          "×",
+          ""
+        ],
+        "h1": []
+      },
+      "title": "role-within 夹具"
+    },
+    "external_requests": [],
+    "hints": {
+      "button within:#modal": {
+        "decided": "e0",
+        "match": "e0",
+        "ref_count": 1,
+        "refs": [
+          "e0"
+        ],
+        "tier": 0
+      },
+      "button within:#modal2": {
+        "match": null
+      },
+      "×": {
+        "decided": null,
+        "match": "e0",
+        "ref_count": 2,
+        "refs": [
+          "e0",
+          "e1"
+        ],
+        "tier": 0
+      }
+    },
+    "observe": {
+      "elements": [
+        {
+          "admitted": true,
+          "anchor_ids": [
+            "modal"
+          ],
+          "hint_candidates": [
+            "button within:#modal"
+          ],
+          "label": "×",
+          "tag": "button"
+        },
+        {
+          "admitted": false,
+          "anchor_ids": [],
+          "hint_candidates": [],
+          "label": "×",
+          "tag": "button"
+        },
+        {
+          "admitted": true,
+          "anchor_ids": [
+            "modal2"
+          ],
+          "hint_candidates": [
+            "button within:#modal2"
+          ],
+          "label": "",
+          "tag": "button"
+        }
+      ]
+    },
+    "pool": {
+      "count": 2,
+      "rows": [
+        {
+          "frame": 0,
+          "input_type": "button",
+          "label": "×",
+          "ref": "e0",
+          "scan": 0,
+          "surface": "native-control",
+          "tag": "button"
+        },
+        {
+          "frame": 0,
+          "input_type": "button",
+          "label": "×",
+          "ref": "e1",
+          "scan": 1,
+          "surface": "native-control",
+          "tag": "button"
+        }
+      ]
+    }
+  },
+  "fixture": "role-within",
+  "note": "池面缺口：空文本 a/button 不入池（EXTRACT_JS 的 a/button 空 label 跳过），需另行提案；本夹具只钉生成面第 7 档，不改变池构成。",
+  "schema_version": 1
+}
