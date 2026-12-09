@@ -1,7 +1,7 @@
 {
   "_doc": "纯搬移等价 manifest（tools/split-check.ts）：files→symbols→源码文本 sha256。拆分 PR 只许改 files 路径，hash 必须不变。文件名以 _ 开头的被 --check 跳过。",
   "id": "rules-hint-suggest",
-  "note": "rules.ts 的 suggestHints / HintSuggestOptions 纯搬到 hint-suggest.ts（同层 L2 sibling）；validSeg 随搬移从函数内提升到模块作用域（后续档位复用，禁写第二份）；录制于搬移前的等价文本，拆后只改 files 路径。候选生成第 7 档（角色词 + 祖先锚）有意修改 suggestHints 本体，按 split-check 纪律把该符号移出 manifest（validSeg / HintSuggestOptions 仍为纯搬移 hash 不动）。",
+  "note": "rules.ts 的 suggestHints / HintSuggestOptions 搬到 hint-suggest.ts（同层 L2 sibling）；validSeg 随搬移从函数内局部量提升到模块作用域（后续档位复用，禁写第二份），除这一处提升外搬移文本逐字节一致。**口径更正**：符号 hash 录制自提升后的文本（validSeg 在旧文件里是函数内局部量，collectSymbols 只录顶层符号，搬移前源文本无法被录制）——本 manifest 钉的是「搬移后文本不再漂移」，不构成「无夹带」的独立证明。候选生成第 7 档（角色词 + 祖先锚）有意修改 suggestHints 本体，按 split-check 纪律把该符号移出 manifest（validSeg / HintSuggestOptions 仍为纯搬移 hash 不动）。",
   "files": {
     "src/engine/hint-suggest.ts": {
       "symbols": {

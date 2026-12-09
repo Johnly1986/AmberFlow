@@ -60,7 +60,7 @@ amber session --url https://books.toscrape.com/ --input requests.jsonl \
 # 歧义目标恢复旧行为（直接执行可行动优先的第一个候选；缺省 fail = 零动作 + 候选证据）
 amber session --url https://books.toscrape.com/ --on-ambiguous act
 
-# 修复记忆（缺省 off；只作落空提示、永不自动执行）：on = $AMBERFLOW_HOME/hint-memory/session.json
+# 修复记忆（缺省 off；off/none/false 也显式关闭 = 不建目录不建文件；只作落空提示、永不自动执行）
 amber session --url https://books.toscrape.com/ --hint-memory on
 ```
 
@@ -584,9 +584,9 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
 |---|---|
 | `remembered_hint`（顶层字符串） | 上次在同一 url 上让**这个 target** 走通的那条 hint。**它不是证据块**（与 `recently_resolved` 同型：不进证据 cap 表、不参与动作地址） |
 | `reason` 尾行 | `；上次在同类页面用 "<hint>" 走通过（提示，未自动执行：确认后重发 act 即确定性执行）` |
-| 学什么 | 仅「同一会话 + 同一 url + 上一次 act 失败 + 本次 act 成功 + 失败/成功 target 不同」：键 = `(url 原文, 失败 target)`，值 = 走通的 target。`trim()` 空、>200 字符、或 `parseHint` 判为裸词的值**不学**（裸词不比重新观察更可寻址） |
+| 学什么 | 仅「同一会话 + 同一 url + 同一 act op + 上一次 act 失败 + 本次 act 成功 + 失败/成功 target 不同」：键 = `(url 原文, 失败 target)`，值 = 走通的 target。`trim()` 空、>200 字符、或 `parseHint` 判为裸词的值**不学**（裸词不比重新观察更可寻址）；op 不配对（失败 click + 成功 fill）不学——换了动作的成功不是同一目标的地址修复 |
 | 何时给 | 只在 `target_not_found` / `target_ambiguous` 两个停因上查；其它停因/成功路径键不出现 |
-| 何时写盘 | 只有真学到才写 `<amberflowHome>/hint-memory/session.json`（`on`；`FILE` = 显式落点，相对 cwd 解析）；绝不写仓库或用户 app 目录 |
+| 何时写盘 | 只有真学到才写 `<amberflowHome>/hint-memory/session.json`（`on`；`FILE` = 显式落点，相对 cwd 解析）；绝不写仓库或用户 app 目录。`off`/`none`/`false`（大小写不敏感）**等同不传**：不建目录、不建文件、不读盘 |
 | 导航 | 失败记录带当时的 url；下次 act 的 url 与它不同 = 不是同一页面（open/goto/动作副作用三处导航由同一判据覆盖），不学不查。代价只在「离开又原样回来」时多给一条证据（仍然不执行） |
 | **永不自动执行** | `remembered_hint` 只是提示：不解码成 ref、不进 `actOnce`、不改变 `executed/actionCount`（唯一 ≠ 正确）。要执行就**确认后重发 act** |
 

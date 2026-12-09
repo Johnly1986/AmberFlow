@@ -62,6 +62,23 @@ export interface HintSuggestOptions {
 
 const validSeg = (a: string): boolean => /^[a-z0-9_\-.:]+$/.test(a);
 
+/**
+ * E7 同型补偿（label 档与第 7 档共用这一份）：锚链在**首个非法段**停下是正确的（更深链必含
+ * 它 = 整组拒绝），但该段**之后**的外层合法祖先仍是可用单层锚——链候选没自证成功时逐个试
+ * 这些单层，仍走调用方的同一个 `push` 自证（恰好唯一命中才保留），首次成功即停。
+ * 为什么抽出来：两档各抄一遍循环就是"同一纪律两个实现"，改一处漏一处只会在一种 tag 上复现。
+ */
+function pushOuterSingles(
+  push: (hint: string) => boolean, anchors: readonly unknown[], firstBad: number, prefix: string,
+): boolean {
+  for (let i = firstBad + 1; i < anchors.length; i += 1) {
+    const a = String(anchors[i]);
+    if (!validSeg(a)) continue;
+    if (push(`${prefix} within:#${a}`)) return true;
+  }
+  return false;
+}
+
 export function suggestHints(
   elem: Elem,
   elems: ElemPool,
@@ -135,13 +152,7 @@ export function suggestHints(
     // 循环把它吃掉了（非法段靠后时外层单层候选凭空消失）。链候选未命中时补回这一段：
     // 只对"其后"的合法段单独试单层，push 仍自证唯一，顺序（身份→label→frame→within）与
     // 上限 4 不变；链候选一旦自证成功即停（与旧行为"首次成功即停"一致）。
-    if (!chained && firstBad >= 0) {
-      for (let i = firstBad + 1; i < anchors.length; i++) {
-        const a = anchors[i]!;
-        if (!validSeg(a)) continue;
-        if (push(`${label} within:#${a}`)) { withinPushed = true; break; }
-      }
-    }
+    if (!chained && firstBad >= 0 && pushOuterSingles(push, anchors, firstBad, label)) withinPushed = true;
     // F82 第 5 档（in-row 建议闭环）：within 全部落空后，从 `row_texts` 逐行取词元生成
     // `<label> in-row:<token>`——同一个 push → hintMatch 自证（恰好唯一命中才保留），命中
     // 即停。词元启发式是**生成期护栏**（R4）：优先"类标识符"词元（字母+数字混合，如
@@ -196,15 +207,22 @@ export function suggestHints(
   const role = ROLE_OF[String(elem.tag ?? "").toLowerCase()];
   if (!labelUsable && role !== undefined && Array.isArray(elem.anchor_ids)) {
     const segs: string[] = [];
-    for (const raw of elem.anchor_ids) {
-      const a = String(raw);
-      if (!validSeg(a)) break;          // 与 label 档同口径：首个非法段停
+    let firstBad = -1;
+    for (let i = 0; i < elem.anchor_ids.length; i += 1) {
+      const a = String(elem.anchor_ids[i]);
+      if (!validSeg(a)) { firstBad = i; break; }   // 与 label 档同口径：首个非法段停
       segs.push(a);
     }
+    let chained = false;
     for (let k = 1; k <= Math.min(segs.length, 4); k += 1) {
       const chain = segs.slice(0, k).reverse();   // anchor_ids 内→外 ⇒ 声明链外→内
-      if (push(`${role} within:${chain.map((a) => `#${a}`).join(">")}`)) break;  // 首次自证唯一即停
+      if (push(`${role} within:${chain.map((a) => `#${a}`).join(">")}`)) { chained = true; break; }  // 首次自证唯一即停
     }
+    // E7 同型补偿（与 label 档「首个非法段之后逐个试单层」同一条纪律）：生长链在首个非法段
+    // 停下是正确的（更深链必含它 = 整组拒绝），但该段**之后**的外层合法祖先仍是可用单层锚；
+    // 链候选没自证成功时补回这些单层候选，否则 `["a>b","good"]` 这类输入会凭空丢掉 #good。
+    // 仍走同一个 push 自证（恰好唯一命中才保留），首次成功即停——不产弱于链的复合形状。
+    if (!chained && firstBad >= 0) pushOuterSingles(push, elem.anchor_ids, firstBad, role);
   }
   return out.slice(0, 4);
 }

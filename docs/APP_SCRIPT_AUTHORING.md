@@ -1033,6 +1033,10 @@ ctx.hint("add to basket row-index:3 in-row:america");
   `input`、`textarea`→`textarea`、`select`→`select`）且带 `anchor_ids` 时，生成
   `<角色词> within:#最近祖先` → `<角色词> within:#次近>#最近`…（锚链**从最近祖先向外生长**、
   最多 4 段，每条都经同一个 `hintMatch` 自证「恰好唯一命中该元素」，**首次自证成功即停**）。
+  **E7 同型补偿**（与 label 档同一条纪律）：锚链在**首个非法段**停下正确（更深链必含它 =
+  整组拒绝），但该段**之后**的外层合法祖先仍是可用单层锚——链候选没自证成功时逐个试这些
+  单层（`["a>b","good"]` ⇒ 补出 `<角色词> within:#good`，仍经同一个 push 自证、首次成功即停）；
+  其后没有合法段则仍不产。
   **不产出的情形**：无 `anchor_ids`（或它不是数组）、tag 不在闭集（`div`/`span` 等自绘控件
   **仍不覆盖**——hint 闭集没有「任意 tag + 限定后缀」，`div within:#modal` 会被解析成裸词
   的死 hint）、label 可用（label 档已覆盖）。它是**照抄候选**，不是新语法：产出仍是既有

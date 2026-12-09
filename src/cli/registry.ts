@@ -294,7 +294,7 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
       "--record-values           安全 opt-in：轨迹里 fill/select 除 hash 外再记明文 value（默认关；轨迹可能被复制进仓库）",
       "--on-ambiguous fail|act   A2：act 目标命中多个不同候选时怎么办。缺省 fail = 零动作 + 结构化 target_ambiguous + 候选证据（与 run 命令步同一歧义谓词）；act = 恢复旧行为（可行动优先直接执行第一个候选）。单行请求可用 onAmbiguous 覆盖",
       "--target-resolution off|declared  class-only 控件（无 id/data-test/aria-label）默认要靠它才可寻址：declared（缺省）= 池内落空后按同一份 hint 形状（含 within:#容器）在 DOM 里结构化解析，恰好一个可见才动作，多个 = target_ambiguous 零动作；off = 关掉这层兜底（池内解析结果逐字节不变）。非法值 = 用法错误",
-      "--hint-memory on|FILE     修复记忆（缺省 off）：上次同一 target 落空、换 target 走通后，再落空时响应只多一条提示性 remembered_hint（确认后重发 act 才执行，永不自动执行）。on = $AMBERFLOW_HOME/hint-memory/session.json；FILE = 显式落点（与 run 面同一份 sidecar 格式，≤64 条 LRU）",
+      "--hint-memory on|FILE     修复记忆（缺省 off；off/none/false 也显式关闭 = 不建目录不建文件）：上次同一 target 落空、换 target 走通后，再落空时响应只多一条提示性 remembered_hint（确认后重发 act 才执行，永不自动执行）。on = $AMBERFLOW_HOME/hint-memory/session.json；FILE = 显式落点（与 run 面同一份 sidecar 格式，≤64 条 LRU）",
       "--idle-timeout-ms N       两次请求之间的静默上限（缺省 300000；0 = 不限）；超时干净关会话并 exit 3",
       "--max-request-bytes N     单行请求上限（缺省 1048576）",
       "session export：--record 轨迹 → app.mjs（缺省骨架；--induce 用 pilot 的 states/ 快照归纳 done，--final-signal 映射成 invariants）",

@@ -648,10 +648,10 @@ export async function hintsForRecord(
  * 会话面的**人工修复记忆**（`--hint-memory`，缺省关）。
  *
  * 只学人/Agent 亲口给出的修复：上一次 act 在某个 target 上失败、下一次 act 在**同一 url**
- * 上用另一个 target 走通 ⇒ 记 (url 原文, 失败 target) → 走通的 target。同一 target 之后再
- * 落空时只作**证据**回显（顶层 `remembered_hint` + reason 尾行），**永不自动执行**、永不
- * 解码成 ref：唯一 ≠ 正确，而会话 act 面本来就不问模型（没有模型成本可省，省的是"同一个
- * target 上次已修好、这次又要重新 observe 推导"这一笔）。
+ * 上**用同一个 op** 换另一个 target 走通 ⇒ 记 (url 原文, 失败 target) → 走通的 target。
+ * 同一 target 之后再落空时只作**证据**回显（顶层 `remembered_hint` + reason 尾行），**永不
+ * 自动执行**、永不解码成 ref：唯一 ≠ 正确，而会话 act 面本来就不问模型（没有模型成本可省，
+ * 省的是"同一个 target 上次已修好、这次又要重新 observe 推导"这一笔）。
  *
  * 为什么"同一页面"用 url 全等判断，而不是在 open/goto/导航副作用各处挂钩子清零：会话的
  * 导航事实分散在三处，漏挂一处就是静默错配；"当前 url 与失败时不同 ⇒ 不是同一页面"用
@@ -660,7 +660,7 @@ export async function hintsForRecord(
 export class ActRepairMemory {
   private readonly mem: HintMemoryLike | null;
   /** 上一次 act 的失败事实（仅 actOnce 路径；scroll/set_range 的合成目标不进来）。 */
-  private prevFail: { url: string; target: string } | null = null;
+  private prevFail: { url: string; target: string; op: string } | null = null;
 
   constructor(mem: HintMemoryLike | null) {
     this.mem = mem;
@@ -672,16 +672,22 @@ export class ActRepairMemory {
     return this.mem.lookup(this.mem.key(url, target));
   }
 
-  noteFailure(url: string, target: string): void {
-    this.prevFail = { url, target };
+  noteFailure(url: string, target: string, op: string): void {
+    this.prevFail = { url, target, op };
   }
 
-  /** 成功事实：仅「同一 url + 上一次是另一个 target 的失败」才学；值守卫见下。 */
-  noteSuccess(url: string, target: string): void {
+  /**
+   * 成功事实：仅「同一 url + 同一 op + 上一次是另一个 target 的失败」才学；值守卫见下。
+   *
+   * op 必须进配对判断：失败 click + 成功 fill 配成一条"修复"会把一个**换了动作**的成功
+   * 记成同一目标的地址修复——下次照抄这条 hint 再 click，动作语义已经变了。键仍是
+   * (url, target) 不变（持久化形状不动），op 只约束"这两次 act 是不是同一件事"。
+   */
+  noteSuccess(url: string, target: string, op: string): void {
     const prev = this.prevFail;
     this.prevFail = null;
     if (this.mem === null || prev === null) return;
-    if (prev.url !== url || prev.target === target) return;
+    if (prev.url !== url || prev.op !== op || prev.target === target) return;
     const hint = target.trim();
     // 裸词不是"更可寻址"的修复（下次仍要逐池推导），超长值进不了 hint 语法。
     if (hint === "" || hint.length > 200 || parseHint(hint).kind === "bare") return;

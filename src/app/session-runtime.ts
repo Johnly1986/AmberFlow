@@ -676,7 +676,7 @@ export class SessionRuntime {
     if (out.ok !== true) {
       // 修复记忆的写缓冲：只记本次 actOnce 的失败事实（读/写两侧都在 evidence 模块，
       // 判定不在这里；config_error 等没走到动作的失败不记账）。
-      this.actRepair.noteFailure(urlOf(page), target);
+      this.actRepair.noteFailure(urlOf(page), target, actOp);
       return actFailureEvidence(out, {
         page, target, actOp, req, startedAt: started, actionCount: this.actionCount,
         outDir: this.outDir, hosts: this.hosts,
@@ -689,7 +689,7 @@ export class SessionRuntime {
     this.log(`act ${actOp} ${JSON.stringify(target)} → ${String(out.how)} changed=${out.changed === true}`);
     // S4：成功解析进 LRU——同 target 后续落空时的"最近命中过"引导事实。
     this.recentResolutions.remember(target, this.actionCount, actOp, String(out.how ?? ""));
-    this.actRepair.noteSuccess(urlOf(page), target);
+    this.actRepair.noteSuccess(urlOf(page), target, actOp);
     // S3：opt-in 的同标签页导航事实探测（缺省不出现 = 零额外等待、键集不变）。
     // 只报事实不判完成——`same_tab_navigation` 不是 done 信号，与 waitFor/signal 不冒充。
     // 成功路径专属：失败现场证据已有自己的归因面，不做这次探测。

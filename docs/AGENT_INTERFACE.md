@@ -770,7 +770,9 @@ Google 地图的评价页就有 3 个同名「查看更多」，裸词永远 `ta
 `tag` 是**闭集五角色词**（`button`/`a`/`input`/`textarea`/`select`，分别映射为
 `button`/`link`/`input`/`textarea`/`select`）且带 `anchor_ids`，`hint_candidates` 会改给
 `<角色词> within:#最近祖先` → `<角色词> within:#次近>#最近`…（锚链从最近祖先向外生长、
-≤4 段，每条仍经同一 `hintMatch` 自证「恰好唯一命中」，首次成功即停）。**不产出的情形**：
+≤4 段，每条仍经同一 `hintMatch` 自证「恰好唯一命中」，首次成功即停；锚链因首个非法段停下时，
+段**之后**的外层合法单层锚仍逐个试——`["a>b","good"]` 会补出 `<角色词> within:#good`）。
+**不产出的情形**：
 无 `anchor_ids`（数组守——非数组值不产也不抛）、`tag` 不在闭集（`div`/`span` 自绘控件仍
 不覆盖，任意 tag + 限定后缀不是 hint 闭集）、`label` 可用（label 档已覆盖）。照抄前仍需
 用一次默认观察/运行复核锚在当前页唯一。

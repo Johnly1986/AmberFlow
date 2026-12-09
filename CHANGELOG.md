@@ -4,6 +4,36 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 独立验收收口（会话修复记忆 off 落点 + 第 7 档 E7 补偿 + 生成面回归钉）
+
+> 独立验收确认运行期行为与安全语义无错（零新键 / 只提示不执行 / HOME 隔离 / 第 7 档
+> fail-closed / 门禁全绿），本批只收验收提出的硬缺陷与口径问题。
+
+### Fixed
+
+- `amber session --hint-memory off` 曾被当成"名为 `off` 的文件"，在 **cwd** 写出 sidecar
+  （用户以为关掉了、实际落盘；cwd 是仓库时 `git status` 变异）。现在 `off`/`none`/`false`
+  （大小写不敏感）**等同不传**：在落点解析之前拦下，不建目录、不建文件、不读盘；帮助文本同步。
+  `verify:act-failure-evidence` 对四个关闭词各起一次真实会话子进程（HOME 与 cwd 都是临时目录），
+  断言 cwd 不出现同名文件、HOME 不出现 `hint-memory/`、响应不带 `remembered_hint`。
+- 修复记忆的配对**纳入 act op**：失败 `click` + 成功 `fill` 不再配成一条"修复"（换了动作的成功
+  不是同一目标的地址修复）；键仍是 `(url, 失败 target)`，持久化形状不变。lane 增 op 守卫断言。
+- 候选第 7 档补 **label 档的 E7 外层补偿**：锚链在首个非法段停下后，该段**之外**的外层合法
+  单层锚仍逐个试（同一个 `push` → `hintMatch` 自证唯一），`anchor_ids:["a>b","good"]` 因此
+  能补出 `<角色词> within:#good`，不再凭空丢掉外层单层候选。
+
+### Changed（证据口径）
+
+- `453356a` 的提交信息更正（未推送，reword；`git diff` 验证树逐字节不变）：`validSeg` 是
+  **从函数内局部量提升**到模块作用域，除这一处外搬移文本逐字节一致；split manifest 的符号
+  hash 录制自**提升后**的文本（`collectSymbols` 只录顶层符号，搬移前源文本无法录制），
+  因此它钉的是"搬移后文本不再漂移"，**不构成"无夹带"的独立证明**。
+- `tools/golden/splits/rules-hint-suggest.json` 的 `note` 同步该口径（`note` 不参与 hash，
+  改 note 不影响 `split:check`）。
+- `verify:role-within-hints` 的"既有候选逐字节回归"从 1 组扩到 **7 组固定期望串**
+  （label+anchor / label+frame / label+within 链 / row_texts(in-row) / row_index /
+  身份档 data-test+id / 身份档 name+href）；旧实现不可回溯，故一次钉厚。
+
 ## [Unreleased] — 会话面修复记忆（证据面，默认 off）+ 候选生成第 7 档
 
 > 会话 act 面不 import 决策 provider，本来就没有模型成本；它的税是「同一个 target 上次已修好，

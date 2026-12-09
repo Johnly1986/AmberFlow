@@ -148,19 +148,28 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
 }
 
 
+/** `--hint-memory` 的显式关闭词（大小写不敏感）：与不传同义，不建目录/不建文件。 */
+const OFF_WORDS = new Set(["off", "none", "false"]);
+
 /**
  * `--hint-memory` 的落点解析与 sidecar 构造（缺省 off = null）。
  *
- * 落点只在用户作用域：`on` = `$AMBERFLOW_HOME/hint-memory/session.json`，其它值 = 显式文件
- * （相对路径按 cwd 解析）。**不读 env、不写仓库**——与 run 面共用同一份 sidecar 格式，
- * 所以这里不新增元数据/TTL；上限 64 条由既有 LRU 实现承担。
+ * 落点只在用户作用域：`on` = `$AMBERFLOW_HOME/hint-memory/session.json`，其它非关闭词 = 显式
+ * 文件（相对路径按 cwd 解析）。`off`/`none`/`false`（大小写不敏感）= 显式关闭 = 不传。
+ * **不读 env、不写仓库**——与 run 面共用同一份 sidecar 格式，所以这里不新增元数据/TTL；
+ * 上限 64 条由既有 LRU 实现承担。
  */
 function sessionHintMemory(
   arg: string | undefined, cwd: string, env: NodeJS.ProcessEnv,
 ): { memory: HintMemoryLike | null; path: string | null } {
   const value = arg === undefined ? "" : arg.trim();
-  if (value === "") return { memory: null, path: null };
-  const hintPath = value === "on"
+  // 模式词一律小写折叠后再判定（`ON`/`Off` 与 `on`/`off` 同义）：否则 `--hint-memory ON`
+  // 会变成 cwd 下一个名为 ON 的 sidecar——和把 `off` 当文件写盘是同一类事故。
+  const mode = value.toLowerCase();
+  // 关闭词必须在落点解析之前拦下（而不是等 path.resolve 之后）：否则 `--hint-memory off`
+  // 会变成 cwd 下一个名为 off 的 sidecar——用户以为关掉了，实际在写盘。
+  if (value === "" || OFF_WORDS.has(mode)) return { memory: null, path: null };
+  const hintPath = mode === "on"
     ? path.join(amberflowHome(env), "hint-memory", "session.json")
     : path.resolve(cwd, value);
   try {
