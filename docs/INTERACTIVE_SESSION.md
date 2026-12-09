@@ -59,6 +59,9 @@ amber session --url https://books.toscrape.com/ --input requests.jsonl \
 
 # 歧义目标恢复旧行为（直接执行可行动优先的第一个候选；缺省 fail = 零动作 + 候选证据）
 amber session --url https://books.toscrape.com/ --on-ambiguous act
+
+# 修复记忆（缺省 off；只作落空提示、永不自动执行）：on = $AMBERFLOW_HOME/hint-memory/session.json
+amber session --url https://books.toscrape.com/ --hint-memory on
 ```
 
 - **stdout 只有 JSONL 协议行**（一行一个响应对象）；人话日志走 stderr（`[session] …`）。
@@ -79,7 +82,7 @@ amber session --url https://books.toscrape.com/ --on-ambiguous act
 |---|---|---|---|
 | `open` | `url`, `timeoutMs?` | `url, title?, hosts`；落地路径形状被站点改写时另有 `requested_url`/`landed_url`/`landed_path_shape_changed:true` + `reason`（`ok` 语义不变） | `host_not_allowed` / `unreachable` / `config_error`（含浏览器启动期环境错误：headed 但没有可用的 XServer/DISPLAY — 会话**不终结**，可改 headless 重试） |
 | `observe` | `max?`, `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没加载完」节；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `bad_selector` |
-| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；非 boolean = `config_error` 且动作前拒绝), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` |
+| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；非 boolean = `config_error` 且动作前拒绝), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` |
 | `read` | `what`(`text/value/count/attr`), `selector`, `attr?` | `what,selector,value`（读不到 = `null`）；`text`/`value` 另带命中数事实 `matched_count?`（count 读不到则缺键）与 `matched_zero?`（命中 0 时 `true`，用来区分"不存在"与"存在但值为空"）；桥面 `read` 同样投影这两个事实（有界化后原样到达 Agent） | `config_error` |
 | `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行属性（**闭集**，见「extract 的 fields 闭集与 `@self`」节）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS）, `maxItems?`, `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
 | `waitFor` | `signal`, `timeoutMs?`(缺省 15000), `pollMs?`(200) | `held,timeout_ms,elapsed_ms`；**超时且信号是单个 `css_*` 算子时**另有 `timeout_diagnostics`——见「waitFor 超时诊断：css 与 hint 不是一回事」节 | `config_error`（坏信号形状） |
@@ -570,6 +573,24 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
 
 无历史（首次使用/隔太久）= 键不出现、reason 不变，响应键集与之前一致。只陈述事实，不自动重试、
 不自动换锚——重新 observe 是作者的决定。
+
+### act 落空时的修复记忆提示（`--hint-memory`，缺省 off）
+
+同一个 target 上次已经用另一条 hint 修好，这次又要从头 observe 推导——这笔税在会话里反复付。
+`--hint-memory on|FILE` 开后，会话把**人/Agent 亲口给出的修复**记进既有 hint 记忆（与 run 面
+同一份 sidecar：`{hints:[[key,hint]]}`，≤64 条 LRU，无 TTL/元数据），落空时回显一条**提示**：
+
+| 键 / 行为 | 含义 |
+|---|---|
+| `remembered_hint`（顶层字符串） | 上次在同一 url 上让**这个 target** 走通的那条 hint。**它不是证据块**（与 `recently_resolved` 同型：不进证据 cap 表、不参与动作地址） |
+| `reason` 尾行 | `；上次在同类页面用 "<hint>" 走通过（提示，未自动执行：确认后重发 act 即确定性执行）` |
+| 学什么 | 仅「同一会话 + 同一 url + 上一次 act 失败 + 本次 act 成功 + 失败/成功 target 不同」：键 = `(url 原文, 失败 target)`，值 = 走通的 target。`trim()` 空、>200 字符、或 `parseHint` 判为裸词的值**不学**（裸词不比重新观察更可寻址） |
+| 何时给 | 只在 `target_not_found` / `target_ambiguous` 两个停因上查；其它停因/成功路径键不出现 |
+| 何时写盘 | 只有真学到才写 `<amberflowHome>/hint-memory/session.json`（`on`；`FILE` = 显式落点，相对 cwd 解析）；绝不写仓库或用户 app 目录 |
+| 导航 | 失败记录带当时的 url；下次 act 的 url 与它不同 = 不是同一页面（open/goto/动作副作用三处导航由同一判据覆盖），不学不查。代价只在「离开又原样回来」时多给一条证据（仍然不执行） |
+| **永不自动执行** | `remembered_hint` 只是提示：不解码成 ref、不进 `actOnce`、不改变 `executed/actionCount`（唯一 ≠ 正确）。要执行就**确认后重发 act** |
+
+缺省 off = 不构造记忆、不查不写，响应键集与 reason 与之前**逐字节一致**。
 
 
 ### observe 与 iframe（task-34 口径）

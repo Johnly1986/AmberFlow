@@ -2376,6 +2376,10 @@ export class SessionManager {
       // 与"页面有没有"是两件事，埋进 diagnostics 里常被跳过。键只在引擎给时出现。
       ...(diagnostics?.['shape_problem'] === undefined ? {} : { shape_problem: diagnostics['shape_problem'] }),
       ...(wide === undefined ? {} : { wide_scan: wide }),
+      // 修复记忆提示（`--hint-memory` 默认 off，引擎给才有）。它只是**提示**：
+      // 未自动执行、未解码成 ref；桥只做有界透传，不据此重发 act。
+      ...(typeof response['remembered_hint'] === 'string' && response['remembered_hint'] !== ''
+        ? { remembered_hint: clip(response['remembered_hint'], 200) } : {}),
     }
   }
 

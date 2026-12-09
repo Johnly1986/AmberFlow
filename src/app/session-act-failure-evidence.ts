@@ -118,6 +118,11 @@ export interface ActFailureEvidenceDeps {
   /** S4 最近命中提示（调用方给闭包，由本模块按停因决定要不要查）。 */
   recentHint(): { diag: Record<string, unknown>; reasonLine: string };
   /**
+   * 修复记忆（`--hint-memory`，缺省 off = 恒 null）：只查、只回显，本模块**不写入**、
+   * 永不解码成 ref。按停因由本模块决定查不查（与 `recentHint` 同一门槛）。
+   */
+  rememberedHint(): string | null;
+  /**
    * 歧义证据（调用方在 `recordAction` 之前已算好）。**必须传入而不是在这里重算**——
    * `actAmbiguity` 读的是"最后一次解析者"写入的模块态，重算会拿到已清场的空结果。
    */
@@ -139,12 +144,17 @@ export async function actFailureEvidence(
   const overlay = wantOverlay ? await deps.mw().overlayEvidence(page) : null;
   // S4：落空时的最近命中提示（纯内存；独立键 recently_resolved，不覆盖引擎 A4 的 diagnostics）。
   const recent = out.stopCode === "target_not_found" ? deps.recentHint() : { diag: {}, reasonLine: "" };
+  // 修复记忆：只在"目标没找到/不唯一"两码查（纯内存；缺省 off = 一次也不查）。
+  // 它是**提示**不是证据块：与 recently_resolved 同型，不进证据 cap 表、不参与动作地址。
+  const remembered = out.stopCode === "target_not_found" || out.stopCode === "target_ambiguous"
+    ? deps.rememberedHint() : null;
   // F6/F87：歧义/落空时**一次**有界宽扫（≤128；零动作）——把全量候选与自证 hint 回传给
   // 作者再决定（收窄 hint / 换锚点 / 滚动取证）。绝不点击/滚动/重试。
   const wide = wantsWideScan(out) ? await wideScanCandidates(page, deps.hosts) : null;
   return {
     ok: false, code: String(out.stopCode ?? "action_failed"),
-    reason: String(out.reason ?? "") + recent.reasonLine + closedSetReasonSuffix(out.stopCode),
+    reason: String(out.reason ?? "") + recent.reasonLine + rememberedReasonLine(remembered)
+      + closedSetReasonSuffix(out.stopCode),
     op: deps.actOp, target: deps.target, executed: false,
     ...actionabilityResponse(out.actionability),
     ...executionStateResponse(out.execution_state),
@@ -157,5 +167,15 @@ export async function actFailureEvidence(
     ...ambiguityResponse(out.ambiguity),
     ...missDiagnosticsResponse(out.diagnostics), ...shapeProblemResponse(out.diagnostics?.shape_problem),
     ...recent.diag,
+    ...(remembered === null ? {} : { remembered_hint: remembered }),
   };
+}
+
+/**
+ * 修复记忆的 reason 尾行。文案里必须同时说清"这是提示"与"没有自动执行"——否则调用方会把
+ * 它当成"引擎已经试过并修好"，从而跳过确认重发这一步。
+ */
+function rememberedReasonLine(hint: string | null): string {
+  if (hint === null) return "";
+  return `；上次在同类页面用 ${JSON.stringify(hint)} 走通过（提示，未自动执行：确认后重发 act 即确定性执行）`;
 }

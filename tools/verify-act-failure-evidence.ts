@@ -16,7 +16,11 @@
  * 用法：node --experimental-strip-types tools/verify-act-failure-evidence.ts
  * 退出码：0 全 PASS / 1 任一断言失败 / 2 环境错误（chromium 缺失等）。
  */
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { actFailureEvidence, missDiagRecord } from "../src/app/session-act-failure-evidence.ts";
 import { buildMiddleware } from "../src/app/middleware-factory.ts";
 import { browserSession } from "../src/engine/executor.ts";
@@ -34,6 +38,18 @@ const PAGE = `<!DOCTYPE html>
   </div>
 </body></html>`;
 
+const REPO = path.resolve(import.meta.dirname, "..");
+
+/** 修复记忆夹具：一个稳定句柄按钮（可走通）+ 一个裸词按钮（值是裸词，不该被学）。 */
+const REPAIR_PAGE = `<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>repair</title></head>
+<body>
+  <main>
+    <button type="button" data-test="submit">提交</button>
+    <button type="button" id="plain">继续</button>
+  </main>
+</body></html>`;
+
 let failures = 0;
 function check(label: string, ok: boolean, detail: string): void {
   console.log(`${ok ? "PASS" : "FAIL"} ${label}${detail === "" ? "" : ` — ${detail}`}`);
@@ -47,16 +63,186 @@ function mockDeps(): Parameters<typeof actFailureEvidence>[1] {
     target: "t", actOp: "click", req: {}, startedAt: Date.now(), actionCount: 1,
     outDir: "", hosts: null,
     mw: () => ({ overlayEvidence: async () => null }) as never,
-    log: () => {}, recentHint: () => ({ diag: {}, reasonLine: "" }), amb: {},
+    log: () => {}, recentHint: () => ({ diag: {}, reasonLine: "" }), rememberedHint: () => null, amb: {},
   };
+}
+
+/* ------------------------------------------------------------------ 修复记忆（会话面） */
+
+interface RepairStep { id: number; request: Record<string, unknown> }
+
+interface SessionRun {
+  exitCode: number;
+  responses: Map<number, Record<string, unknown>>;
+  stderrTail: string;
+}
+
+const REPAIR_TIMEOUT_MS = 180_000;
+/** 决策源统一不可达：本 lane 零模型（会话 act 面不 import provider），避免装配本机工件。 */
+const UNREACHABLE_PROVIDER = "http://127.0.0.1:1";
+
+/**
+ * 一次会话的剧本（id 顺序即断言顺序；值只来自本工具显式给出）。
+ * 第 2 步落空 → 第 3 步换稳定句柄走通（学）→ 第 4 步同一 target 再落空（该带提示）；
+ * 第 5 步落空 → 第 6 步用**裸词**走通（值守卫：裸词不是更可寻址的修复，不学）→
+ * 第 7 步同一 target 再落空（不该带提示）。
+ */
+function repairScript(origin: string): RepairStep[] {
+  return [
+    { id: 1, request: { type: "open", url: `${origin}/repair.html` } },
+    { id: 2, request: { type: "act", op: "click", target: "#missing-one" } },
+    { id: 3, request: { type: "act", op: "click", target: "[data-test=submit]" } },
+    { id: 4, request: { type: "act", op: "click", target: "#missing-one" } },
+    { id: 5, request: { type: "act", op: "click", target: "#missing-two" } },
+    { id: 6, request: { type: "act", op: "click", target: "提交" } },
+    { id: 7, request: { type: "act", op: "click", target: "#missing-two" } },
+    { id: 8, request: { type: "close" } },
+  ];
+}
+
+/** 落空响应里"修复记忆"那一层：命中才有 `remembered_hint`（提示，不是证据块）。 */
+function rememberedOf(resp: Record<string, unknown> | undefined): string | null {
+  const v = resp?.["remembered_hint"];
+  return typeof v === "string" && v !== "" ? v : null;
+}
+
+const keySet = (resp: Record<string, unknown> | undefined): string =>
+  resp === undefined ? "<missing>" : Object.keys(resp).sort().join(",");
+
+/** 跑一次真实 `amber session` 子进程（`--input` JSONL），按 id 收协议响应。 */
+async function runRepairSession(steps: RepairStep[], home: string, memory: boolean): Promise<SessionRun> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "amberflow-repair-run-"));
+  const inputFile = path.join(dir, "requests.jsonl");
+  fs.writeFileSync(inputFile, `${steps.map((x) => JSON.stringify({ id: x.id, ...x.request })).join("\n")}\n`);
+  fs.mkdirSync(home, { recursive: true });
+  const child = spawn(process.execPath, [
+    "--experimental-strip-types", "src/cli/main.ts", "session",
+    "--input", inputFile,
+    "--out", path.join(dir, "evidence"),
+    "--idle-timeout-ms", String(REPAIR_TIMEOUT_MS),
+    ...(memory ? ["--hint-memory", "on"] : []),
+  ], {
+    cwd: REPO,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: {
+      ...process.env,
+      AMBERFLOW_HOME: home,
+      AMBERFLOW_DECISION_BASE_URL: UNREACHABLE_PROVIDER,
+      AMBERFLOW_DECISION_API_KEY: "unused-lane-key",
+      AMBERFLOW_DECISION_MODEL: "unused-lane-model",
+    },
+  });
+  const responses = new Map<number, Record<string, unknown>>();
+  let stderrTail = "";
+  child.stdout?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    for (const line of chunk.split("\n")) {
+      const text = line.trim();
+      if (text === "") continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (typeof parsed !== "object" || parsed === null) continue;
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj["id"] === "number") responses.set(obj["id"] as number, obj);
+    }
+  });
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (chunk: string) => { stderrTail = (stderrTail + chunk).slice(-4_000); });
+  const exitCode = await new Promise<number>((resolve) => {
+    const timer = setTimeout(() => { try { child.kill(); } catch { /* already dead */ } resolve(-99); }, REPAIR_TIMEOUT_MS);
+    child.on("exit", (code) => { clearTimeout(timer); resolve(code ?? -1); });
+  });
+  return { exitCode, responses, stderrTail };
+}
+
+/** 仓库工作区是否被这次 lane 改动（只比较开关前后的 git status 文本）。 */
+function gitStatus(): string {
+  try {
+    return execFileSync("git", ["status", "--porcelain"], { cwd: REPO, encoding: "utf8" }).trim();
+  } catch {
+    return "<git unavailable>";
+  }
+}
+
+/**
+ * 修复记忆的 A/B/C 三跑（同一台机器、同一夹具；HOME 全部是临时目录）：
+ *   A（`--hint-memory on`，HOME=H）：学一条并落盘；
+ *   B（`--hint-memory on`，HOME=H）：新会话直接读盘上的记忆（持久化）；
+ *   C（缺省 off，HOME=H2 全新）：即使 H 里已有记忆，响应也**零新键**、且 H2 下不产生任何文件。
+ * 关键不是"键出现过"，而是"它只是提示"：三跑的 `close.actions` 都等于发出的 act 条数。
+ */
+async function checkRepairMemory(origin: string): Promise<void> {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "amberflow-repair-home-"));
+  const homeOn = path.join(root, "home-on");
+  const homeOff = path.join(root, "home-off");
+  const memoryFile = path.join(homeOn, "hint-memory", "session.json");
+  const statusBefore = gitStatus();
+
+  const script = repairScript(origin);
+  const runA = await runRepairSession(script, homeOn, true);
+  const runB = await runRepairSession(script.slice(0, 2).concat([{ id: 3, request: { type: "close" } }]), homeOn, true);
+  const runC = await runRepairSession(script, homeOff, false);
+
+  check("修复记忆：三跑会话子进程都干净退出", runA.exitCode === 0 && runB.exitCode === 0 && runC.exitCode === 0,
+    `exit=${runA.exitCode}/${runB.exitCode}/${runC.exitCode} stderr=${runA.stderrTail.slice(-200)}`);
+
+  // ---- ① 默认 off ⇒ 零新键：off 响应的键集 = on 响应去掉 remembered_hint 后的键集。
+  check("默认 off：同一 target 再落空不带 remembered_hint",
+    rememberedOf(runC.responses.get(4)) === null && rememberedOf(runC.responses.get(7)) === null,
+    `#4 keys=${keySet(runC.responses.get(4))}`);
+  const onKeys4 = keySet(runA.responses.get(4)).split(",").filter((k) => k !== "remembered_hint").sort().join(",");
+  check("默认 off ⇒ 响应零新键（键集与开启记忆时逐键相同）",
+    keySet(runC.responses.get(4)) === onKeys4,
+    `off=${keySet(runC.responses.get(4))} on-minus=${onKeys4}`);
+  check("默认 off：连记忆 sidecar 都不创建（新 HOME 下无 hint-memory）",
+    !fs.existsSync(path.join(homeOff, "hint-memory")),
+    `exists=${fs.existsSync(path.join(homeOff, "hint-memory"))}`);
+
+  // ---- ② 学到的只是提示：带键、executed:false、零额外动作。
+  const learned = rememberedOf(runA.responses.get(4));
+  check("开启记忆：同一 target 再落空带 remembered_hint = 上次走通的 target",
+    learned === "[data-test=submit]", `remembered_hint=${JSON.stringify(learned)}`);
+  check("提示未自动执行：executed:false 且 close.actions 恰等于 act 请求数",
+    runA.responses.get(4)?.["executed"] === false
+      && runA.responses.get(8)?.["actions"] === 6
+      && runC.responses.get(8)?.["actions"] === 6,
+    `executed=${String(runA.responses.get(4)?.["executed"])} actionsA=${String(runA.responses.get(8)?.["actions"])} actionsC=${String(runC.responses.get(8)?.["actions"])}`);
+  check("值守卫：走通的值是裸词 ⇒ 不学（再落空不带提示）",
+    rememberedOf(runA.responses.get(7)) === null, `#7 remembered=${JSON.stringify(rememberedOf(runA.responses.get(7)))}`);
+  const reason4 = String(runA.responses.get(4)?.["reason"] ?? "");
+  check("提示文案在 reason 尾部（说明未自动执行）",
+    reason4.includes("走通过") && reason4.includes("未自动执行"), `reason4 tail=${reason4.slice(-120)}`);
+
+  // ---- ③ 持久化只落 HOME：文件在 $AMBERFLOW_HOME/hint-memory/session.json，仓库 git status 不变。
+  check("写入落在 $AMBERFLOW_HOME/hint-memory/session.json",
+    fs.existsSync(memoryFile), `memoryFile=${memoryFile}`);
+  let entries: Array<[string, string]> = [];
+  try {
+    entries = (JSON.parse(fs.readFileSync(memoryFile, "utf8")) as { hints?: Array<[string, string]> }).hints ?? [];
+  } catch { /* 读不动 = 下面断言红 */ }
+  check("sidecar 只有一条 (url+#hash → hint)，形状与 run 面共用格式一致",
+    entries.length === 1 && entries[0]?.[1] === "[data-test=submit]"
+      && entries[0]?.[0]?.startsWith(`${origin}/repair.html#`),
+    JSON.stringify(entries).slice(0, 200));
+  check("新会话读回盘上的记忆（跨会话持久化，不是只在内存）",
+    rememberedOf(runB.responses.get(2)) === "[data-test=submit]",
+    `#2 remembered=${JSON.stringify(rememberedOf(runB.responses.get(2)))}`);
+  check("仓库工作区未被本 lane 改动（git status 前后一致）",
+    gitStatus() === statusBefore && !fs.existsSync(path.join(REPO, "hint-memory")),
+    `before=${statusBefore.slice(0, 120)}`);
 }
 
 async function main(): Promise<number> {
   installLayaRuntime(null);
   installDecisionProvider(null);
-  const server = http.createServer((_req, res) => {
+  const server = http.createServer((req, res) => {
     res.setHeader("content-type", "text/html; charset=utf-8");
-    res.end(PAGE);
+    const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    res.end(pathname === "/repair.html" ? REPAIR_PAGE : PAGE);
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   const addr = server.address();
@@ -88,7 +274,7 @@ async function main(): Promise<number> {
       page, target: "提交申请", actOp: "click", req: {}, startedAt: Date.now(),
       actionCount: 1, outDir: "", hosts: ["127.0.0.1"],
       mw: () => mw, log: () => {},
-      recentHint: () => ({ diag: {}, reasonLine: "" }), amb: {},
+      recentHint: () => ({ diag: {}, reasonLine: "" }), rememberedHint: () => null, amb: {},
     });
     const wide = resp["wide_scan"] as { candidates?: Array<{ label?: string }> } | undefined;
     check("遮挡 → 响应带 wide_scan", wide !== undefined, `keys=${Object.keys(resp).join(",")}`);
@@ -134,6 +320,12 @@ async function main(): Promise<number> {
     check("无相近候选时 diag 不造键（candidates/near 缺省，不补空数组）",
       absentDiag["candidates"] === undefined && absentDiag["near"] === undefined,
       JSON.stringify(absentDiag).slice(0, 160));
+
+    // ---- 会话面修复记忆：真 `amber session` 子进程 A/B/C 三跑（先放掉直驱会话，
+    //      让子进程吃干净的 chromium 配额；服务器留着给夹具页用）。
+    await session.close();
+    session = null;
+    await checkRepairMemory(origin);
   } catch (err) {
     console.error(`verify-act-failure-evidence: ${err instanceof Error ? err.message : String(err)}`);
     return 2;

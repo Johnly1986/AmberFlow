@@ -4,6 +4,56 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 会话面修复记忆（证据面，默认 off）+ 候选生成第 7 档
+
+> 会话 act 面不 import 决策 provider，本来就没有模型成本；它的税是「同一个 target 上次已修好，
+> 这次又要重新 observe 推导」。本批做的是 **repair memory**：只学人/Agent 亲口给出的修复、
+> 只作落空后的**证据**、**永不自动执行**（唯一 ≠ 正确）。同批收口候选生成最后一档「角色词 +
+> 祖先锚」——两者都只**扩大可寻址面**，不改 hint 语法闭集、不改选择语义。
+
+### Added
+
+- 会话面修复记忆（`amber session --hint-memory on|FILE`，缺省 `off`）：复用既有
+  `src/model/hint-memory.ts`（`createHintMemory` / `HintMemoryLike`，**不新增模块、不改 `induceHint`**）。
+  键 = `(url 原文, 失败 target 原文)`（不做 query/hash 归一）；落点
+  `$AMBERFLOW_HOME/hint-memory/session.json`（`ensureDir` 建目录，**不写仓库/用户 app 目录**）；
+  `max:64` 的 LRU 与惰性落盘全用既有实现，**无 TTL、无新元数据**（与 run 面共用同一份格式）；
+  **不新增环境变量**（`constants.envReads` 基线不变）。
+  - **读**：仅 `target_not_found` / `target_ambiguous` 两码给顶层 `remembered_hint`（字符串）+
+    `reason` 尾行。它不是证据块（不进 `SESSION_EVIDENCE_CAP_TABLE`，与 `recently_resolved` 同型），
+    **永不解码成 ref、永不进 `actOnce`**——这是结构性 fail-safe。
+  - **写**：仅「同一会话 + 同一 url（url 不同 = 不是同一页面，用同一判据覆盖 open/goto/动作副作用
+    三处导航）+ 上一次 act 失败 + 本次 act 成功 + 两个 target 不同」。值守卫：`trim()` 非空、
+    ≤200 字符、`parseHint(v).kind !== "bare"`（裸词不是更可寻址的修复，不学）。
+  - 构造在 CLI 入口（`SessionOptions.hintMemory` 仅 1 个 optional 字段）；读投影在
+    `session-act-failure-evidence.ts`，写缓冲（`ActRepairMemory`）在 `session-runtime-evidence.ts`；
+    `session-runtime.ts` 只接线（`hintsForRecord` 纯搬到 evidence 模块，主文件与 `doAct` 均未增长）。
+  - 桥 `engineFailure` 白名单补 `remembered_hint`（`clip` 200 有界透传）并在模型可见失败行追加
+    `remembered: "<hint>" …`；引擎没给键 = 桥不发（默认 off 响应键集逐字节不变）。
+- 候选生成第 7 档「角色词 + 祖先锚」（`suggestHints` 最后一档）：label 不可用（空 / 1 字符 />80）
+  且 tag ∈ 闭集五角色词（button→button / a→link / input / textarea / select）且 `anchor_ids`
+  为数组时，从最近祖先向外生长 `<角色词> within:#a…`（首个非法段停、≤4 段），每条仍经同一个
+  `push → hintMatch + hintCandidates` 自证「恰好唯一命中」；无 `anchor_ids`（含非数组）、tag 不在
+  闭集（div/span）、label 可用均不产。`parseHint` / `hintMatch` / hint 闭集 / 池实现零改动，
+  `out.slice(0,4)` 与既有档位顺序不动；记忆面不学 tag-within。
+
+### Compatibility
+
+- `--hint-memory` 缺省 off：会话 `act` 的响应键集与 `reason` 与之前逐字节一致（三跑 A/B/C
+  lane 断言 `默认 off` 的键集 = 开启时键集去掉 `remembered_hint`），且不创建任何 sidecar
+  目录/文件；不新增 stopCode、不改 `executed`/`actionCount`。
+- 第 7 档只在既有档位都不产时才追加同一条形状的候选，既有候选逐字节不变（`verify:role-within-hints`
+  含既有候选回归断言）。
+
+### Tests / Docs
+
+- `verify:act-failure-evidence` 扩三条断言组：① 默认 off ⇒ 响应零新键、不建 sidecar；② 同 url
+  失败 → 换 target 成功 → 同 target 再失败 ⇒ 带 `remembered_hint` 且 `executed:false`、
+  `close.actions` 恰等于 act 请求数（零动作自证），裸词值不学；③ `$AMBERFLOW_HOME` 指到临时目录
+  ⇒ 写入只在 HOME 下、仓库 `git status` 前后一致、新会话读回盘上记忆。
+- `docs/INTERACTIVE_SESSION.md`（act 失败响应 + 「修复记忆提示」表）、`docs/AGENT_INTERFACE.md`
+  （桥透传说明）、`src/cli/registry.ts`（`--hint-memory` 旗标与帮助）同步。
+
 ## [Unreleased] — 登录墙咨询（接入 intervention 模块）
 
 > 动作前模型票命中账号墙候选时，除既有「否决并 handoff」外，新增**经 Agent 批准后继续**的

@@ -17,13 +17,15 @@ import type { CliContext } from "../context.ts";
 import { diag, emitJson, say } from "../context.ts";
 import { EXIT, usageError, usageFromParseError } from "../errors.ts";
 import { successEnvelope } from "../json.ts";
-import { amberflowHome } from "../../support/amberflow-home.ts";
+import { amberflowHome, ensureDir } from "../../support/amberflow-home.ts";
 import { parseRunDefaults } from "../../support/run-defaults.ts";
 import { SESSION_DEFAULT_IDLE_TIMEOUT_MS, type SessionSink } from "../../app/session-runtime.ts";
 import { runSession } from "../../app/session-runtime-entry.ts";
+import { createHintMemory, type HintMemoryLike } from "../../model/hint-memory.ts";
 import { exportSessionRecord } from "../../app/session-export.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope } from "../../engine/host-envelope.ts";
 import { commandHelp } from "../registry.ts";
+import { stringValue } from "../args.ts";
 
 const EXPORT_USAGE = `amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <appId>]
                      [--goal "<一句话>"] [--host HOST]... [--force] [--json]
@@ -146,6 +148,31 @@ export async function runSessionExport(args: string[], ctx: CliContext): Promise
 }
 
 
+/**
+ * `--hint-memory` 的落点解析与 sidecar 构造（缺省 off = null）。
+ *
+ * 落点只在用户作用域：`on` = `$AMBERFLOW_HOME/hint-memory/session.json`，其它值 = 显式文件
+ * （相对路径按 cwd 解析）。**不读 env、不写仓库**——与 run 面共用同一份 sidecar 格式，
+ * 所以这里不新增元数据/TTL；上限 64 条由既有 LRU 实现承担。
+ */
+function sessionHintMemory(
+  arg: string | undefined, cwd: string, env: NodeJS.ProcessEnv,
+): { memory: HintMemoryLike | null; path: string | null } {
+  const value = arg === undefined ? "" : arg.trim();
+  if (value === "") return { memory: null, path: null };
+  const hintPath = value === "on"
+    ? path.join(amberflowHome(env), "hint-memory", "session.json")
+    : path.resolve(cwd, value);
+  try {
+    ensureDir(path.dirname(hintPath));
+  } catch (e) {
+    throw usageError(`--hint-memory 落点建不出来：${hintPath}（${e instanceof Error ? e.message : String(e)}）`, {
+      next: ["amber session --help"],
+    });
+  }
+  return { memory: createHintMemory({ path: hintPath, max: 64 }), path: hintPath };
+}
+
 export async function runSessionCommand(args: string[], ctx: CliContext): Promise<number> {
   // Phase 2：`session export` 是同一命令下的子动词（聚合在 session 面，见 docs）。
   if (args[0] === "export") return runSessionExport(args.slice(1), ctx);
@@ -177,6 +204,8 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
         window: { type: "string" },
         // 操作者显式授权账号墙（缺省拒绝）：驾驶面默认不把用户送进登录页。
         "allow-login-wall": { type: "boolean" },
+        // 修复记忆（缺省 off）："on" = 缺省落点；其它值 = 显式 sidecar 文件。
+        "hint-memory": { type: "string" },
       },
     });
   } catch (err) {
@@ -229,6 +258,8 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
     });
   }
 
+  const { memory: hintMemory, path: hintMemoryPath } = sessionHintMemory(stringValue(v["hint-memory"]), ctx.cwd, ctx.env);
+
   const sink: SessionSink = {
     // stdout 只能是协议行：一行一个 JSON 对象（不缩进，绝不混人话）。
     respond: (obj) => ctx.stdout(JSON.stringify(obj)),
@@ -264,6 +295,7 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
     }
     windowMode = windowRaw;
   }
+  if (hintMemoryPath !== null) diag(ctx, `[session] 修复记忆 ${hintMemory?.stats?.().entries ?? 0} 条（sidecar ${hintMemoryPath}；只作落空提示，不自动执行）`);
   const code = await runSession({
     url: v.url ?? null,
     hosts,
@@ -284,6 +316,7 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
     ...(targetResolutionRaw === undefined ? {} : { targetResolution: targetResolutionRaw }),
     ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
     ...(maxRequestBytes === undefined ? {} : { maxRequestBytes }),
+    ...(hintMemory === null ? {} : { hintMemory }),
     verbose: ctx.globals.verbose,
     quiet: ctx.globals.quiet,
     env: ctx.env,

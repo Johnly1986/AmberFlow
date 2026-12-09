@@ -357,6 +357,15 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `rehydrateRescan`）在 hint 真落空且页面未静默时等 2s 重抽池重解析同一 hint（至多 1 次）：
   命中 = 成功响应带 `resolved_via:"rehydrate-rescan"`；仍未命中 = 原停因不变 + `diagnostics.rescan`
   （`{waited_ms,pool_size}`）。缺省关 = 键集与 reason 逐字节不变。
+- 修复记忆（`amber session --hint-memory on|FILE`，缺省 off）：会话把人/Agent 亲口给出的
+  修复记进既有 hint 记忆（与 run 面同一份 sidecar，≤64 条 LRU），同一 url 上同一 target
+  再落空时引擎响应 additive 带顶层 `remembered_hint`（字符串，≤200 字符）——**提示，不是
+  证据块**：不进证据 cap 表、不解码成 ref、永不被自动执行（`executed:false`；`actionCount`
+  不因此增加）。桥在 `engineFailure` 白名单里补 `remembered_hint`（`clip` 200 后原样透传，
+  与 `recently_resolved` 不同——后者至今仍未过桥），并在模型可见的失败行追加一行
+  `remembered: "<hint>" worked on this page last time (a hint, nothing was executed — resend
+  act to run it)`；引擎没给该键 = 桥也不发（缺省 off 的响应键集逐字节不变）。桥当前不向
+  会话子进程传 `--hint-memory`，所以该键只在引擎侧开了记忆时出现。
 - F6（歧义/落空的宽扫回传）：`target_not_found` / `target_ambiguous` 停因时响应 additive 带
   `wide_scan`（其它停因不出键）——引擎**一次**有界宽扫（≤128）的全量候选
   `{ref, tag, label, hint?}`；`hint` 经引擎同一 `hintMatch` 自证"恰好唯一命中"才给出（引擎不自造

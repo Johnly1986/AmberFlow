@@ -18,8 +18,9 @@ import { sleepMs } from "../support/sleep.ts";
 import type { ActionabilityDetail, ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
 import type { ClickSettleEvidence } from "../engine/executor-actionability.ts";
 import type { ObserveElement } from "../engine/observe.ts";
-import type { HintShapeProblem } from "../engine/hint.ts";
+import { parseHint, type HintShapeProblem } from "../engine/hint.ts";
 import type { AmbiguityView } from "../engine/ambiguity.ts";
+import type { HintMemoryLike } from "../model/hint-memory.ts";
 import type { Ctx } from "./ctx.ts";
 import { errMsg, intIn, nonEmpty, type SessionActOp } from "./session-runtime-contract.ts";
 
@@ -612,6 +613,79 @@ export class RecentResolutions {
       diag: { recently_resolved: { steps_ago: stepsAgo, last_op: hit.op, last_how: hit.how } },
       reasonLine: `；该 hint 曾在 ${stepsAgo} 个动作前命中（op=${hit.op}, how=${hit.how}）——行内容可能已变（展开/刷新），建议重新 observe 后换锚`,
     };
+  }
+}
+
+/**
+ * `--record` 时的**观察侧 hint 候选**（Phase 2 export 的每步 `observe_hints`）：
+ * 动作用的是 hint 闭集，而 `ctx.observe` 的 `hint_candidates` 已被同一个 `hintMatch`
+ * 在本次观察集合上自证过——比作者手抄的字符串更可交付。只读、只在开记录时付一次观察。
+ */
+export async function hintsForRecord(
+  record: string | null | undefined, target: string | undefined, ctx: () => Ctx,
+): Promise<string[]> {
+  if (record === null || record === undefined) return [];
+  if (target === undefined || target.trim() === "") return [];
+  try {
+    const obs = await ctx().observe({ max: 120 });
+    const want = target.trim().toLowerCase();
+    const out: string[] = [];
+    for (const el of obs.elements) {
+      const hs = Array.isArray(el.hint_candidates) ? el.hint_candidates : [];
+      const label = String(el.label ?? "").trim().toLowerCase();
+      const hit = label === want || label.includes(want) || hs.some((h) => h.toLowerCase() === want);
+      if (!hit) continue;
+      for (const h of hs) if (!out.includes(h)) out.push(h);
+      if (out.length >= 6) break;
+    }
+    return out.slice(0, 6);
+  } catch {
+    return []; // 观察失败不阻断动作；轨迹里如实缺这条字段
+  }
+}
+
+/**
+ * 会话面的**人工修复记忆**（`--hint-memory`，缺省关）。
+ *
+ * 只学人/Agent 亲口给出的修复：上一次 act 在某个 target 上失败、下一次 act 在**同一 url**
+ * 上用另一个 target 走通 ⇒ 记 (url 原文, 失败 target) → 走通的 target。同一 target 之后再
+ * 落空时只作**证据**回显（顶层 `remembered_hint` + reason 尾行），**永不自动执行**、永不
+ * 解码成 ref：唯一 ≠ 正确，而会话 act 面本来就不问模型（没有模型成本可省，省的是"同一个
+ * target 上次已修好、这次又要重新 observe 推导"这一笔）。
+ *
+ * 为什么"同一页面"用 url 全等判断，而不是在 open/goto/导航副作用各处挂钩子清零：会话的
+ * 导航事实分散在三处，漏挂一处就是静默错配；"当前 url 与失败时不同 ⇒ 不是同一页面"用
+ * 同一判据覆盖全部三处。代价只在"离开又原样回来"这一种情形上多给一条证据——仍然不执行。
+ */
+export class ActRepairMemory {
+  private readonly mem: HintMemoryLike | null;
+  /** 上一次 act 的失败事实（仅 actOnce 路径；scroll/set_range 的合成目标不进来）。 */
+  private prevFail: { url: string; target: string } | null = null;
+
+  constructor(mem: HintMemoryLike | null) {
+    this.mem = mem;
+  }
+
+  /** 落空/歧义时只读查询：命中 = 一条给人看的修复提示；调用方负责永不据此动作。 */
+  rememberedHint(url: string, target: string): string | null {
+    if (this.mem === null) return null;
+    return this.mem.lookup(this.mem.key(url, target));
+  }
+
+  noteFailure(url: string, target: string): void {
+    this.prevFail = { url, target };
+  }
+
+  /** 成功事实：仅「同一 url + 上一次是另一个 target 的失败」才学；值守卫见下。 */
+  noteSuccess(url: string, target: string): void {
+    const prev = this.prevFail;
+    this.prevFail = null;
+    if (this.mem === null || prev === null) return;
+    if (prev.url !== url || prev.target === target) return;
+    const hint = target.trim();
+    // 裸词不是"更可寻址"的修复（下次仍要逐池推导），超长值进不了 hint 语法。
+    if (hint === "" || hint.length > 200 || parseHint(hint).kind === "bare") return;
+    this.mem.record(this.mem.key(url, prev.target), hint);
   }
 }
 

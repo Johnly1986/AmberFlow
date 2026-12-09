@@ -52,7 +52,7 @@ import { takeHintMatchOthers } from "../engine/rules.ts";
 import { DEFAULT_SETTLE } from "../engine/settle.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormalization } from "../engine/host-envelope.ts";
 
-import { actAmbiguity, actPostProblem, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
+import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
 import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
@@ -92,6 +92,8 @@ export class SessionRuntime {
    * 可能已变，建议重新 observe" 的引导事实。纯内存零页面往返；只影响会话面。
    */
   private readonly recentResolutions = new RecentResolutions();
+  /** 修复记忆（`--hint-memory`，缺省关）：只学人工修复、只作落空证据，永不自动执行。 */
+  private readonly actRepair: ActRepairMemory;
   /** 惰性单驾驶员：驾驶请求才构造；同一会话复用同一个 pilot（driveClose 后不再复用）。 */
   private driver: SessionPilotDriver | null = null;
   private headfulDisplay: HeadfulDisplayHandle | null = null;
@@ -103,6 +105,7 @@ export class SessionRuntime {
     this.hostsNorm = normalizeHostsEnvelope(opts.hosts);
     this.hosts = this.hostsNorm.hosts.length > 0 ? this.hostsNorm.hosts : null;
     this.maxRequestBytes = intIn(opts.maxRequestBytes, 1_024, 16 * 1_048_576) ?? SESSION_DEFAULT_MAX_REQUEST_BYTES;
+    this.actRepair = new ActRepairMemory(opts.hintMemory ?? null);
     this.outDir = opts.outDir && opts.outDir.trim() !== ""
       ? path.resolve(opts.outDir)
       : path.join(amberflowHome(opts.env ?? process.env), "session", this.runId);
@@ -276,32 +279,6 @@ export class SessionRuntime {
     // 先自增再落盘（与手写 act/tab 同一序）：`i` 是记录行唯一序号，混用时不得重复/空洞。
     this.actionCount += 1;
     this.recordAction(row);
-  }
-
-  /**
-   * `--record` 时的**观察侧 hint 候选**（Phase 2 export 的每步 `observe_hints`）：
-   * 动作用的是 hint 闭集，而 `ctx.observe` 的 `hint_candidates` 已被同一个 `hintMatch`
-   * 在本次观察集合上自证过——比作者手抄的字符串更可交付。只读、只在开记录时付一次观察。
-   */
-  private async hintsForRecord(target: string | undefined): Promise<string[]> {
-    if (this.opts.record === null || this.opts.record === undefined) return [];
-    if (target === undefined || target.trim() === "") return [];
-    try {
-      const obs = await this.ctx().observe({ max: 120 });
-      const want = target.trim().toLowerCase();
-      const out: string[] = [];
-      for (const el of obs.elements) {
-        const hs = Array.isArray(el.hint_candidates) ? el.hint_candidates : [];
-        const label = String(el.label ?? "").trim().toLowerCase();
-        const hit = label === want || label.includes(want) || hs.some((h) => h.toLowerCase() === want);
-        if (!hit) continue;
-        for (const h of hs) if (!out.includes(h)) out.push(h);
-        if (out.length >= 6) break;
-      }
-      return out.slice(0, 6);
-    } catch {
-      return []; // 观察失败不阻断动作；轨迹里如实缺这条字段
-    }
   }
 
   /* ---------------------------------------------------------------- 请求处理 */
@@ -599,7 +576,7 @@ export class SessionRuntime {
     const started = Date.now();
     // Phase 2：开记录时先做一次**只读**观察，取"同一个 hintMatch 自证"的候选（export 的每步
     // observe_hints 来源）。没开记录 = 一次也不多付；观察失败/未命中就如实缺字段。
-    const recordHints = await this.hintsForRecord(nonEmpty(targetRaw) ? String(targetRaw) : undefined);
+    const recordHints = await hintsForRecord(this.opts.record, nonEmpty(targetRaw) ? String(targetRaw) : undefined, () => this.ctx());
 
     // ---- scroll：合成目标（document/body/html/window）走 mw.scrollDocument；元素目标走 actOnce
     //      （B2：带 to/by = 容器滚动，不带 = 滚入视口且 changed 实测 moved）；
@@ -697,17 +674,22 @@ export class SessionRuntime {
       ...(recordHints.length > 0 ? { observe_hints: recordHints } : {}),
     });
     if (out.ok !== true) {
+      // 修复记忆的写缓冲：只记本次 actOnce 的失败事实（读/写两侧都在 evidence 模块，
+      // 判定不在这里；config_error 等没走到动作的失败不记账）。
+      this.actRepair.noteFailure(urlOf(page), target);
       return actFailureEvidence(out, {
         page, target, actOp, req, startedAt: started, actionCount: this.actionCount,
         outDir: this.outDir, hosts: this.hosts,
         mw: () => this.mw(), log: (l) => this.log(l),
         recentHint: () => this.recentResolutions.hint(target, this.actionCount),
+        rememberedHint: () => this.actRepair.rememberedHint(urlOf(page), target),
         amb,
       });
     }
     this.log(`act ${actOp} ${JSON.stringify(target)} → ${String(out.how)} changed=${out.changed === true}`);
     // S4：成功解析进 LRU——同 target 后续落空时的"最近命中过"引导事实。
     this.recentResolutions.remember(target, this.actionCount, actOp, String(out.how ?? ""));
+    this.actRepair.noteSuccess(urlOf(page), target);
     // S3：opt-in 的同标签页导航事实探测（缺省不出现 = 零额外等待、键集不变）。
     // 只报事实不判完成——`same_tab_navigation` 不是 done 信号，与 waitFor/signal 不冒充。
     // 成功路径专属：失败现场证据已有自己的归因面，不做这次探测。

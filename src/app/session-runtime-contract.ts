@@ -13,6 +13,7 @@ import type { ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
 import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { RangeValue } from "../engine/range.ts";
 import type { LaunchWindowMode } from "../browser/browser-env.ts";
+import type { HintMemoryLike } from "../model/hint-memory.ts";
 import { signalProblemText, validateSignalSpec } from "../engine/signals.ts";
 import { pilotCallerPolicyProblem } from "./pilot-policy.ts";
 import { expectArrivalProblem } from "./pilot-contract.ts";
@@ -249,6 +250,13 @@ export interface SessionOptions {
   settle?: "off" | null;
   idleTimeoutMs?: number;
   maxRequestBytes?: number;
+  /**
+   * `--hint-memory`（缺省 off = null）：复用 `src/model/hint-memory.ts` 的人工修复记忆。
+   * 会话面只把它当**证据**——落空时回显 `remembered_hint`，永不据此自动执行；记忆本身
+   * 只由"上一次失败、这一次换了 target 走通"的显式事实写入。路径由 CLI 入口决定
+   * （`<amberflowHome>/hint-memory/session.json`），运行时不读 env、不写仓库。
+   */
+  hintMemory?: HintMemoryLike | null;
   verbose?: boolean;
   quiet?: boolean;
   env?: NodeJS.ProcessEnv;

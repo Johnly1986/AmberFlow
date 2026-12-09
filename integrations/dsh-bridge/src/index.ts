@@ -1483,6 +1483,12 @@ function renderSessionResult(value: Record<string, unknown>): string {
     const wideLine = wide === undefined
       ? ''
       : `\nwide-scan: ${String(wide.pool_size ?? '?')} candidate(s) (${withHints} with hints, showing ${wideRows.length} — see wide_scan.candidates)`
+    // 修复记忆提示（引擎 `--hint-memory` 开着且命中才有）——明说"这是提示、没有执行"，
+    // 否则模型会以为动作已经替它试过。
+    const rememberedLine = typeof value.remembered_hint === 'string' && value.remembered_hint !== ''
+      ? `\nremembered: ${JSON.stringify(value.remembered_hint)} worked on this page last time`
+        + ' (a hint, nothing was executed — resend act to run it)'
+      : ''
     // 超时对账（引擎给才有 execution_state 时的一行）：把"未知"明说成未知，避免调用方当成
     // "没执行"而重试破坏性动作。
     const dispatchLine = value.execution_state === 'unknown'
@@ -1511,6 +1517,7 @@ function renderSessionResult(value: Record<string, unknown>): string {
       + shapeLine
       + missLine
       + wideLine
+      + rememberedLine
   }
   /** `matched_others` 的人读形式（歧义停与 advisory 两条渲染共用一份）。 */
   const otherCandidateLabels = (list: unknown[]): string => list.map((raw) => {
