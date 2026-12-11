@@ -34,7 +34,8 @@ import {
 import type { PilotHandoff } from "../src/app/pilot-contract.ts";
 import { detectRecordKind, readRecord } from "../src/app/session-export.ts";
 import type { PilotRuntime } from "../src/app/pilot-runtime.ts";
-import type { AnyPage, BrowserSession } from "../src/engine/executor.ts";
+import { hintMatch } from "../src/engine/rules.ts";
+import type { AnyPage, BrowserMiddleware, BrowserSession } from "../src/engine/executor.ts";
 
 const UNREACHABLE_PROVIDER = "http://127.0.0.1:1";
 const RUN_ID = "verify-session-drive";
@@ -157,7 +158,9 @@ function laneEnv(): NodeJS.ProcessEnv {
 /** 测试侧只读窥视：只断言身份/状态，不改会话面行为（与 close 收口 lane 同一做法）。 */
 interface SessionInternals {
   holder: { session: BrowserSession | null };
+  mwHolder: { current: BrowserMiddleware | null };
   driver: SessionPilotDriver | null;
+  actionCount: number;
 }
 
 type Request = (type: string, args?: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -1923,6 +1926,280 @@ async function scenarioConsecutiveRollovers(env: NodeJS.ProcessEnv, origin: stri
   }
 }
 
+/* ------------------------------------------------------------------ 场景：explore 只读测量 */
+
+/**
+ * `explore`（只读结构测量）的证据面：
+ *   - 一次调用 = 一次测量：不耗步/动作、不写 `--record`、不落证据文件、不置驾驶状态；
+ *   - 池口径与 drive 首轮**同一个池**（`pilot-pool` 的 settle/空池重抽语义）；
+ *   - 候选行的 hints 在同一池上经同一个 `hintMatch` 自证唯一（行级地址的唯一来源）；
+ *   - 去重判据 = 同 face + 同有序池签名 + 同可见计数（同一页第二次 = repeat）；
+ *   - 未决交接存在时照常可用且**不退休交接**；账号墙只报路线事实（不建 consult、不停驶）；
+ *   - 声明的结束态信号只作事实回显（不设码、不裁决完成）。
+ */
+async function scenarioExplore(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-explore-"));
+  const recordPath = path.join(outDir, "actions.jsonl");
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl,
+    hosts: [new URL(origin).hostname],
+    outDir,
+    record: recordPath,
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, sink, "verify-session-drive-explore");
+  let closed = false;
+  // `--record` 是异步追加流：基线必须等它落盘稳定，否则「explore 没写」会被误判成写入了
+  // （buffer 在 explore 期间才 flush）。
+  const recordBytes = async (): Promise<number> => (await settledTrace(recordPath)).length;
+  const evidenceFiles = (): string[] => fs.readdirSync(outDir).sort();
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const internals = rt as unknown as SessionInternals;
+    const page = (): AnyPage => {
+      const session = internals.holder.session;
+      assert.ok(session !== null, "explore: host browser session exists");
+      return session!.page;
+    };
+
+    // ---- 正常页：候选行/界/suggested/池读数 ----
+    const actionsBefore = internals.actionCount;
+    const recordBefore = await recordBytes();
+    const filesBefore = evidenceFiles();
+    const explored = await request("explore", { goal: "continue to detail" });
+    assert.equal(explored["ok"], true, `explore must succeed: ${JSON.stringify(explored).slice(0, 300)}`);
+    assert.equal(explored["url"], homeUrl);
+    assert.equal(explored["page_route"], "on-route");
+    // 契约面：不是驾驶回执、不是停驶回执。
+    for (const key of ["stop_code", "handoff", "handoff_open", "steps", "actions", "verified", "next_handoff"]) {
+      assert.equal(key in explored, false, `explore must not carry ${key}`);
+    }
+    assert.equal(internals.actionCount, actionsBefore, "explore performs zero actions");
+    assert.equal(await recordBytes(), recordBefore, "explore writes no --record lines");
+    assert.deepEqual(evidenceFiles(), filesBefore, "explore writes no evidence files");
+    const pool = explored["pool"] as Record<string, unknown>;
+    assert.equal(pool["size"], explored["candidates_total"], "candidates_total equals the pool size");
+    assert.ok(Number(pool["size"]) > 0, "the home fixture has controls in the pool");
+    assert.equal(typeof pool["visible_interactive"], "number");
+    assert.equal(typeof pool["out_of_window_total"], "number");
+    assert.equal(typeof pool["dedup_dropped"], "number");
+    const rows = explored["candidates"] as Array<Record<string, unknown>>;
+    assert.ok(rows.length <= 12 && rows.length === Number(pool["size"]), "rows are pool-ordered and capped at 12");
+    assert.equal(explored["truncated"], false);
+    const routes = new Set(["on-route", "off-site", "account-wall", "unknown"]);
+    // 行级地址的证据：同一页再抽一次同一个池（静态夹具 = 同池），逐条 hint 用同一个
+    // `hintMatch` 验证「恰好命中该行」。这是"照抄 hint 就能点中"的机器可检版本。
+    const { elems: verifyPool } = await internals.mwHolder.current!._extractPoolSettled(page(), "bucketed");
+    for (const row of rows) {
+      assert.ok(String(row["ref"]).length <= 24, "ref is bounded");
+      assert.ok(String(row["tag"]).length <= 16, "tag is bounded");
+      assert.ok(row["label"] === undefined || String(row["label"]).length <= 40, "label is bounded");
+      assert.ok(row["href"] === undefined || String(row["href"]).length <= 160, "href is bounded");
+      assert.ok(routes.has(String(row["route_class"])), "route_class is a closed-set value");
+      const hints = row["hints"] as string[];
+      assert.ok(Array.isArray(hints) && hints.length <= 2, "hints are capped at 2");
+      for (const h of hints) assert.ok(h.length <= 200, "each hint is bounded");
+      for (const h of hints) assert.equal(hintMatch(h, verifyPool), row["ref"],
+        `hint ${JSON.stringify(h)} must self-certify to ${String(row["ref"])} on the same pool`);
+    }
+    const suggested = explored["suggested"] as Record<string, unknown> | null;
+    if (suggested !== null) {
+      assert.equal(suggested["via"], "rule");
+      assert.ok((suggested["hints"] as string[]).length <= 2);
+      assert.ok(rows.some((row) => row["ref"] === suggested["ref"]), "the suggested ref is a pool ref (the reconciliation anchor)");
+    }
+    const next = explored["next"] as string[];
+    assert.ok(Array.isArray(next) && next.length >= 1 && next.length <= 3, "next is bounded to 3 lines");
+    for (const line of next) assert.ok(line.length <= 300, "each next line is bounded");
+
+    // ---- 去重：同一页同一池 = repeat（判据不是 URL 相等）----
+    const again = await request("explore", { goal: "continue to detail" });
+    assert.equal(again["repeat"], true, "the second identical measurement is flagged as a repeat");
+    assert.equal(again["digest"], explored["digest"], "the digest is stable across identical measurement");
+    assert.match(String(explored["digest"]), /^[0-9a-f]{16}$/, "digest is 16 hex chars");
+    assert.ok((again["next"] as string[])[0]!.includes("未变"), "the repeat line is the first next entry");
+
+    // ---- 池口径与 drive 首轮同源：同一夹具同一个池大小 ----
+    const drive = await request("drive", {
+      goal: "zerblonix frobnicate", driver: "agent", expect_url: "/home.html",
+      // 声明一个此刻不成立的信号：首轮仍按 agent 驾驶停等点名（成立会直接走正因收尾）。
+      final_signal: { url_contains: "/never-holds.html" },
+    });
+    assert.equal(drive["ok"], true);
+    assert.equal(drive["status"], "await_pick");
+    const driverRt = (internals.driver as unknown as { rt: { lastPool: Record<string, unknown>; stepCount: number } }).rt;
+    const drivePoolSize = Object.keys(driverRt.lastPool).length;
+    const afterDriveExplore = await request("explore", { goal: "continue to detail" });
+    assert.equal((afterDriveExplore["pool"] as Record<string, unknown>)["size"], drivePoolSize,
+      "explore.pool.size equals the drive first-round pool size (same pool source)");
+    assert.equal(afterDriveExplore["final_signal_held"], false,
+      "the declared end-state signal is echoed as a fact when it does not hold");
+    assert.equal("stop_code" in afterDriveExplore, false, "final_signal_held is a fact, not a stop code");
+    const stepsBefore = Number((await request("driveStatus"))["steps"]);
+    await request("explore");
+    assert.equal(Number((await request("driveStatus"))["steps"]), stepsBefore, "explore consumes zero steps");
+
+    // ---- 未决交接：explore 照常可用且不退休它 ----
+    const drifted = await request("driveCommand", { cmd: "redirect", url: `${origin}/detail.html` });
+    assert.equal(drifted["status"], "handoff", "redirect off the declared expect_url opens a handoff");
+    assert.equal(drifted["stop_code"], "off_task_page");
+    const duringHandoff = await request("explore");
+    assert.equal(duringHandoff["ok"], true, "explore works while a handoff is open");
+    assert.equal(duringHandoff["url"], `${origin}/detail.html`);
+    assert.equal(duringHandoff["final_signal_held"], false, "the declared signal still does not hold");
+    const status = await request("driveStatus");
+    assert.equal(status["status"], "handoff", "explore does not retire the open handoff");
+    assert.equal((status["handoff_open"] as Record<string, unknown>)["stop_code"], "off_task_page");
+    assert.equal("consult" in status, false, "explore opens no consult");
+
+    // ---- 声明信号成立 = 只报事实：新段声明一个此刻成立的信号，explore 回 true 但不裁决完成 ----
+    const finalized = await request("drive", {
+      goal: "finish on the detail page", final_signal: { url_contains: "/detail.html" },
+    });
+    assert.equal(finalized["ok"], true);
+    assert.equal(finalized["status"], "done", "a signal already true ends the segment without an action");
+    assert.equal(finalized["stop_code"], "final_signal_held", "completion is a signal, and it is the pilot's verdict");
+    const held = await request("explore");
+    assert.equal(held["final_signal_held"], true, "explore echoes the declared signal's current truth");
+    for (const key of ["stop_code", "verified", "handoff", "handoff_open"]) {
+      assert.equal(key in held, false, `explore never carries ${key} (it does not judge completion)`);
+    }
+    assert.ok((held["next"] as string[]).some((line) => line.includes("finish")),
+      "next points at the verification path (drive_command finish / *_run)");
+    closed = true;
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9300, type: "close" })), true);
+    assert.equal(internals.holder.session, null);
+  } finally {
+    if (!closed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+
+  // ---- 账号墙：只报路线事实（wall），不建 consult、不停驶 ----
+  const wallOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-explore-wall-"));
+  const wallResponses: Array<Record<string, unknown>> = [];
+  const wallRt = new SessionRuntime({
+    url: `${origin}/login.html`,
+    hosts: [new URL(origin).hostname],
+    outDir: wallOutDir,
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, { respond: (o) => { wallResponses.push(o); }, log: () => {} }, "verify-session-drive-explore-wall");
+  let wallClosed = false;
+  try {
+    await wallRt.start();
+    const request = makeClient(wallRt, wallResponses);
+    const wall = await request("explore");
+    assert.equal(wall["ok"], true);
+    assert.equal(wall["page_route"], "account-wall");
+    const face = wall["wall"] as Record<string, unknown>;
+    assert.equal(face["host"], new URL(origin).hostname);
+    assert.equal(face["path"], "/login.html");
+    assert.equal("consult" in wall, false, "an account wall is a route fact, not a consult");
+    assert.equal("stop_code" in wall, false, "explore never opens a handoff");
+    // 会话仍然可用：同一 page 上的 observe 照常（wall 不改变任何状态）。
+    assert.equal((await request("observe", { max: 5 }))["ok"], true);
+    wallClosed = true;
+    assert.equal(await wallRt.handleLine(JSON.stringify({ id: 9400, type: "close" })), true);
+  } finally {
+    if (!wallClosed) {
+      try { await wallRt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+
+  // ---- 池为 0 不是失败：ok:true + pool.size:0 ----
+  const emptyOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-explore-empty-"));
+  const emptyResponses: Array<Record<string, unknown>> = [];
+  const emptyRt = new SessionRuntime({
+    url: `${origin}/empty.html`,
+    hosts: [new URL(origin).hostname],
+    outDir: emptyOutDir,
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, { respond: (o) => { emptyResponses.push(o); }, log: () => {} }, "verify-session-drive-explore-empty");
+  let emptyClosed = false;
+  try {
+    await emptyRt.start();
+    const request = makeClient(emptyRt, emptyResponses);
+    const empty = await request("explore");
+    assert.equal(empty["ok"], true, "an empty pool is a measurement, not a failure");
+    assert.equal((empty["pool"] as Record<string, unknown>)["size"], 0);
+    assert.deepEqual(empty["candidates"], []);
+    assert.equal(empty["candidates_total"], 0);
+    assert.equal(empty["truncated"], false);
+    assert.equal(empty["suggested"], null, "no candidates = no deterministic pick to predict");
+    emptyClosed = true;
+    assert.equal(await emptyRt.handleLine(JSON.stringify({ id: 9500, type: "close" })), true);
+  } finally {
+    if (!emptyClosed) {
+      try { await emptyRt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/** `explore` 的失败面与校验面：坏参数零浏览器成本；信封/导航失败复用既有引擎码。 */
+async function scenarioExploreFailures(env: NodeJS.ProcessEnv): Promise<void> {
+  // 坏参数（多给一个只读测量不接受的参数 / goal 为空串）都在取页之前拒绝。
+  const responses: Array<Record<string, unknown>> = [];
+  const rt = new SessionRuntime({
+    hosts: ["example.test"],
+    outDir: fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-explore-bad-")),
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, { respond: (o) => { responses.push(o); }, log: () => {} }, "verify-session-drive-explore-bad");
+  try {
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9600, type: "explore", max: 5 })), false);
+    const extra = responses.find((r) => r["id"] === 9600)!;
+    assert.equal(extra["code"], "config_error");
+    assert.ok(String(extra["reason"]).includes("goal"), "the reason names the only accepted parameter");
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9601, type: "explore", goal: "   " })), false);
+    assert.equal(responses.find((r) => r["id"] === 9601)!["code"], "config_error");
+    assert.equal((rt as unknown as SessionInternals).holder.session, null,
+      "a bad explore never starts the browser (validation precedes the lazy session)");
+  } finally {
+    try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+  }
+}
+
+/**
+ * 静态只读扫描（第二道保证：类型面之外再加一道源码面）。
+ *
+ * 扫的是**标识符**而不是语义：`actOnce`/`scrollDocument`/`scrollIntoView`/`.click(`/`.fill(`/
+ * `.type(`/`.press(`/`.goto(`/`page.evaluate(` 任一出现在 `session-explore.ts` 即红。带负向
+ * 自测：往临时副本塞一条 `.click(` 必须被判红，否则守卫本身就是空转。
+ */
+async function scenarioExploreStaticScan(): Promise<void> {
+  const file = path.resolve(import.meta.dirname, "..", "src", "app", "session-explore.ts");
+  const source = fs.readFileSync(file, "utf8");
+  const forbidden = /actOnce|scrollDocument|scrollIntoView|\.click\(|\.fill\(|\.type\(|\.press\(|\.goto\(|page\.evaluate\(/;
+  // 扫的是**代码标识符**：注释行（`/** … */` 续行以 `*` 开头、`//` 行）不算——否则"文档里写明
+  // 为什么没有动作能力"会被当成动作能力本身。
+  const hits = source.split("\n")
+    .map((line, index) => ({ line: index + 1, text: line.trim() }))
+    .filter((row) => row.text !== "" && !row.text.startsWith("*") && !row.text.startsWith("//") && !row.text.startsWith("/*"))
+    .filter((row) => forbidden.test(row.text));
+  assert.deepEqual(hits, [], `session-explore.ts must stay read-only (forbidden action identifiers): ${JSON.stringify(hits)}`);
+  // 零模型票：探索段不 import 任何决策 provider / 投票适配器。
+  assert.equal(/decision-provider|pilot-vote|pilot-ask-adapter/.test(source), false,
+    "explore must not import a decision provider (zero model votes)");
+  const tmp = path.join(os.tmpdir(), `af-explore-scan-${String(process.pid)}.ts`);
+  fs.writeFileSync(tmp, `${source}\nconst injected = (page: { click: () => void }) => page.click();\n`, "utf8");
+  try {
+    const injected = fs.readFileSync(tmp, "utf8");
+    assert.ok(forbidden.test(injected), "negative self-test: an injected .click( must be flagged");
+  } finally {
+    fs.unlinkSync(tmp);
+  }
+}
+
 /* ------------------------------------------------------------------ main */
 
 /**
@@ -1966,7 +2243,16 @@ async function scenarioHeadfulDisplayFallback(): Promise<void> {
     assert.ok(h !== null, "有 Xvfb 时补屏");
     assert.equal(process.env.DISPLAY, h.display, "DISPLAY 已指向虚拟屏");
     const n = h.display.slice(1);
-    assert.ok(fs.existsSync(`/tmp/.X11-unix/X${n}`), "X socket 就绪");
+    // 就绪判据是 lock 里的 PID（`headful-display` 的口径）；socket 由 Xvfb 随后创建，
+    // 高负载下与 lock 之间有一个可观测的时间窗——断言按其上限等，而不是抢那一瞬。
+    const socketReady = async (): Promise<boolean> => {
+      for (let i = 0; i < 40; i += 1) {
+        if (fs.existsSync(`/tmp/.X11-unix/X${n}`)) return true;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return fs.existsSync(`/tmp/.X11-unix/X${n}`);
+    };
+    assert.ok(await socketReady(), "X socket 就绪");
     assert.equal(lockPidOf(n), h.pid, "就绪判据归属：lock 的 PID 就是本次 spawn 的 Xvfb");
 
     // 复用：第二个持有者不新起进程；先关第一个，屏与第二个句柄都还活着。
@@ -2035,11 +2321,14 @@ async function main(): Promise<number> {
     await scenarioConsecutiveRollovers(env, server.origin);
     await scenarioSegmentCap(env, server.origin);
     await scenarioRunTerminals(env, server.origin);
+    await scenarioExplore(env, server.origin);
+    await scenarioExploreFailures(env);
+    await scenarioExploreStaticScan();
     await scenarioHeadfulDisplayFallback();
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）二十四场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）+ explore 只读测量（零动作/零步/零记录/同池/去重/登录墙/交接不退休 + 源码静态扫描与负向自测）二十七场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

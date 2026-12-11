@@ -65,6 +65,7 @@ import { projectFrameExclusions, projectHandoff, projectStarted } from "../src/a
 import {
   FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, topLocatorFacts, topPicksOf, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
+import { ROUTE_CLASSES as ENGINE_ROUTE_CLASSES } from "../src/app/pilot-route.ts";
 import { PILOT_ABSTAIN_REASONS, PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts, type PilotHandoff } from "../src/app/pilot-contract.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -589,6 +590,14 @@ function checkEvidenceCaps(): string[] {
   if (ambiguity.labelMaxChars !== ENGINE_AMBIGUITY_LABEL_MAX) problems.push("evidence ambiguity.labelMaxChars 与引擎 AMBIGUITY_LABEL_MAX 不等");
   if (ambiguity.frameOriginEngineMaxChars !== ENGINE_AMBIGUITY_ORIGIN_MAX) problems.push("evidence ambiguity.frameOriginEngineMaxChars 与引擎 AMBIGUITY_ORIGIN_MAX 不等");
   if (ambiguity.frameOriginMaxChars >= ambiguity.frameOriginEngineMaxChars) problems.push("evidence ambiguity.frameOriginMaxChars 必须窄于引擎界（两层界不同的现状）");
+  // explore 的行界与既有候选行块**复用同一批数值**（label 40 / hint 200）：另造数值 = 同一批行
+  // 在不同面被截成不同长度，模型会照抄一个在别处不成立的串。
+  const explore = SESSION_EVIDENCE_CAP_TABLE.explore;
+  if (explore.labelMaxChars !== ambiguity.labelMaxChars) problems.push("evidence explore.labelMaxChars 与 ambiguity.labelMaxChars 不等（候选行 label 必须同一界）");
+  if (explore.hintMaxChars !== SESSION_EVIDENCE_CAP_TABLE.wide.hintMaxChars) problems.push("evidence explore.hintMaxChars 与 wide.hintMaxChars 不等（hint 必须同一界）");
+  if (!sameArray(explore.routeClasses, ENGINE_ROUTE_CLASSES)) {
+    problems.push("evidence explore.routeClasses 与 pilot-route 的 ROUTE_CLASSES 不等（候选级路线闭集漂移）");
+  }
   for (const [name, block] of Object.entries(SESSION_EVIDENCE_CAP_TABLE)) {
     if ((block as { fields: readonly string[] }).fields.length === 0) problems.push(`evidence ${name}.fields 白名单为空`);
   }
@@ -618,6 +627,7 @@ const EVIDENCE_PROJECTIONS = [
   ["readiness", "readinessEvidence"],
   ["environment", "environmentEvidence"],
   ["attention", "attentionEvidence"],
+  ["explore", "exploreEvidence"],
 ] as const;
 
 /** `private <name>(…)` 的方法体（花括号配对；签名里没有对象字面量）。 */

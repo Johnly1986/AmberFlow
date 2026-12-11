@@ -1112,23 +1112,24 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'Drive first — the product default: after `open`, call `drive` with a one-line goal. The pilot '
-        + 'picks each step and returns `done`/`handoff` with ledger + evidence; a new goal after `done` '
-        + 'starts the next segment on the same page. Keep this even when you already know the next step: '
-        + 'name it only through `drive_command{cmd:"resume",hint}` after a handoff. `observe`/`act` are '
-        + 'the handoff fallback — the other case is an unavailable decision source (`amberflow_status` '
-        + 'reports it). A segment may be one small step (narrow goal + `final_signal`). If a site hides '
-        + 'content from headless (login walls, limited views), `open{headful:true}` gets a real window '
-        + '(auto-Xvfb when the host has no DISPLAY). `*_run` is completion truth; this tool never judges it.',
+      'Drive first — the product default. After `open`, call `drive` with a one-line goal: the engine '
+        + 'runs the whole step loop (pick → act → verify) inside your single call, so one round-trip and '
+        + 'one bounded receipt cover a segment instead of one per step. Page structure unknown? Call '
+        + '`explore` first: one read-only call, zero actions, zero model calls — it returns actionable rows '
+        + 'with self-certified `hint_candidates`, route class (on-route / account-wall / off-site), pool size '
+        + 'and what the window truncated, and a deterministic suggested entry; then `drive` on the same page. '
+        + '`observe`/`act` stay the handoff fallback (or when the decision source is down); `read`/`extract` '
+        + 'fetch data anytime. `*_run` is completion truth; drive never judges it.',
     parameters: {
       op: {
         type: 'string', required: true,
         enum: BRIDGE_SESSION_OPS,
         description: 'open creates the session — with `goal` it opens and immediately starts `drive` '
           + '(the result carries a `drive` block); otherwise the next call is `drive` with a one-line '
-          + 'goal (product default). `drive_command` steers a stopped drive; `observe`/`act` are the '
-          + 'handoff fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/`signal`/`wait_for`/'
-          + '`snapshot`/`close`/`list` as named.',
+          + 'goal (product default). `explore` is a read-only structural measurement (zero actions, zero '
+          + 'model calls) when the page structure is unknown; `drive_command` steers a stopped drive; '
+          + '`observe`/`act` are the handoff fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/'
+          + '`signal`/`wait_for`/`snapshot`/`close`/`list` as named.',
       },
       session_id: { type: 'string', description: 'Session id returned by `open`; required for every op except `open` and `list`.' },
       url: {
@@ -1299,7 +1300,8 @@ export function apply(ctx: Context, config: Config): void {
         description: 'open: optional one-line goal — opens the session and immediately starts `drive` '
           + '(the result carries a `drive` block). drive: one-line goal — what to accomplish on the '
           + 'current page; omit it to reuse the active segment, or to get `handoff_open` (open handoff, '
-          + 'no goal) / `drive_terminal` (finished segment, no goal).',
+          + 'no goal) / `drive_terminal` (finished segment, no goal). explore: optional one-line goal — '
+          + 'the deterministic rule entry is predicted against it (omit = no prediction).',
       },
       final_signal: {
         type: 'object', additionalProperties: true,
@@ -1639,6 +1641,50 @@ export function renderSessionResult(value: Record<string, unknown>): string {
           ? `\n… +${more} more (${String(total)} total${omitted === undefined ? '' : `, ${String(omitted)} omitted`})`
             + `\nnext: selector="<css>" 收窄 · max=<n≤${ELEMENT_MAX}> 放宽 · snapshot → pool-<n>.json（全量元素）`
           : '')
+        + renderSessionEvidence(value)
+        + nextLine
+    }
+    case 'explore': {
+      // 只读测量的文本面（结构化 value 只是同一批事实的载体）：候选行必须把 **hints** 摆出来
+      // ——那是唯一可照抄的地址；`ref` 只是对账锚。行数由桥投影有界，这里不再截断。
+      const pool = typeof value.pool === 'object' && value.pool !== null ? value.pool as Record<string, unknown> : {}
+      const rows = Array.isArray(value.candidates) ? value.candidates : []
+      const total = typeof value.candidates_total === 'number' ? value.candidates_total : rows.length
+      const more = total - rows.length
+      const lines = rows.map((raw) => {
+        const row = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
+        const hints = Array.isArray(row.hints) ? row.hints.filter((h): h is string => typeof h === 'string') : []
+        const label = typeof row.label === 'string' && row.label !== '' ? ` "${row.label}"` : ''
+        const route = typeof row.route_class === 'string' ? ` [${row.route_class}]` : ''
+        return `\n  ${String(row.ref ?? '?')} ${String(row.tag ?? '')}${route}${label}`
+          + (hints.length === 0 ? '  (no self-certified hint — not directly addressable)' : `  hint: ${hints.join(' | ')}`)
+      }).join('')
+      const wall = typeof value.wall === 'object' && value.wall !== null ? value.wall as Record<string, unknown> : undefined
+      const suggested = typeof value.suggested === 'object' && value.suggested !== null
+        ? value.suggested as Record<string, unknown> : undefined
+      const suggestedHints = suggested !== undefined && Array.isArray(suggested.hints)
+        ? suggested.hints.filter((h): h is string => typeof h === 'string') : []
+      const next = Array.isArray(value.next) ? value.next.filter((n): n is string => typeof n === 'string') : []
+      return `${tag}: ${String(value.url ?? '')} [${String(value.page_route ?? '?')}]`
+        + (wall === undefined ? ''
+          : `\nwall: ${String(wall.host ?? '')}${String(wall.path ?? '')} — account wall: drive may ask through consult,`
+            + ' or declare allow_login_wall; explore never acts')
+        + `\npool: ${String(pool.size ?? '?')} row(s), ${String(pool.visible_interactive ?? '?')} visible interactive,`
+        + ` ${String(pool.out_of_window_total ?? '?')} out of window, ${String(pool.dedup_dropped ?? '?')} deduped`
+        + (more > 0 ? ` (+${String(more)} not shown)` : '')
+        + lines
+        + (suggested === undefined
+          ? '\nsuggested: none (the deterministic rule entry predicted nothing)'
+          : `\nsuggested: ${String(suggested.ref ?? '')} (via rule)` + (suggestedHints.length === 0
+            ? ' — no self-certified hint on that row (not directly executable)'
+            : `  hint: ${suggestedHints.join(' | ')}`))
+        + (value.repeat === true ? '\nrepeat: page and pool unchanged since the last explore' : '')
+        + (typeof value.final_signal_held === 'boolean'
+          ? `\nfinal signal held: ${String(value.final_signal_held)}`
+            + (value.final_signal_held === true
+              ? ' — verify with drive_command{cmd:"finish",signal} or *_run (explore never judges completion)' : '')
+          : '')
+        + next.map((line) => `\nnext: ${line}`).join('')
         + renderSessionEvidence(value)
         + nextLine
     }

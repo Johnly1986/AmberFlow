@@ -51,6 +51,9 @@ import {
   BRIDGE_EVIDENCE_ENVIRONMENT_CAPS,
   BRIDGE_EVIDENCE_ATTENTION_KINDS,
   BRIDGE_EVIDENCE_ATTENTION_CAPS,
+  BRIDGE_EVIDENCE_EXPLORE_CAPS,
+  BRIDGE_EVIDENCE_EXPLORE_PAGEROUTES,
+  BRIDGE_EVIDENCE_EXPLORE_ROUTECLASSES,
   BRIDGE_HANDOFF_CAPS,
 } from './session-contract.generated.ts'
 
@@ -409,12 +412,13 @@ export function sessionGoneMessage(id: string, deadReason?: string): string {
 }
 
 /**
- * 主驾优先（产品默认）的路径提醒：会话尚未 `drive` 过时，open/goto/observe/act 的回执各带同一行
- * `next:`；一次 `drive`（完成或停在交接）即置位消失。只提示、不拒绝手工——`observe`/`act` 在
- * 交接后与决策源不可用时仍是正确路径；`read`/`extract` 与驾驶并存，不是二选一。
+ * 主驾优先（产品默认）的路径提醒：会话尚未 `drive` 过时，open/goto/observe/act/explore 的回执各带同一行
+ * `next:`；一次 `drive`（完成或停在交接）即置位消失。只提示、不拒绝手工——`observe`/`act` 在交接后与
+ * 决策源不可用时仍是正确路径；页面结构未知时 `explore` 先做一次只读测量（零动作、零模型票）。
  */
-const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product default walkthrough; '
-  + '`observe`/`act` are the handoff fallback (or when the decision source is unavailable); '
+const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product default — the engine steps inside one call. '
+  + 'Page structure unknown? `op:"explore"` returns rows + self-certified hints + a suggested entry, read-only, '
+  + 'zero model calls. `observe`/`act` are the handoff fallback (or when the decision source is unavailable); '
   + '`read`/`extract` stay available either way.'
 
 export class SessionManager {
@@ -599,6 +603,7 @@ export class SessionManager {
       switch (op) {
         case 'goto': return this.withDriveNext(state, await this.gotoOp(state, args))
         case 'observe': return this.withDriveNext(state, await this.observe(state, args))
+        case 'explore': return this.withDriveNext(state, await this.exploreOp(state, args))
         case 'act': return this.withDriveNext(state, await this.act(state, args))
         case 'read': return await this.read(state, args)
         case 'extract': return await this.extract(state, args)
@@ -1199,6 +1204,31 @@ export class SessionManager {
       tree_chars: tree.chars,
       tree_bytes: tree.bytes,
       ...(tree.truncated ? { tree_truncated: true } : {}),
+    }
+  }
+
+  /**
+   * `explore`：只读结构测量（页面结构未知时的第一步）。
+   *
+   * 桥只做两件事：把可选的 goal 原样传下去、把引擎的证据块有界投影上来。不重新抽池、不重算
+   * 建议、不置 `driveStarted`（所以它会像 observe 一样带 `next:` 提醒）、不产生交接/consult。
+   * 失败走既有 `engineFailure`（host_not_allowed / unreachable / config_error 都是引擎码）。
+   */
+  private async exploreOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
+    if (args.goal !== undefined && (typeof args.goal !== 'string' || args.goal.trim() === '')) {
+      throw new SessionToolError('config_error', 'explore.goal must be a non-empty string when present')
+    }
+    const response = await this.request(state, {
+      type: BRIDGE_OP_ENGINE_TYPE.explore,
+      ...(nonEmpty(args.goal) ? { goal: args.goal } : {}),
+    })
+    if (response['ok'] !== true) return this.engineFailure(response, 'explore')
+    if (typeof response['url'] === 'string' && response['url'] !== '') state.url = response['url']
+    return {
+      ok: true,
+      op: 'explore',
+      session_id: state.id,
+      ...(this.exploreEvidence(response) ?? {}),
     }
   }
 
@@ -2634,6 +2664,99 @@ export class SessionManager {
     const out: Record<string, unknown> = {}
     out['kind'] = kind
     out['frame_failures'] = rows
+    return out
+  }
+
+  /**
+   * `explore` 证据块的有界透传（白名单与 cap 的唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.explore`
+   * 的生成物）。
+   *
+   * 三个不许：不重算建议（`next`/`suggested` 原样过界）、不发明行（引擎没给 `hints` 就空数组，
+   * 绝不从 label 拼一个"像地址"的串）、不补键（引擎缺字段 = 桥缺键）。`ref` 只是与池/suggested
+   * 对账的锚（address:false）；可执行的只有 `hints`。
+   */
+  private exploreEvidence(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const out: Record<string, unknown> = {}
+    if (typeof raw['url'] === 'string') out['url'] = clip(raw['url'], BRIDGE_EVIDENCE_EXPLORE_CAPS.urlMaxChars)
+    const pageRoute = raw['page_route']
+    if ((BRIDGE_EVIDENCE_EXPLORE_PAGEROUTES as readonly unknown[]).includes(pageRoute)) out['page_route'] = pageRoute
+    const wall = raw['wall']
+    if (isObj(wall)) {
+      out['wall'] = {
+        host: clip(typeof wall['host'] === 'string' ? wall['host'] : '', BRIDGE_EVIDENCE_EXPLORE_CAPS.wallHostMaxChars),
+        path: clip(typeof wall['path'] === 'string' ? wall['path'] : '', BRIDGE_EVIDENCE_EXPLORE_CAPS.wallPathMaxChars),
+      }
+    }
+    const pool = raw['pool']
+    if (isObj(pool)) {
+      const count = (value: unknown): number => (Number.isFinite(Number(value)) ? Math.max(0, Math.round(Number(value))) : 0)
+      out['pool'] = {
+        size: count(pool['size']),
+        visible_interactive: count(pool['visible_interactive']),
+        out_of_window_total: count(pool['out_of_window_total']),
+        dedup_dropped: count(pool['dedup_dropped']),
+      }
+    }
+    const rows: Array<Record<string, unknown>> = []
+    for (const item of Array.isArray(raw['candidates']) ? raw['candidates'] : []) {
+      if (rows.length >= BRIDGE_EVIDENCE_EXPLORE_CAPS.candidatesMaxItems) break
+      if (!isObj(item)) continue
+      const hints = (Array.isArray(item['hints']) ? item['hints'] : [])
+        .filter((hint): hint is string => typeof hint === 'string' && hint !== '')
+        .slice(0, BRIDGE_EVIDENCE_EXPLORE_CAPS.hintsPerCandidate)
+        .map((hint) => clip(hint, BRIDGE_EVIDENCE_EXPLORE_CAPS.hintMaxChars))
+      const route = item['route_class']
+      rows.push({
+        ref: clip(typeof item['ref'] === 'string' ? item['ref'] : '', BRIDGE_EVIDENCE_EXPLORE_CAPS.refMaxChars),
+        tag: clip(typeof item['tag'] === 'string' ? item['tag'] : '', BRIDGE_EVIDENCE_EXPLORE_CAPS.tagMaxChars),
+        ...(typeof item['label'] === 'string' && item['label'] !== ''
+          ? { label: clip(item['label'], BRIDGE_EVIDENCE_EXPLORE_CAPS.labelMaxChars) } : {}),
+        ...(typeof item['role'] === 'string' && item['role'] !== ''
+          ? { role: clip(item['role'], BRIDGE_EVIDENCE_EXPLORE_CAPS.roleMaxChars) } : {}),
+        ...(typeof item['href'] === 'string' && item['href'] !== ''
+          ? { href: clip(item['href'], BRIDGE_EVIDENCE_EXPLORE_CAPS.hrefMaxChars) } : {}),
+        ...((BRIDGE_EVIDENCE_EXPLORE_ROUTECLASSES as readonly unknown[]).includes(route)
+          ? { route_class: route } : {}),
+        hints,
+      })
+    }
+    out['candidates'] = rows
+    const total = Number(raw['candidates_total'])
+    if (Number.isFinite(total)) out['candidates_total'] = Math.max(0, Math.round(total))
+    if (typeof raw['truncated'] === 'boolean') out['truncated'] = raw['truncated']
+    const suggested = raw['suggested']
+    if (suggested === null) out['suggested'] = null
+    else if (isObj(suggested) && typeof suggested['ref'] === 'string') {
+      out['suggested'] = {
+        ref: clip(String(suggested['ref']), BRIDGE_EVIDENCE_EXPLORE_CAPS.refMaxChars),
+        hints: (Array.isArray(suggested['hints']) ? suggested['hints'] : [])
+          .filter((hint): hint is string => typeof hint === 'string' && hint !== '')
+          .slice(0, BRIDGE_EVIDENCE_EXPLORE_CAPS.hintsPerCandidate)
+          .map((hint) => clip(hint, BRIDGE_EVIDENCE_EXPLORE_CAPS.hintMaxChars)),
+        ...(suggested['via'] === 'rule' ? { via: 'rule' as const } : {}),
+      }
+    }
+    const frames = (Array.isArray(raw['frames_excluded']) ? raw['frames_excluded'] : [])
+      .filter(isObj)
+      .slice(0, BRIDGE_EVIDENCE_EXPLORE_CAPS.framesExcludedMaxItems)
+      .map((frame) => ({
+        origin: clip(typeof frame['origin'] === 'string' ? frame['origin'] : '',
+          BRIDGE_EVIDENCE_EXPLORE_CAPS.frameExcludedOriginMaxChars),
+        index: Number.isFinite(Number(frame['index'])) ? Math.max(0, Math.round(Number(frame['index']))) : 0,
+      }))
+    if (frames.length > 0) out['frames_excluded'] = frames
+    if (typeof raw['final_signal_held'] === 'boolean') out['final_signal_held'] = raw['final_signal_held']
+    if (typeof raw['repeat'] === 'boolean') out['repeat'] = raw['repeat']
+    if (typeof raw['digest'] === 'string') out['digest'] = clip(raw['digest'], BRIDGE_EVIDENCE_EXPLORE_CAPS.digestMaxChars)
+    if (Array.isArray(raw['next'])) {
+      out['next'] = raw['next']
+        .filter((line): line is string => typeof line === 'string' && line !== '')
+        .slice(0, BRIDGE_EVIDENCE_EXPLORE_CAPS.nextMaxItems)
+        .map((line) => clip(line, BRIDGE_EVIDENCE_EXPLORE_CAPS.nextMaxChars))
+    }
+    const attention = this.attentionEvidence(raw['attention'])
+    if (attention !== undefined) out['attention'] = attention
     return out
   }
 

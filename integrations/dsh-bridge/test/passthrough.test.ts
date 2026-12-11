@@ -509,6 +509,137 @@ test('主驾默认：drive 之前 open/observe/act 各带 next 提醒，首次 d
   })
 })
 
+test('explore：只读测量回执有界、自报截断，且不置 driveStarted', async () => {
+  const long = 'y'.repeat(400)
+  await withHarness({
+    routes: [
+      {
+        type: 'explore',
+        respond: {
+          ok: true, url: 'http://fixture.local/page', page_route: 'on-route',
+          pool: { size: 30, visible_interactive: 34, out_of_window_total: 4, dedup_dropped: 2 },
+          candidates: Array.from({ length: 16 }, (_, i) => ({
+            ref: `e${String(i)}`.padEnd(40, 'x'), tag: 'button', label: long, role: long, href: long,
+            route_class: i === 0 ? 'account-wall' : i === 1 ? 'off-site' : i === 2 ? 'bogus' : 'on-route',
+            hints: [long, long, long],
+          })),
+          candidates_total: 30, truncated: true,
+          suggested: { ref: 'e3', hints: [long], via: 'rule' },
+          frames_excluded: Array.from({ length: 9 }, (_, i) => ({ origin: long, index: i + 1 })),
+          final_signal_held: true, repeat: true, digest: '0123456789abcdef',
+          next: [long, long, long, long],
+          attention: { kind: 'transport_failed', frame_failures: Array.from({ length: 9 }, (_, i) => ({ frame: i, pass: 'extract' })) },
+        },
+      },
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+      {
+        type: 'drive',
+        respond: {
+          ok: true, status: 'done', steps: 1, url: 'http://fixture.local/page',
+          events: [{ type: 'step_request', pilot: true, step: 1, pool_size: 30, candidates: [{}, {}, {}] }],
+        },
+      },
+    ],
+  }, async (h) => {
+    const r = await h.call({ op: 'explore', goal: 'open the first detail' })
+    assert.equal(r.ok, true)
+    assert.equal(r.op, 'explore')
+    assert.equal(r.page_route, 'on-route')
+    const pool = r.pool as Record<string, unknown>
+    assert.equal(pool.size, 30)
+    assert.equal(pool.visible_interactive, 34)
+    assert.equal(pool.out_of_window_total, 4)
+    assert.equal(pool.dedup_dropped, 2)
+    const rows = r.candidates as Array<Record<string, unknown>>
+    assert.equal(rows.length, 12, 'candidate rows are capped at the contract bound')
+    assert.equal(String(rows[0]!.ref).length, 24, 'ref is clipped to its cap')
+    assert.equal(String(rows[0]!.label).length, 40, 'label is clipped to the shared candidate-row cap')
+    assert.equal(String(rows[0]!.role).length, 20)
+    assert.equal(String(rows[0]!.href).length, 160)
+    assert.equal((rows[0]!.hints as string[]).length, 2, 'hints are capped at 2 per row')
+    assert.equal((rows[0]!.hints as string[])[0]!.length, 200, 'hint is clipped to the shared hint cap')
+    assert.equal(rows[0]!.route_class, 'account-wall')
+    assert.equal(rows[1]!.route_class, 'off-site')
+    assert.equal('route_class' in rows[2]!, false, 'a value outside the closed set is dropped, not invented')
+    assert.equal(r.candidates_total, 30)
+    assert.equal(r.truncated, true, 'truncation is self-reported')
+    const suggested = r.suggested as Record<string, unknown>
+    assert.equal(suggested.via, 'rule')
+    assert.equal((suggested.hints as string[])[0]!.length, 200)
+    const frames = r.frames_excluded as Array<Record<string, unknown>>
+    assert.equal(frames.length, 6, 'excluded frames are capped at the contract bound')
+    assert.equal(String(frames[0]!.origin).length, 120)
+    assert.equal(r.final_signal_held, true)
+    assert.equal(r.repeat, true)
+    assert.equal(r.digest, '0123456789abcdef')
+    assert.equal((r.next as unknown[]).length, 3, 'next is capped at 3 lines')
+    assert.ok((r.next as string[]).every((line) => line.length <= 300))
+    const attention = r.attention as Record<string, unknown>
+    assert.equal(attention.kind, 'transport_failed')
+    assert.equal((attention.frame_failures as unknown[]).length, 6, 'frame failures reuse the attention bound')
+    // 契约面：探索回执不是驾驶回执——没有停因、没有交接、不占步/动作、不判完成、没有事件流。
+    for (const key of ['stop_code', 'handoff', 'handoff_open', 'steps', 'actions', 'verified', 'drive', 'events']) {
+      assert.equal(key in r, false, `explore must not carry ${key}`)
+    }
+    // 未驾驶前仍带 next: 提醒（driveStarted 未置位）。
+    assert.ok(String(r.advisory).startsWith('next:'), 'explore still carries the pre-drive prompt')
+    assert.ok(String(r.advisory).includes('explore'), 'the prompt names explore as the unknown-structure path')
+    const observed = await h.call({ op: 'observe' })
+    assert.ok(String(observed.advisory).includes('drive'), 'explore did not set driveStarted (observe still prompts)')
+    // 文本面是模型唯一能看见的部分：hints 必须出现，候选行数有界。
+    const text = renderSessionResult(r)
+    assert.ok(text.includes('hint:'), 'the text face shows the copyable hints')
+    assert.ok(text.includes('account-wall'), 'the text face shows the route class')
+    assert.ok((text.match(/\n {2}e\d+x/g) ?? []).length <= 12, 'the text face renders the bounded rows only')
+    // 驾驶面事件仍不携带候选/池（explore 不打开那条口子）。
+    const drove = await h.call({ op: 'drive', goal: 'reach the dashboard' })
+    const events = drove.events as Array<Record<string, unknown>>
+    assert.equal(events.length, 1)
+    assert.ok(!('candidates' in events[0]!) && !('pool' in events[0]!), 'events never carry candidate rows or the pool')
+  })
+})
+
+test('explore：账号墙只报路线事实，失败复用既有码', async () => {
+  const long = 'z'.repeat(400)
+  await withHarness({
+    routes: [{
+      type: 'explore',
+      respond: {
+        ok: true, url: 'http://accounts.fixture.local/ServiceLogin?continue=%2Fpage',
+        page_route: 'account-wall', wall: { host: long, path: long },
+        pool: { size: 0, visible_interactive: 0, out_of_window_total: 0, dedup_dropped: 0 },
+        candidates: [], candidates_total: 0, truncated: false, suggested: null,
+        final_signal_held: false, repeat: false, digest: 'abcdef0123456789', next: [long],
+      },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'explore' })
+    assert.equal(r.ok, true)
+    assert.equal(r.page_route, 'account-wall')
+    const wall = r.wall as Record<string, unknown>
+    assert.equal(String(wall.host).length, 120)
+    assert.equal(String(wall.path).length, 200)
+    assert.equal(r.suggested, null, 'no deterministic entry = an explicit null, never an invented pick')
+    assert.equal('stop_code' in r, false, 'a wall is a route fact, not a stop code')
+    assert.equal('consult' in r, false, 'explore never opens a consult')
+    const text = renderSessionResult(r)
+    assert.ok(text.includes('account wall'), 'the text face explains the wall route')
+  })
+})
+
+test('explore：引擎失败按既有码透传（不新增停因）', async () => {
+  await withHarness({
+    routes: [{ type: 'explore', respond: { ok: false, code: 'host_not_allowed', reason: 'outside the hosts envelope' } }],
+  }, async (h) => {
+    const r = await h.call({ op: 'explore', goal: 'look around' })
+    assert.equal(r.ok, false)
+    assert.equal(r.op, 'explore')
+    assert.equal(r.code, 'host_not_allowed')
+    assert.equal(r.session_alive, true)
+    assert.equal('stop_code' in r, false, 'explore reuses the existing engine codes, not the pilot stop-code family')
+  })
+})
+
 test('open{goal}：打开即起驾驶，回执带 drive 子块且不再提醒', async () => {
   await withHarness({
     openArgs: { goal: 'reach the dashboard' },
