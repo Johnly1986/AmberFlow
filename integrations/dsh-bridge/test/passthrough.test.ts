@@ -651,6 +651,10 @@ test('explore：账号墙只报路线事实，失败复用既有码', async () =
     assert.equal(rejected.code, 'config_error')
     assert.ok(String(rejected.reason).includes('max'), 'the refusal names the rejected parameter')
     assert.equal((await h.call({ op: 'explore' })).ok, true, 'the refusal consumes no engine request')
+    // `goal:null` 两面同一口径：桥按"非字符串"拒绝，引擎侧同样 config_error（不静默当缺省）。
+    const rejectedNull = await h.call({ op: 'explore', goal: null as never })
+    assert.equal(rejectedNull.ok, false, 'a null goal is refused, not treated as absent')
+    assert.equal(rejectedNull.code, 'config_error')
     const text = renderSessionResult(r)
     assert.ok(text.includes('account wall'), 'the text face explains the wall route')
   })

@@ -109,7 +109,7 @@ export class SessionPilotDriver {
   private previous: { stop_code: PilotStopCode | null; handoff: Record<string, unknown> | null } | null = null;
   private closed = false;
   private lastStatusName = "idle";
-  /** 当前段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明）。 */
+  /** 最后一段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明）。 */
   private segmentFinalSignal: Record<string, unknown> | null = null;
 
   constructor(deps: SessionPilotDeps) {
@@ -125,7 +125,7 @@ export class SessionPilotDriver {
   }
 
   /**
-   * 当前段声明的结束态信号（只读回显面）：`explore` 用它回答"声明的信号此刻成不成立"这个
+   * 最后一段声明的结束态信号（只读回显面）：`explore` 用它回答"声明的信号此刻成不成立"这个
    * 事实，不据此裁决完成、不触发驾驶、不改变任何段状态。
    */
   get declaredFinalSignal(): Record<string, unknown> | null {

@@ -45,12 +45,12 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 
 ### 已知问题（非本批引入）
 
-- **`verify:walk-r1` 的 A4 在基线上同样红**：`A4 运行期页面死亡仍应归 browser_dead（拿到 null；
-  chromium 命中 2 个）`。已在干净 worktree 的基线 `9faa55f` 复现同一失败
-  （`git diff 9faa55f..HEAD -- tools/verify-walk-r1.ts` 为空）。归因：该 lane 按 `ps` 扫**整机**
-  所有带 `--remote-debugging-pipe` 的 chromium 并 SIGKILL，共享机上只要还有另一个浏览器在跑，
-  就会命中额外的进程（实测 `chromium 命中 2 个`）而拿不到预期的 `browser_dead`。**别与其它
-  chromium 重活并发跑**；本批不修，修复应让 lane 只杀自己会话的进程组。
+- **`verify:walk-r1` 的 A4 是既有红（基线同红）**：`A4 运行期页面死亡仍应归 browser_dead（拿到
+  null；chromium 命中 2 个）`。已在干净 worktree 的基线 `9faa55f` **单独复现**同一失败
+  （`git diff 9faa55f..HEAD -- tools/verify-walk-r1.ts` 为空），不依赖"是否另有浏览器在跑"。
+  归因：该 lane 按 `ps` 扫**整机**所有带 `--remote-debugging-pipe` 的 chromium 并 SIGKILL，
+  红点是**杀后状态未收敛**——没等到预期的 `session_end`（`browser_dead`）。共享机上仍建议
+  **别与其它 chromium 重活并发跑**；本批不修，修复方向是让 lane 只杀自己会话的进程组。
 - `verify:lanes` 因此在该 lane 停下；其余 lane 逐条单跑均为绿。
 
 ### 变更留痕

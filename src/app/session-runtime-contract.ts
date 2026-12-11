@@ -107,7 +107,8 @@ export const SESSION_DEFAULT_MAX_REQUEST_BYTES = 1_048_576;
  * 拒绝发生在 `deps.page()` 之前，所以坏参数连浏览器都不启动。
  */
 export function exploreProblem(req: Record<string, unknown>): string | null {
-  if (req["goal"] !== undefined && req["goal"] !== null && !nonEmpty(req["goal"])) {
+  // `null` 也算"给了但非法"：桥面同样拒绝它（两面口径一致，不把 null 悄悄当缺省）。
+  if (req["goal"] !== undefined && !nonEmpty(req["goal"])) {
     return "explore.goal must be a non-empty string when present";
   }
   for (const key of Object.keys(req)) {

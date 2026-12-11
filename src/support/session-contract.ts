@@ -407,7 +407,7 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     /**
      * `fields` 中**只在对应情形出现**的键（其余键恒在）。缺省语义：`wall` 只在
      * `page_route:"account-wall"` 时出现；`frames_excluded` 只在确有被 envelopes 排除的子 frame 时
-     * 出现；`final_signal_held` 只在当前驾驶段声明了 `final_signal` 时出现；`attention` 只在确有
+     * 出现；`final_signal_held` 只在**最后一段**声明了 `final_signal` 时出现；`attention` 只在确有
      * 帧级传输失败时出现。等键集断言必须先读这张表，否则会把"设计上的缺省"误判成"字段丢了"。
      */
     optional: ["wall", "frames_excluded", "final_signal_held", "attention"],

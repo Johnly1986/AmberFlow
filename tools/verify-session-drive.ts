@@ -2162,6 +2162,9 @@ async function scenarioExploreFailures(env: NodeJS.ProcessEnv): Promise<void> {
     assert.ok(String(extra["reason"]).includes("goal"), "the reason names the only accepted parameter");
     assert.equal(await rt.handleLine(JSON.stringify({ id: 9601, type: "explore", goal: "   " })), false);
     assert.equal(responses.find((r) => r["id"] === 9601)!["code"], "config_error");
+    // `goal:null` 同样拒绝：桥面把它当"非字符串"，引擎侧口径必须一致（不静默当缺省）。
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9602, type: "explore", goal: null })), false);
+    assert.equal(responses.find((r) => r["id"] === 9602)!["code"], "config_error");
     assert.equal((rt as unknown as SessionInternals).holder.session, null,
       "a bad explore never starts the browser (validation precedes the lazy session)");
   } finally {

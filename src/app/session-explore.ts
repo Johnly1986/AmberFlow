@@ -13,10 +13,11 @@
  *      type import，运行期零能力）；页面句柄只交给只读 helper（`urlOf`/`envelopeStopOf`/
  *      `windowAudit`/`frameExclusionsOf`/`finalSignalHeldImpl`），自身不调 `mw.*`、不 act/goto、
  *      不 evaluate、不滚动；
- *   ② **门禁网关**：`tools/explore-readonly-check.ts`（在 `npm run check` 链上）扫本文件（含同层
- *      helper）的动作原语标识符、`as any`/`as unknown as` 转义与动作/决策面的值 import，命中即红；
- *      每次运行都带负向自测（注入 `.click(` / `as any` / 动作模块 import 必须红）。类型面拦不住的
- *      东西由它兜；
+ *   ② **门禁网关**：`tools/explore-readonly-check.ts`（在 `npm run check` 链上）扫它 `TARGETS`
+ *      列出的文件（当前只有本文件）的动作原语标识符、`as any`/`as unknown as` 转义与动作/决策面
+ *      的值 import，命中即红；每次运行都带负向自测（注入 `.click(` / `as any` / 动作模块 import
+ *      必须红）。**覆盖面只到 `TARGETS`**——同层 helper 与接线不在网关内，属人工调用链审计项；
+ *      今后拆 helper 必须登记进 `TARGETS`（漏登记 = 网关空转）。类型面拦不住的东西由它兜；
  *   ③ **契约面**：一次调用 = 一次测量——不设 stop_code、不碰 steps/actions/预算、不写 `--record`、
  *      不落证据文件、不置 `driveStarted`、不打开 consult/handoff；一次也不滚动（`scroll` 在会话
  *      契约里是 act op，"零个 act op"才是可机检的只读；长列表"还有多少没进池"由 `windowAudit`
@@ -68,7 +69,7 @@ export interface ExploreDeps {
    * 区分只存在于那个字段；它是同一件事的第二个只读面，不引入任何动作能力。
    */
   frameFailures?(): readonly FrameFailure[];
-  /** 会话当前段声明的结束态信号（缺省/null = 未声明）；只用来回显"此刻是否成立"这个事实。 */
+  /** 会话**最后一段**声明的结束态信号（缺省/null = 未声明）；只用来回显"此刻是否成立"这个事实。 */
   finalSignal?: SignalSpec | null;
   /** 上一次 explore 的池签名（去重锚；判据见 `digestOf`）。 */
   previousDigest?: string | null;

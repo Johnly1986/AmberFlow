@@ -601,7 +601,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   换代（增删/标签/href/签名）或可见交互计数变化才翻新。它不是"同一 URL"的判据，也不是"整页内容
   变了没有"的判据。
 - **可选键（按情形缺省，不是字段丢了）**：`wall`（仅 `account-wall`）、`frames_excluded`（仅确有被
-  envelopes 排除的子 frame）、`final_signal_held`（仅当前驾驶段声明了 `final_signal`；只是"此刻
+  envelopes 排除的子 frame）、`final_signal_held`（仅**最后一段**声明了 `final_signal`；只是"此刻
   是否成立"的事实，不设停因码、不裁决完成）、`attention`（仅确有帧级传输失败）。其余键恒在。
   契约表的权威出处是 `SESSION_EVIDENCE_CAP_TABLE.explore.optional`（等键集断言先读它）。
 - 失败复用既有码：`host_not_allowed` / `unreachable` / `config_error` / `browser_dead`；**池为 0 不是
