@@ -14,6 +14,8 @@
 import { urlOf } from "../engine/extraction.ts";
 import type { AnyPage, BrowserMiddleware } from "../engine/executor.ts";
 import type { ActMissDiagnostics, ActMissRow } from "../engine/executor-pure.ts";
+import { transportFacts, type EnvironmentProbeCache } from "./session-environment.ts";
+import { sessionReadiness } from "./session-readiness.ts";
 import { wideScanCandidates } from "./session-wide-scan.ts";
 import {
   actionabilityResponse, ambiguityResponse, closedSetReasonSuffix, executionStateResponse,
@@ -127,6 +129,11 @@ export interface ActFailureEvidenceDeps {
    * `actAmbiguity` 读的是"最后一次解析者"写入的模块态，重算会拿到已清场的空结果。
    */
   amb: Record<string, unknown>;
+  /**
+   * 会话级内建探测缓存（`environment` 证据；健康会话零页面求值）。直调方（测试/嵌入）可以不给
+   * ——缺省用一次性缓存，语义不变（探测仍只在有传输失败时发生）。
+   */
+  envCache?: EnvironmentProbeCache;
 }
 
 /**
@@ -151,6 +158,15 @@ export async function actFailureEvidence(
   // F6/F87：歧义/落空时**一次**有界宽扫（≤128；零动作）——把全量候选与自证 hint 回传给
   // 作者再决定（收窄 hint / 换锚点 / 滚动取证）。绝不点击/滚动/重试。
   const wide = wantsWideScan(out) ? await wideScanCandidates(page, deps.hosts) : null;
+  // 池空 = 页面上没有可解析的元素（不是写法问题）：给引擎的就绪判档（additive；池非空 = 缺键）。
+  const mw = deps.mw();
+  const poolSize = out.diagnostics?.pool_size;
+  const readiness = poolSize === 0
+    ? await sessionReadiness({
+      mw: () => mw, page, poolSize: 0, elementCount: 0,
+      settle: mw._lastSettle, waitedMs: mw._lastSettle?.waitedMs ?? 0,
+    })
+    : {};
   return {
     ok: false, code: String(out.stopCode ?? "action_failed"),
     reason: String(out.reason ?? "") + recent.reasonLine + rememberedReasonLine(remembered)
@@ -168,6 +184,9 @@ export async function actFailureEvidence(
     ...missDiagnosticsResponse(out.diagnostics), ...shapeProblemResponse(out.diagnostics?.shape_problem),
     ...recent.diag,
     ...(remembered === null ? {} : { remembered_hint: remembered }),
+    // 传输事实（additive；抽池阶段无帧失败 = 空对象，键集不变）。
+    ...readiness,
+    ...(await transportFacts(mw, page, deps.envCache ?? { probed: false, block: {} })),
   };
 }
 

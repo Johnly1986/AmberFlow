@@ -20,6 +20,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { SessionManager, handleSessionTool } from '../src/session.ts'
+import { renderSessionResult } from '../src/index.ts'
 import type { BridgeOptions } from '../src/bridge.ts'
 import type { SessionToolArgs } from '../src/session.ts'
 
@@ -30,12 +31,16 @@ interface Route { type?: string; targetIncludes?: string; urlIncludes?: string; 
 interface Scenario {
   autoOpen?: Record<string, unknown>
   routes?: Route[]
+  /** 覆盖 open 参数（`open{goal}` 入场委托用例）。 */
+  openArgs?: Partial<SessionToolArgs>
+  /** open 预期失败（委托驾驶把引擎带死）：harness 不再断言 open.ok。 */
+  openFails?: boolean
   /** 整条 fake 进程不回应（看门狗用例）。 */
   silent?: boolean
   /** 定期吐无 id 的 unsolicited 行（看门狗续期用例）。 */
   progress?: { everyMs?: number; lines?: Array<Record<string, unknown>> }
-  /** 管理器选项覆盖（watchdogMs/reaperMs/idleMs 才能测）。 */
-  manager?: { watchdogMs?: number; reaperMs?: number; idleMs?: number }
+  /** 管理器选项覆盖（watchdogMs/reaperMs/idleMs/pendingMaxMs 才能测）。 */
+  manager?: { watchdogMs?: number; reaperMs?: number; idleMs?: number; pendingMaxMs?: number }
 }
 
 interface Harness {
@@ -69,12 +74,15 @@ async function withHarness(scenario: Scenario, body: (h: Harness) => Promise<voi
     idleMs: scenario.manager?.idleMs ?? 60_000,
     ...(scenario.manager?.watchdogMs === undefined ? {} : { watchdogMs: scenario.manager.watchdogMs }),
     ...(scenario.manager?.reaperMs === undefined ? {} : { reaperMs: scenario.manager.reaperMs }),
+    ...(scenario.manager?.pendingMaxMs === undefined ? {} : { pendingMaxMs: scenario.manager.pendingMaxMs }),
     env: { AF_FAKE_SCENARIO: scenarioPath, AF_FAKE_TRACE: path.join(dir, 'fake-trace.log') },
     spawnArgv: () => [process.execPath, FAKE],
   })
   try {
-    const open = await handleSessionTool({ op: 'open', url: 'http://fixture.local/page' } as SessionToolArgs, manager)
-    assert.equal(open.ok, true, `open must succeed: ${JSON.stringify(open)}`)
+    const open = await handleSessionTool({
+      op: 'open', url: 'http://fixture.local/page', ...(scenario.openArgs ?? {}),
+    } as SessionToolArgs, manager)
+    if (scenario.openFails !== true) assert.equal(open.ok, true, `open must succeed: ${JSON.stringify(open)}`)
     const sid = String(open.session_id)
     await body({
       sid,
@@ -476,19 +484,99 @@ test('session drive：login_wall consult kind 透传（桥不吞新 kind）', as
   })
 })
 
-test('决策驾驶提示：open 返回携带一次性 advisory，act 不重复', async () => {
+test('主驾默认：drive 之前 open/observe/act 各带 next 提醒，首次 drive 后消失', async () => {
   await withHarness({
-    routes: [{ type: 'act', respond: { ok: true, changed: true } }],
+    routes: [
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+      { type: 'act', respond: { ok: true, changed: true } },
+      { type: 'drive', respond: { ok: true, status: 'done', steps: 1, url: 'http://fixture.local/page' } },
+    ],
   }, async (h) => {
-    assert.equal(typeof h.open.advisory, 'string', 'the open result carries the advisory')
+    assert.equal(typeof h.open.advisory, 'string', 'the open result carries the next: prompt')
     const text = String(h.open.advisory)
-    assert.ok(text.includes('drive'), 'the advisory names drive')
+    assert.ok(text.startsWith('next:'), 'the prompt is a copyable next step')
+    assert.ok(text.includes('drive'), 'the prompt names drive as the product default')
     assert.ok(text.includes('read') && text.includes('extract'),
-      'the advisory says data access stays available (drive is not either/or)')
+      'the prompt says data access stays available (drive is not either/or)')
+    const observed = await h.call({ op: 'observe' })
+    assert.ok(String(observed.advisory).includes('drive'), 'observe carries the prompt before the first drive')
     const act = await h.call({ op: 'act', act_op: 'click', target: '#x' })
-    assert.equal(act.ok, true)
-    assert.equal('advisory' in act, false, 'the advisory rides the open result only')
+    assert.ok(String(act.advisory).includes('drive'), 'act carries the prompt before the first drive')
+    const drove = await h.call({ op: 'drive', goal: 'reach the dashboard' })
+    assert.equal(drove.ok, true)
+    const after = await h.call({ op: 'act', act_op: 'click', target: '#x' })
+    assert.equal('advisory' in after, false, 'after the first drive the prompt is gone (handoff path is open)')
   })
+})
+
+test('open{goal}：打开即起驾驶，回执带 drive 子块且不再提醒', async () => {
+  await withHarness({
+    openArgs: { goal: 'reach the dashboard' },
+    routes: [{
+      type: 'drive',
+      respond: {
+        ok: true, status: 'done', steps: 2, url: 'http://fixture.local/dash', out_dir: '/tmp/af-ev',
+        started: { attached: true, url: 'http://fixture.local/page', out_dir: '/tmp/af-ev' },
+      },
+    }],
+  }, async (h) => {
+    assert.equal(h.open.ok, true, 'the session still opens')
+    const drive = h.open.drive as Record<string, unknown>
+    assert.ok(drive !== undefined && typeof drive === 'object', 'the drive block rides the open result')
+    assert.equal(drive['ok'], true)
+    assert.equal(drive['status'], 'done')
+    assert.equal('advisory' in h.open, false, 'driving already started: no next: prompt')
+    const after = await h.call({ op: 'observe' })
+    assert.equal('advisory' in after, false, 'the prompt stays gone for the rest of the session')
+  })
+})
+
+test('open{goal}：委托驾驶把引擎带死时 open 不报成功（会话不可用）', async () => {
+  await withHarness({
+    openFails: true,
+    openArgs: { goal: 'reach the dashboard' },
+    manager: { watchdogMs: 200 },
+    routes: [{ type: 'drive', silent: true, respond: {} }],
+  }, async (h) => {
+    assert.equal(h.open.ok, false, 'a session that died during the delegated drive is not an opened session')
+    assert.equal(h.open.session_alive, false)
+    assert.equal(h.open.code, 'engine_unresponsive')
+    const drive = h.open.drive as Record<string, unknown>
+    assert.ok(drive !== undefined && typeof drive === 'object', 'the structured drive failure still rides the result')
+    assert.equal(drive['ok'], false)
+    assert.equal(drive['code'], 'engine_unresponsive')
+    const list = await h.call({ op: 'list' })
+    const rows = Array.isArray(list.sessions) ? list.sessions as Array<Record<string, unknown>> : []
+    assert.equal(rows.some((s) => s['session_id'] === h.sid), false, 'a dead session must not stay registered')
+  })
+})
+
+test('渲染：drive 之前的 next 提醒在 open/goto/observe/tree/act 各面都可见', () => {
+  const next = 'next: `op:"drive"` with a one-line goal is the product default walkthrough'
+  const cases: Array<Record<string, unknown>> = [
+    { ok: true, op: 'open', session_id: 's-1', url: 'http://fixture.local/page', advisory: next },
+    { ok: true, op: 'goto', session_id: 's-1', url: 'http://fixture.local/next', advisory: next },
+    { ok: true, op: 'observe', session_id: 's-1', url: 'http://fixture.local/page', elements: [], advisory: next },
+    { ok: true, op: 'observe', session_id: 's-1', format: 'tree', tree: 'observe: http://fixture.local/page', advisory: next },
+    { ok: true, op: 'act', session_id: 's-1', act_op: 'click', target: '#x', advisory: next },
+    { ok: true, op: 'act', session_id: 's-1', act_op: 'set_range', target: '#r', advisory: next },
+  ]
+  for (const value of cases) {
+    const label = `${String(value.op)}${value.act_op === undefined ? '' : `/${String(value.act_op)}`}`
+    assert.ok(renderSessionResult(value).includes(next),
+      `${label} must render the next: reminder (the text face is all the model sees)`)
+  }
+  assert.equal(renderSessionResult({ ok: true, op: 'observe', session_id: 's-1', elements: [] }).includes('next:'), false,
+    'no advisory = no reminder line')
+})
+
+test('渲染：open{goal} 失败时 drive 子块照样透出', () => {
+  const text = renderSessionResult({
+    ok: false, op: 'open', session_id: 's-1', code: 'engine_unresponsive', reason: 'the session is not usable',
+    drive: { ok: false, op: 'drive', session_id: 's-1', code: 'engine_unresponsive', reason: 'the engine emitted no protocol line' },
+  })
+  assert.ok(text.includes('FAIL open'), 'the open itself is a failure')
+  assert.ok(text.includes('FAIL drive') && text.includes('the engine emitted no protocol line'), 'the drive sub-block is rendered')
 })
 
 test('session drive：无 weak_picks/final_signal = 旧形状（键不出现）', async () => {
@@ -1355,17 +1443,49 @@ test('看门狗：无 id 的进度行复位计时器（长 op 不被误杀）', 
   })
 })
 
-test('reaper：在途请求不算空闲（长 op 不被 idle 回收）', async () => {
+test('reaper：在途请求不算空闲（长 drive 不被 idle 回收）', async () => {
   await withHarness({
-    manager: { idleMs: 120, reaperMs: 60 },
-    routes: [{ type: 'act', delayMs: 400, respond: { ok: true, changed: true } }],
+    // idleMs 会被钳到 BRIDGE_SESSION_IDLE.minExplicitMs（1000ms）：在途 op 必须比它长才算数。
+    manager: { idleMs: 1000, reaperMs: 60 },
+    routes: [{ type: 'drive', delayMs: 2500, respond: { ok: true, status: 'done', steps: 2, url: 'http://fixture.local/dash' } }],
   }, async (h) => {
-    const r = await h.call({ op: 'act', act_op: 'click', target: '#x' })
-    assert.equal(r.ok, true, 'a slow in-flight op is not idle')
+    const r = await h.call({ op: 'drive', goal: 'reach the dashboard' })
+    assert.equal(r.ok, true, 'a slow in-flight drive is not idle')
     const list = await h.call({ op: 'list' })
     const rows = Array.isArray(list.sessions) ? list.sessions as Array<Record<string, unknown>> : []
     assert.equal(rows.some((s) => s['session_id'] === h.sid), true,
-      'the session survived a long op instead of being reaped mid-flight')
+      'the session survived a long drive instead of being reaped mid-flight')
+    const after = await h.call({ op: 'observe' })
+    assert.equal(after.ok, true, 'and it is still usable afterwards')
+  })
+})
+
+test('reaper：引擎一直说话却永不回执 → 在途绝对上限判死（不是无限续命）', async () => {
+  await withHarness({
+    // 进度行每 25ms 复位看门狗（600s 缺省）：只有 pendingMaxMs 能兜住"这一条永远不回"。
+    manager: { idleMs: 60_000, reaperMs: 40, pendingMaxMs: 1200 },
+    progress: { everyMs: 25 },
+    routes: [{ type: 'observe', silent: true, respond: {} }],
+  }, async (h) => {
+    const r = await h.call({ op: 'observe' })
+    assert.equal(r.ok, false, 'a request that never gets a reply must not hang forever')
+    assert.equal(r.code, 'engine_unresponsive')
+    assert.equal(r.session_alive, false)
+    assert.ok(String(r.reason).includes('without a reply'), `reason must name the stuck request (got ${String(r.reason)})`)
+    assert.ok(typeof r.evidence === 'string' && (r.evidence as string).endsWith('session-stuck.json'),
+      `stuck evidence must be on disk (got ${String(r.evidence)})`)
+  })
+})
+
+test('reaper：空闲会话照常回收，并说清是 idle 超时而不是"不存在"', async () => {
+  await withHarness({ manager: { idleMs: 1000, reaperMs: 60 } }, async (h) => {
+    await new Promise((resolve) => setTimeout(resolve, 1700))
+    const r = await h.call({ op: 'observe' })
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'session_not_found')
+    assert.equal(r.reclaimed, true, 'a bridge-reaped session says it was reclaimed')
+    assert.ok(String(r.reason).includes('reclaimed after idle timeout'),
+      `reason must explain the reclaim (got ${String(r.reason)})`)
   })
 })
 

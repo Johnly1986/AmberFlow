@@ -18,8 +18,8 @@ import { renderSchemaCtx, SCHEMA_TOPICS } from "../schema-gen.ts";
 
 const USAGE = `usage: schema ctx [--topic <节>] [--out <文件>] [--check] [--json]
 
-引擎语义契约（Agent 无源码自描述面）：overview/facts/signals/hints/commands/budget/
-navigation/flow_control/dry/stopcodes 十节，事实逐条标注源码出处。
+引擎语义契约（Agent 无源码自描述面）：${SCHEMA_TOPICS.length} 节（${SCHEMA_TOPICS.join(" / ")}），
+事实逐条标注源码出处。
 --out  把完整契约写成 JSON 快照（构建/发布物；落 package dist/schema/ctx.json）
 --check 与快照比对（键序敏感的确定性输出）；漂移 exit 2，hint 指路重新生成`;
 

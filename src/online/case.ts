@@ -10,13 +10,19 @@ import { REPO } from "../support/paths.ts";
 import { validateSignalSpec } from "../engine/signals.ts";
 import { PlanningRules, TaskPlan, type Subgoal } from "../engine/plan.ts";
 import { extractSlots } from "../engine/extraction.ts";
-import { isSecretKey } from "../support/config-schema.ts";
+import { looksSecretName } from "../support/mask.ts";
 import { PROBE_EXPECT_MEMBERS } from "./types.ts";
 import type { OnlineBundle, OnlineCase, OnlineOracle, OnlineSite, OnlineTier } from "./types.ts";
 
 const TIERS: readonly OnlineTier[] = ["smoke", "core", "deep", "probe"];
-/** 用例必须是真实 http(s) URL：`file:` 协议与相对路径（含已删除的本地夹具目录）加载期拒绝。 */
-const FORBIDDEN_URL = /^file:|^\.{0,2}\//i;
+/** 凭据占位符的**整值**形状（`{{env:NAME}}` / `{{env:NAME|default}}`；半明文会拼出真凭据）。 */
+const ENV_PLACEHOLDER_ONLY = /^\{\{env:[A-Z0-9_]+(\|[^}]*)?\}\}$/;
+/**
+ * 自由文本里的 `k=v` 片段（goal/desc 会被 `extractSlots` 在运行期当槽位读走，见
+ * `engine/elem-model.ts` 的 `extractSlots`）——所以在用例里写 `password=hunter2` 与写进
+ * `slots` 一样是明文凭据，必须同一把闸拦。
+ */
+const INLINE_ASSIGNMENT = /(?:^|[\s,;（(])([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*([^\s,;，。）)]+)/g;
 
 export function onlineRoot(root: string = REPO): string {
   return path.join(root, "online");
@@ -130,13 +136,22 @@ function isObject(v: unknown): v is Record<string, unknown> {
 
 function checkUrl(url: string, site: OnlineSite, where: string): string[] {
   const problems: string[] = [];
+  // 这一条同时拒绝 `file:` 与相对路径（它们都不是 http(s)），不再需要第二个正则分支。
   if (!/^https?:\/\//i.test(url)) {
-    problems.push(`${where}: start_url 必须是 http(s) URL（收到 ${JSON.stringify(url)}）`);
+    problems.push(`${where}: start_url 必须是真实 http(s) URL（不接受 file:/相对路径/本地夹具）：${JSON.stringify(url)}`);
     return problems;
   }
-  if (FORBIDDEN_URL.test(url)) problems.push(`${where}: start_url 必须是真实 http(s) URL（不接受 file:/相对路径/本地夹具）：${url}`);
   let host = "";
-  try { host = new URL(url).hostname.toLowerCase(); } catch { problems.push(`${where}: 不是合法 URL：${url}`); return problems; }
+  let userinfo = "";
+  try {
+    const u = new URL(url);
+    host = u.hostname.toLowerCase();
+    userinfo = `${u.username}${u.password}`;
+  } catch { problems.push(`${where}: 不是合法 URL：${url}`); return problems; }
+  // `https://user:pass@host/` 的 userinfo 会被浏览器与日志原样带出：凭据只能走 `{{env:…}}` 槽位。
+  if (userinfo !== "") {
+    problems.push(`${where}: URL 里不能带 user:password（凭据只能写成 {{env:NAME}} 并由槽位注入）：${JSON.stringify(url)}`);
+  }
   if (!site.hosts.map((h) => h.toLowerCase()).includes(host)) {
     problems.push(`${where}: 主机 ${host} 不在 site ${JSON.stringify(site.id)} 的 hosts 白名单里`);
   }
@@ -146,6 +161,18 @@ function checkUrl(url: string, site: OnlineSite, where: string): string[] {
   return problems;
 }
 
+/** 自由文本里的明文凭据（`password=hunter2`）：goal/desc 在运行期会被当槽位读走。 */
+function checkInlineSecrets(text: unknown, where: string, problems: string[]): void {
+  if (typeof text !== "string" || text === "") return;
+  for (const m of text.matchAll(INLINE_ASSIGNMENT)) {
+    const key = m[1] ?? "";
+    const value = (m[2] ?? "").trim();
+    if (!looksSecretName(key)) continue;
+    if (ENV_PLACEHOLDER_ONLY.test(value)) continue;
+    problems.push(`${where}: 文本里的 ${key}=… 是明文凭据（运行期会被当槽位读走）；改成 {{env:${key.toUpperCase()}}} 或移进 slots`);
+  }
+}
+
 function checkSecrets(value: unknown, where: string, problems: string[]): void {
   if (Array.isArray(value)) {
     value.forEach((v, i) => checkSecrets(v, `${where}[${i}]`, problems));
@@ -153,8 +180,9 @@ function checkSecrets(value: unknown, where: string, problems: string[]): void {
   }
   if (!isObject(value)) return;
   for (const [k, v] of Object.entries(value)) {
-    if (isSecretKey(k)) {
-      if (typeof v !== "string" || !v.includes("{{env:")) {
+    if (looksSecretName(k)) {
+      // 整值必须是环境变量占位符：`"hunter2{{env:X}}"` 这种"半明文"跑起来会拼成明文凭据。
+      if (typeof v !== "string" || !ENV_PLACEHOLDER_ONLY.test(v.trim())) {
         problems.push(`${where}.${k}: 凭据只能写成 {{env:NAME}} 或 {{env:NAME|default}}，不能是明文`);
       }
     }
@@ -219,6 +247,7 @@ export function validateCase(c: OnlineCase, sites: Map<string, OnlineSite>, wher
     p.push(`${where}: timeout_ms must be >= 1000`);
   }
   checkSecrets(c.slots ?? {}, `${where}.slots`, p);
+  checkInlineSecrets(c.goal, `${where}.goal`, p);
 
   const subgoals = c.subgoals ?? [];
   if (!Array.isArray(subgoals)) p.push(`${where}: subgoals must be a list`);
@@ -226,6 +255,7 @@ export function validateCase(c: OnlineCase, sites: Map<string, OnlineSite>, wher
     const at = `${where}.subgoals[${i}]`;
     if (!isObject(sg)) { p.push(`${at}: subgoal must be an object`); continue; }
     if (typeof sg.desc !== "string" || sg.desc.trim() === "") p.push(`${at}: desc must be a non-empty string`);
+    else checkInlineSecrets(sg.desc, `${at}.desc`, p);
     if (!isObject(sg.signal) || !Object.keys(sg.signal).length) p.push(`${at}: missing done-signal`);
     else p.push(...validateSignalSpec(sg.signal, `${at}.signal`));
     if (typeof sg.start_url !== "string" || sg.start_url.trim() === "") p.push(`${at}: start_url must be a non-empty string`);

@@ -1112,21 +1112,22 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'Drive first: after `open`, call `drive` with a one-line goal — the pilot picks each step and '
-        + 'returns `done`/`handoff` with ledger + evidence; a new goal after `done` starts the next '
-        + 'segment on the same page. With an open handoff, `drive` without a goal returns `handoff_open`; '
-        + 'with a new goal it starts a new segment and echoes the dropped handoff. A segment may be one '
-        + 'small step (narrow goal + `final_signal`); on handoff, resume with a hint first '
-        + '(`drive_command`), and only hand-drive via `observe`/`act` when resume is exhausted. If a site hides content from headless (login walls, limited '
-        + 'views), `open{headful:true}` gets a real window (auto-Xvfb when the host has no DISPLAY). '
-        + '`*_run` is completion truth; this tool never judges it.',
+      'Drive first — the product default: after `open`, call `drive` with a one-line goal. The pilot '
+        + 'picks each step and returns `done`/`handoff` with ledger + evidence; a new goal after `done` '
+        + 'starts the next segment on the same page. Keep this even when you already know the next step: '
+        + 'name it only through `drive_command{cmd:"resume",hint}` after a handoff. `observe`/`act` are '
+        + 'the handoff fallback — the other case is an unavailable decision source (`amberflow_status` '
+        + 'reports it). A segment may be one small step (narrow goal + `final_signal`). If a site hides '
+        + 'content from headless (login walls, limited views), `open{headful:true}` gets a real window '
+        + '(auto-Xvfb when the host has no DISPLAY). `*_run` is completion truth; this tool never judges it.',
     parameters: {
       op: {
         type: 'string', required: true,
         enum: BRIDGE_SESSION_OPS,
-        description: 'open creates the session; `drive` starts the walkthrough (one-line goal, '
-          + 'default); `drive_command` steers a stopped drive; `observe`/`act` are the handoff '
-          + 'fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/`signal`/`wait_for`/'
+        description: 'open creates the session — with `goal` it opens and immediately starts `drive` '
+          + '(the result carries a `drive` block); otherwise the next call is `drive` with a one-line '
+          + 'goal (product default). `drive_command` steers a stopped drive; `observe`/`act` are the '
+          + 'handoff fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/`signal`/`wait_for`/'
           + '`snapshot`/`close`/`list` as named.',
       },
       session_id: { type: 'string', description: 'Session id returned by `open`; required for every op except `open` and `list`.' },
@@ -1293,7 +1294,13 @@ export function apply(ctx: Context, config: Config): void {
           + 'least one is required. Missing, empty, 0 or more than 1 matches return `config_error`; a tab '
           + 'outside the declared hosts envelope returns `host_not_allowed` and is not activated.',
       },
-      goal: { type: 'string', description: 'drive: one-line goal — what to accomplish on the current page.' },
+      goal: {
+        type: 'string',
+        description: 'open: optional one-line goal — opens the session and immediately starts `drive` '
+          + '(the result carries a `drive` block). drive: one-line goal — what to accomplish on the '
+          + 'current page; omit it to reuse the active segment, or to get `handoff_open` (open handoff, '
+          + 'no goal) / `drive_terminal` (finished segment, no goal).',
+      },
       final_signal: {
         type: 'object', additionalProperties: true,
         description: 'drive: optional completion signal (same language as run done). It must become true '
@@ -1407,12 +1414,64 @@ function renderAxSummary(ax: Record<string, unknown>): string {
     + (notInPool === undefined ? '' : ` named-interactive-not-in-pool=${String(notInPool)} (approximate; see ax.nodes)`)
 }
 
+/**
+ * 会话传输/就绪证据的**模型可见**渲染（≤3 行；缺键 = 空串，既有输出逐字节不变）。
+ *
+ * 为什么必须渲染：`readiness` / `environment` / `attention` 只在失败或可疑现场出现，结构化
+ * value 里的键在文本回执里看不见——"事实在 JSON 里但模型没看见"与"事实不存在"对调用方
+ * 是同一件事。只陈述引擎已给出的事实，不重算判据、不猜原因。
+ */
+export function renderSessionEvidence(value: Record<string, unknown>): string {
+  const obj = (raw: unknown): Record<string, unknown> | undefined =>
+    (typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : undefined)
+  const lines: string[] = []
+  const readiness = obj(value['readiness'])
+  if (readiness !== undefined && typeof readiness['verdict'] === 'string') {
+    const ev = obj(readiness['evidence']) ?? {}
+    const sensor = ev['settle_sensor'] === 'unavailable' ? ', settle sensor unavailable' : ''
+    const settled = ev['settled']
+    const poolVerdict = typeof readiness['pool_verdict'] === 'string' ? ` / pool=${readiness['pool_verdict']}` : ''
+    lines.push(`readiness: ${readiness['verdict']}${poolVerdict} (ready_state=${String(ev['ready_state'] ?? readiness['document_state'] ?? '?')}`
+      + `, settled=${settled === undefined || settled === null ? 'null' : String(settled)}`
+      + `, pool=${String(ev['pool_size'] ?? readiness['elements'] ?? '?')}${sensor})`)
+    if (typeof readiness['hint'] === 'string' && readiness['hint'] !== '') lines.push(`hint: ${readiness['hint']}`)
+  }
+  const environment = obj(value['environment'])
+  if (environment !== undefined) {
+    const raw = environment['builtins_clobbered']
+    const names = Array.isArray(raw) ? raw.filter((n): n is string => typeof n === 'string').slice(0, 20) : []
+    if (names.length > 0) {
+      lines.push(`environment: page replaced JS builtins [${names.join(', ')}]`
+        + ` (probe source: ${String(environment['source'] ?? '?')})`
+        + ' — the engine used native aliases; the page still sees its own shims')
+    }
+  }
+  const attention = obj(value['attention'])
+  if (attention !== undefined && typeof attention['kind'] === 'string') {
+    const raw = Array.isArray(attention['frame_failures']) ? attention['frame_failures'].slice(0, 6) : []
+    const detail = raw.map((item) => {
+      const row = obj(item) ?? {}
+      return `frame ${String(row['frame'] ?? '?')}/${String(row['pass'] ?? '?')}=${String(row['kind'] ?? '?')}`
+    }).join(', ')
+    lines.push(`attention: ${attention['kind']}${detail === '' ? '' : ` — ${detail}`}`)
+  }
+  return lines.length === 0 ? '' : `\n${lines.join('\n')}`
+}
+
 /** One context-cheap textual line (or block) for one `amberflow_session` result. */
-function renderSessionResult(value: Record<string, unknown>): string {
+export function renderSessionResult(value: Record<string, unknown>): string {
   const ok = value.ok === true
   const op = typeof value.op === 'string' ? value.op : '?'
   const sid = typeof value.session_id === 'string' ? value.session_id : ''
   const tag = `${ok ? 'ok' : 'FAIL'} ${op}${sid === '' ? '' : ` [${sid}]`}`
+  // 主驾默认提醒：会话尚未 drive 前，每个**成功**手工 op 的回执都带同一行（见 session.ts 的
+  // DRIVE_NEXT）。每个渲染分支都要带上它——只在结构化 value 里而不渲染，模型就看不见。
+  const nextLine = typeof value.advisory === 'string' ? `\n${value.advisory}` : ''
+  // 入场委托：open{goal} 的驾驶回执作为子块透传——打开成功与会话可用是事实，
+  // 驾驶成败单独可见（失败不把整次 open 伪装成失败；open 自身失败时也照样带这一块）。
+  const driveBlock = typeof value.drive === 'object' && value.drive !== null
+    ? `\n${renderSessionResult(value.drive as Record<string, unknown>)}`
+    : ''
   if (!ok) {
     const amb = typeof value.ambiguity === 'object' && value.ambiguity !== null
       ? value.ambiguity as Record<string, unknown>
@@ -1518,6 +1577,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
       + missLine
       + wideLine
       + rememberedLine
+      + renderSessionEvidence(value)
+      + driveBlock
   }
   /** `matched_others` 的人读形式（歧义停与 advisory 两条渲染共用一份）。 */
   const otherCandidateLabels = (list: unknown[]): string => list.map((raw) => {
@@ -1535,8 +1596,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
         + `\nevidence: ${String(value.evidence_dir ?? '')}`
         + (value.record === undefined || value.record === null ? '\nrecord: off' : `\nrecord: ${String(value.record)}`)
         + `\nidle TTL: ${String(value.idle_ttl_ms ?? '?')}ms`
-        // 软默认提示：会话打开时把"驾驶优先 + 取数并存"讲清（桥面每会话一次）。
-        + (typeof value.advisory === 'string' ? `\n${value.advisory}` : '')
+        + nextLine
+        + driveBlock
     case 'goto':
       return `${tag}: ${String(value.url ?? '')}${value.title === undefined ? '' : ` — ${String(value.title)}`}`
         + (value.code === 'navigation_flapping'
@@ -1544,9 +1605,12 @@ function renderSessionResult(value: Record<string, unknown>): string {
             ? `healed — re-nav to ${String(value.heal_url ?? '')}`
             : 'NOT healed'} (${String(value.navigations ?? '?')} navs in ${String(value.window_ms ?? '?')}ms)`
           : '')
+        + nextLine
     case 'observe': {
       // P1-B：format:"tree" 的展示面（JSON 事实面仍由结构化 value 承载；默认路径不变）。
-      if (value.format === 'tree' && typeof value.tree === 'string') return `${tag}\n${value.tree}`
+      if (value.format === 'tree' && typeof value.tree === 'string') {
+        return `${tag}\n${value.tree}${renderSessionEvidence(value)}` + nextLine
+      }
       const el = Array.isArray(value.elements) ? value.elements : []
       // 行首 ✓/✗ 是**可寻址性**（不是好坏）：✓ = 有自证 hint，可直接抄进 act target；
       // ✗ = 这一行没有地址（容器/无唯一词面），抄它的 label 只会得到 target_not_found。
@@ -1575,6 +1639,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
           ? `\n… +${more} more (${String(total)} total${omitted === undefined ? '' : `, ${String(omitted)} omitted`})`
             + `\nnext: selector="<css>" 收窄 · max=<n≤${ELEMENT_MAX}> 放宽 · snapshot → pool-<n>.json（全量元素）`
           : '')
+        + renderSessionEvidence(value)
+        + nextLine
     }
     case 'act':
       // A3：set_range 的 `how`/`ref`/`changed` 不适用（引擎只给策略与读回事实），单独一行渲染；
@@ -1591,6 +1657,7 @@ function renderSessionResult(value: Record<string, unknown>): string {
           + (typeof value.valuetext === 'string' ? ` valuetext=${value.valuetext}` : '')
           + (typeof value.probe === 'string' ? ` probe=${value.probe}` : '')
           + `\nurl: ${String(value.url ?? '')}`
+          + nextLine
       }
       return `${tag}: ${String(value.act_op ?? '')} ${String(value.target ?? '')} → ${String(value.how ?? '?')}`
         + ` ref=${String(value.ref ?? '-')} changed=${String(value.changed === true)}`
@@ -1614,8 +1681,8 @@ function renderSessionResult(value: Record<string, unknown>): string {
         + (value.hint_suspicious === true
           ? `\nweak-tier hit (${String(value.hint_kind ?? '?')} tier ${String(value.hint_tier ?? '?')}) — the element may be a container/same-prefix node, not the intended target`
           : '')
-        // 决策驾驶软默认：会话首次手工 act 时的一次性提示（桥面每会话只发一次）。
-        + (typeof value.advisory === 'string' ? `\n${value.advisory}` : '')
+        + renderSessionEvidence(value)
+        + nextLine
     case 'read':
       return `${tag}: ${String(value.what ?? '')}(${String(value.selector ?? '')}) = ${JSON.stringify(value.value ?? null)}`
         + (value.value_truncated === true ? ' (truncated)' : '')

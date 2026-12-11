@@ -7,6 +7,7 @@
 import type { AnyPage } from "../engine/executor.ts";
 import { disallowedHost } from "../engine/executor.ts";
 import { urlOf } from "../engine/extraction.ts";
+import { installNativeSnapshot } from "../engine/page-transport.ts";
 import { clipText } from "../support/text.ts";
 import { errMsg } from "./session-runtime-contract.ts";
 import { frameExclusionsOf } from "./pilot-evidence.ts";
@@ -35,6 +36,8 @@ export async function runAttachStart(deps: {
     deps.respond({ type: "started", ok: false, code: "browser_dead", reason: errMsg(e) });
     return { finished: true, stopCode: "browser_dead", frames: [] };
   }
+  // 宿主页面已加载：快照只覆盖**后续**导航；当前文档由求值面自己的原生恢复兜底。
+  await installNativeSnapshot(page);
   const bad = disallowedHost(currentUrl, deps.hosts ?? undefined);
   if (bad !== null) {
     deps.respond({

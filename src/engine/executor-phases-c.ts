@@ -15,15 +15,13 @@ import { type ActionabilityDetail, type AnyPage, type BrowserHandle, type Execut
 import { type ActionCapability, type Elem, type ElemPool, actionCapabilities, poolSniff, urlInHostsEnvelope, urlOf } from "./extraction.ts";
 import { parseHint } from "./hint.ts";
 import { contextNavError, navErrorStopReason } from "./nav-error.ts";
+import { closeOwnedBrowser, launchOwnedBrowser, setupNavigate } from "./executor-setup-launch.ts";
 import { hintMatch } from "./rules.ts";
-import { type SettlePage, installSettle } from "./settle.ts";
 import { LOGIN_WALL_URL_RE, isWeakNegativeSignal } from "./signals.ts";
 import { admitSelectorWithJsFor } from "./surface.ts";
 import { THROTTLE_BODY_FLOOR, THROTTLE_COLLAPSE_RATIO, THROTTLE_POOL_HIGH_MIN } from "./throttle-signature.ts";
 import type { BrowserMiddleware } from "./executor.ts";
 import type { ActionPhaseResult, SetupPhase, RunReportTailCtx, RehydrateRescanFact } from "./executor.ts";
-
-import * as browserEnv from "../browser/browser-env.ts";
 
   /** 4d 阶段：动作准备（ActionAdapter 能力面/命令文案/DRY-RUN/needs_value 早停/pre-fill/风险闸门）；
    * 准备通过后交给 runActionExecute（stale 重试/执行/证据/trace.push）。 */
@@ -505,13 +503,14 @@ export async function runSetup(mw: BrowserMiddleware, a: {
         audit: { verdict: "REJECT", reasons: [why], auditor: "navigation-envelope" },
       } };
     }
+    // 启动/首导航失败：就地关掉自启的浏览器并交出 early 报告（见 `executor-setup-launch.ts`）。
     if (ownsBrowser) {
-      // PORT NOTE 5: `sync_playwright()` has no twin; the module IS the
-      // connection. Use the injected pw when given, else the imported one.
-      let pw = pwIn;
-      if (pw === null) { const mod = await import("playwright"); pw = { chromium: mod.chromium as unknown as PwLike["chromium"] }; }
-      browser = (await browserEnv.launch(pw, true)) as unknown as BrowserHandle;
-      page = (await browser.newPage()) as AnyPage;
+      const launched = await launchOwnedBrowser(instruction, pwIn);
+      if (launched.report !== null) {
+        if (verbose) console.log(`  -> REFUSED before any step: ${launched.report.stop_reason}`);
+        return { kind: "early", browser: null, report: launched.report };
+      }
+      browser = launched.browser; page = launched.pg;
     }
     const pg = page as AnyPage;
     /**
@@ -532,11 +531,11 @@ export async function runSetup(mw: BrowserMiddleware, a: {
       mw._state.current = fp; return fp;
     };
     if (!skipNavigation) {
-      await pg.goto(startUrl, { waitUntil: "domcontentloaded", timeout: mw.gotoTimeout }); mw._state.navEpoch += 1;
-      // S2：导航会丢掉 window 上下文——observer 在 goto 后重装（幂等；只作传感器）。
-      if (mw.settlePolicy !== null) await installSettle(pg as unknown as SettlePage);
-      if (typeof settleMs === "number" && settleMs > 0) {
-        await new Promise((r) => setTimeout(r, settleMs));
+      const failed = await setupNavigate(mw, instruction, pg, startUrl, settleMs);
+      if (failed !== null) {
+        await closeOwnedBrowser(browser, ownsBrowser);
+        if (verbose) console.log(`  -> REFUSED before any step: ${failed.stop_reason}`);
+        return { kind: "early", browser: null, report: failed };
       }
     }
     if (hostGate && hostGate.length) {

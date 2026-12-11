@@ -34,10 +34,19 @@ export const OPENAI_DECISIONS_DEFAULT_MODEL = "gpt-6-luna";
 export interface OpenAIDecisionsOptions {
   /** 完整端点（已归一成 `…/v1/decisions`）。 */
   endpoint: string;
+  /**
+   * 端点**每次现读**（与 System One 同一纪律：启动后改配置也生效）。给了就以它为准，
+   * `endpoint` 只作静态缺省（测试/直连）。返回 null = 没配地址。
+   */
+  resolveEndpoint?: () => string | null;
   model?: string;
   apiKey?: string;
+  /** 密钥**每次现读**（同端点：运行期轮换/改配置生效）；缺省用上面的 `apiKey` 静态值。 */
+  resolveApiKey?: () => string | null;
   floor?: number;
   timeoutMs?: number;
+  /** 额外请求头，每次现读（`AMBERFLOW_DECISION_HEADERS`；路由头与 Authorization 分开）。 */
+  resolveHeaders?: () => Record<string, string> | null;
   /** 解析期健康检查（缺地址/缺 key 等）；由统一配置层传入。 */
   configError?: () => string | null;
   fetchImpl?: typeof fetch;
@@ -50,6 +59,10 @@ export function normalizeOpenAIDecisionsEndpoint(raw: string): string {
   const url = new URL(withScheme);
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error(`服务地址必须是 http(s) URL（收到 ${JSON.stringify(raw)}）`);
+  }
+  // userinfo 会被原样带进错误消息（`不可达（${endpoint}）`）与 report：凭据走 `_API_KEY`，不进 URL。
+  if (url.username !== "" || url.password !== "") {
+    throw new Error(`服务地址不能带 user:password（凭据请用 AMBERFLOW_DECISION_API_KEY）`);
   }
   if (url.search !== "" || url.hash !== "") {
     throw new Error(`服务地址不能带查询串/片段（收到 ${JSON.stringify(raw)}）`);
@@ -152,15 +165,30 @@ async function pickInput(req: ChoiceRequest): Promise<string> {
  * 具体协议由统一配置的 `AMBERFLOW_DECISION_PROTOCOL` 决定。
  */
 export function openaiDecisionsProvider(opts: OpenAIDecisionsOptions): DecisionProvider {
-  const endpoint = opts.endpoint;
+  const staticEndpoint = opts.endpoint;
   const model = opts.model?.trim() || OPENAI_DECISIONS_DEFAULT_MODEL;
   const apiKey = opts.apiKey?.trim() ?? "";
   const timeoutMs = opts.timeoutMs ?? DECISION_REQUEST_TIMEOUT_MS;
   const doFetch = opts.fetchImpl ?? fetch;
 
   async function ask(input: string, questions: Array<Record<string, unknown>>): Promise<OpenAIDecisionsReply> {
+    // 端点/密钥/请求头**每次现读**：服务地址与凭据可以在进程运行期间被配置层改写，构造期冻结
+    // 会让"改了配置要重启"变成静默的旧值。
+    let endpoint: string | null;
+    try {
+      endpoint = opts.resolveEndpoint === undefined ? staticEndpoint : opts.resolveEndpoint();
+    } catch (e) {
+      // 归一化的畸形 URL/查询串/userinfo 在这一层抛：那是配置错误，不是网络故障。
+      throw new Error(`统一决策服务（OpenAI Decisions）配置错误：${(e as Error).message}`);
+    }
+    if (endpoint === null || endpoint === "") {
+      throw new Error("统一决策服务（OpenAI Decisions）没有配置地址：设 AMBERFLOW_DECISION_BASE_URL"
+        + "（也可直接给完整 …/v1/decisions）");
+    }
     const headers: Record<string, string> = { "content-type": "application/json" };
-    if (apiKey !== "") headers.authorization = `Bearer ${apiKey}`;
+    const liveKey = (opts.resolveApiKey === undefined ? apiKey : (opts.resolveApiKey() ?? "").trim());
+    if (liveKey !== "") headers.authorization = `Bearer ${liveKey}`;
+    Object.assign(headers, opts.resolveHeaders?.() ?? {});
     let res: Response;
     try {
       res = await doFetch(endpoint, {
@@ -169,12 +197,24 @@ export function openaiDecisionsProvider(opts: OpenAIDecisionsOptions): DecisionP
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (e) {
+      // 地址归一化（畸形 URL/查询串）在这一层也可能抛：那是配置错误，不是网络故障——
+      // 分开说，否则兜底方会去查网线。
+      const msg = (e as Error).message;
+      if (/服务地址/.test(msg)) throw new Error(`统一决策服务（OpenAI Decisions）配置错误：${msg}`);
       throw new Error(`统一决策服务（OpenAI Decisions）不可达（${endpoint}）：`
-        + `${(e as Error).message}。检查网络与 AMBERFLOW_DECISION_BASE_URL。`);
+        + `${msg}。检查网络与 AMBERFLOW_DECISION_BASE_URL。`);
     }
-    const json = (await res.json().catch(() => null)) as OpenAIDecisionsReply | null;
+    // 响应体先按文本读一次再解析：非 JSON 的 2xx 不能静默变成"没答/低分"——那是把基础设施
+    // 故障（网关登录页、HTML 错误页）伪装成模型意见；非 JSON 的错误体原文也能进错误消息。
+    const raw = await res.text().catch(() => "");
+    let json: OpenAIDecisionsReply | null = null;
+    try { json = raw === "" ? null : (JSON.parse(raw) as OpenAIDecisionsReply); } catch { /* 非 JSON：走下方透传 */ }
     if (!res.ok) throw new Error(`统一决策服务（OpenAI Decisions）返回 ${res.status}：${errorText(json, res.status)}`);
-    return json ?? {};
+    if (json === null) {
+      throw new Error(`统一决策服务（OpenAI Decisions）返回 ${res.status}，但响应体不是 JSON：`
+        + `${raw.trim().slice(0, 200) || "（空 body）"}`);
+    }
+    return json;
   }
 
   async function predicate(state: string, instructions: string): Promise<number | null> {

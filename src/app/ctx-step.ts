@@ -9,11 +9,40 @@ import { validateCommands } from "../engine/actions.ts";
 import { urlOf } from "../engine/extraction.ts";
 import type { PageLike } from "../engine/extraction.ts";
 import { checkSignal } from "../engine/signals.ts";
+import { isChromeErrorPage } from "../engine/nav-error.ts";
 import type { CommandDecl, DomSignal, TargetDecl } from "./kit.ts";
 import { StopError } from "./ctx-types.ts";
-import type { StepResult } from "./ctx-types.ts";
+import type { CtxDeps, StepResult } from "./ctx-types.ts";
 import { resolveCtxUrl, samePage, normalizeCommandIds, targetOptions } from "./ctx-validate.ts";
 import type { CtxRuntime, TabPage } from "./ctx-runtime.ts";
+
+/**
+ * 直接导航**真的落地**才建立入口（与 `navigate()` 同一纪律：失败的直接导航不烧入口槽，
+ * 同目标的下一次尝试仍按入口放行）。两个"没落地"的事实：
+ *   - 执行器早停在 goto 之前（本次 run 的导航代数仍为 0）；
+ *   - goto 落在浏览器错误页上（`chrome-error:`，`urlOf` 给的是错误页地址）。
+ * 调用点必须在本步 newTab 采用可能换页**之前**（换页后读的就不是入口页了）。
+ */
+function markLandedIfDirect(rt: CtxRuntime, session: { page: unknown }, req: { url?: string }, walkKeepPage: boolean, startUrl: string): void {
+  if (req.url === undefined || walkKeepPage) return;
+  if (rt.deps.mw().stateNavEpoch() <= 0) return;
+  if (isChromeErrorPage(urlOf(session.page as never) || startUrl)) return;
+  rt.markDirectNavLanded();
+}
+
+/**
+ * 步级槽位袋 = 运行级袋 ∪ 本步 `slots`；顺带把**本步新引入的敏感值**交给运行面的收集器。
+ * 不给的话，步级声明的密码只对执行器的 effect 读回可见，`ctx.log`/desc/tool stdout/result
+ * 的掩码清单里没有它（运行级清单在 step 之前就已算好）。
+ */
+function noteStepSecrets(deps: CtxDeps, bag: Record<string, string>): Record<string, string> {
+  if (deps.collectSecrets !== undefined && deps.secretSlotKeys !== undefined) {
+    const keys = deps.secretSlotKeys;
+    const values = Object.entries(bag).filter(([k]) => keys.has(k)).map(([, v]) => String(v));
+    if (values.length > 0) deps.collectSecrets(values);
+  }
+  return bag;
+}
 
 export async function runOneStep(rt: CtxRuntime, desc: string, req: {
     url?: string; done: DomSignal | Record<string, unknown>; act?: TargetDecl | CommandDecl[];
@@ -22,7 +51,7 @@ export async function runOneStep(rt: CtxRuntime, desc: string, req: {
     forceAct?: boolean; force?: boolean; staleRetry?: boolean; rehydrateRescan?: boolean;
     newTab?: { urlContains?: string };
 }): Promise<StepResult> {
-  const { deps, slots, budget, hosts, pageState, signalHosts, markDirectNavLanded, navGate, assertOpen, contextPages, listTabs, bounded, checkBudget, record, paceBeforeStep } = rt;
+  const { deps, slots, budget, hosts, pageState, signalHosts, navGate, assertOpen, contextPages, listTabs, bounded, checkBudget, record, paceBeforeStep } = rt;
 
 
     assertOpen(`ctx.step(${JSON.stringify(desc)})`);
@@ -110,8 +139,7 @@ export async function runOneStep(rt: CtxRuntime, desc: string, req: {
       return result;
     }
     const opts: Record<string, unknown> = {
-      goalSignalFn: (p: unknown) => checkSignal(p as never, req.done as never),
-      page: session.page,
+      goalSignalFn: (p: unknown) => checkSignal(p as never, req.done as never),      page: session.page,
       // 不带 url = 决策语句在当前页上执行；带 url 才先导航。整页重载会丢 SPA 状态。
       // walk 的同页重锚（walkKeepPage）走同一条「当前页」路径（A6）。
       ...(req.url === undefined || walkKeepPage ? { skipNavigation: true } : {}),
@@ -133,7 +161,7 @@ export async function runOneStep(rt: CtxRuntime, desc: string, req: {
       // walk 同页重锚没有 goto（页面早已就位），与不带 url 的步同待遇。
       ...(req.url === undefined || walkKeepPage ? {} : { settleMs: 700 }),
       pw: session.pw,
-      slots: { ...slots, ...(req.slots ?? {}) },
+      slots: noteStepSecrets(deps, { ...slots, ...(req.slots ?? {}) }),
       // U1：步级显式值袋（缺省不出现 = 既有行为逐字节不变；执行器只在决策步值请求里用）。
       ...(req.values === undefined ? {} : { values: req.values }),
       verbose: deps.verbose === true,
@@ -171,6 +199,7 @@ export async function runOneStep(rt: CtxRuntime, desc: string, req: {
     }
     deps.onRunReport?.(rep);
     budget.stepsUsed += 1;
+    markLandedIfDirect(rt, session, req, walkKeepPage, startUrl);
     // ---- F2 newTab ②：动作后短暂等待新标签并自动采用（读面 + 动作面），done 在新标签上判定 ----
     // 声明了 newTab 且没有命中已存标签时执行；没有新标签出现 = rep 原样（正常 done 判定，
     // 如实失败）。已在途的 executor 轮询即"短暂等待"（动作后 done 窗口内新 tab 已 commit）。
@@ -214,8 +243,6 @@ export async function runOneStep(rt: CtxRuntime, desc: string, req: {
     // 否则 `ctx.step({url?})` 会把上一页当成当前页（实测：Maps 已打开，下一步却又回到 google.com）。
     const landed = urlOf(session.page) || startUrl;
     rt.currentUrl = landed;
-    // 入口只在**真的发生直接导航**时建立（无 url 的步没有 goto，不烧入口槽）。
-    if (req.url !== undefined && !walkKeepPage) markDirectNavLanded();
     const landedState = pageState.update(session.page as unknown as PageLike, "settled");
     const reason = typeof rep.stop_reason === "string" && rep.stop_reason ? rep.stop_reason : undefined;
     // when 守卫不成立的步（rep.skipped）= “不适用”，不是“完成”：执行器在计划层把它记成

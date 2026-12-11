@@ -25,7 +25,8 @@
  */
 import { type EffectivePolicy, declaredPageUrls, preflightConfig, probeCompatDecisionPlane, promptManualOnTty, resolvePace, resolveRunPolicy } from "./app-runner-policy.ts";
 import { appStopContextFields, rememberAppStopContext } from "./app-stop-context.ts";
-import { type AppInvariantResult, type AppRunOptions, type AppRunResult, type AppSourceResult, type ToolStepResult, asAfterSignature, cleanStampAttrs, summarizeDecisions, invariantsFromTrace } from "./app-runner-types.ts";
+import { type AppInvariantResult, type AppRunOptions, type AppRunResult, type AppSourceResult, type ToolStepResult, cleanStampAttrs, summarizeDecisions, invariantsFromTrace } from "./app-runner-types.ts";
+import { projectStepTraces } from "./app-runner-step-traces.ts";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MockAuditor, type TraceStep } from "../engine/audit.ts";
@@ -40,7 +41,7 @@ import { paceNonDefault } from "../support/pace.ts";
 import { createShadowRecorder, isRescueShadowEnabled, type ShadowRecorder } from "./intervention-shadow.ts";
 import { shadowManualOutcome, RescueRequestBuilder, lastManualFactsFromTrace, rescueField } from "./intervention-adapter.ts";
 import { loadSource } from "../data/datasource.ts";
-import { BrowserMiddleware, browserSession, type BrowserSession, type DecisionStateMetrics, type ExecutedAction, type SkippedAction, type StepStateRecord } from "../engine/executor.ts";
+import { BrowserMiddleware, browserSession, type BrowserSession, type DecisionStateMetrics } from "../engine/executor.ts";
 import { lastXvfbProblem, startHeadfulDisplay, type HeadfulDisplayHandle } from "./headful-display.ts";
 import { urlOf } from "../engine/extraction.ts";
 import { runExecution } from "../engine/run-execution.ts";
@@ -54,7 +55,7 @@ import type {  CtxDeps  } from "./ctx-types.ts";
 import type {  MiddlewareOptions  } from "../engine/executor-types.ts";
 import { createReplayCtx } from "./ctx-replay.ts";
 import { buildMiddleware } from "./middleware-factory.ts";
-import { finishTrace, inputsSha256, newTrace, readTrace, replayCompatibility, writeTrace, type TraceEvent } from "./trace.ts";
+import { finishTrace, inputsSha256, newTrace, readTrace, replayCompatibility, writeTrace, type AppTrace } from "./trace.ts";
 import { DatasetStore } from "../engine/dataset.ts";
 // 报告渲染区（appReportMarkdown/appReportHtml/invariantVerdictMd 等）拆到 app-report-view.ts（F7）；
 // re-export 维持既有导出面不变（session-runtime/main 等调用方零改动）。
@@ -129,6 +130,8 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
   /** navigation_forbidden 的结构化证据（StopError.diagnostics 原样透出；缺省 undefined）。 */
   let stopDiagnostics: Record<string, unknown> | undefined;
   let invariants: AppInvariantResult[] = [];
+  /** `--replay` 的录制证据（重放分支读入；写 `--emit-trace` 时原样带 `replay:true` 落盘）。 */
+  let recordedTrace: AppTrace | null = null;
   // §3：策略在两条分支外声明（重放分支不构造执行器，但产物字段的形状要一致）。
   let policy: EffectivePolicy | null = null;
   let anyDeclared = false;
@@ -167,8 +170,13 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
   let headfulDisplay: HeadfulDisplayHandle | null = null;
   /** 每次 ctx.step/arrive 的执行报告 → 决策账（与 runApp 同一份 `summarizeDecisions`）。 */
   const decisionSteps: TraceStep[] = [];
-  /** 每个 `ctx.step` 一次 mw.run；这里按调用顺序保留它的动作 trace，供 step_traces 补 hows/descs/methods。 */
-  const decisionStepGroups: TraceStep[][] = [];
+  /**
+   * 每个跑了执行器的 `ctx.step` 一次 mw.run；按**它自己的 trace 事件序号**（`at`）配对动作
+   * trace，供 step_traces 补 hows/descs/methods。不能按"第几个 step 事件"顺序配对：newTab
+   * 采用已有标签、navigation_forbidden 闸门也会落 `call:"step"` 事件但没有执行器 run，顺序
+   * 配对会把后一步的动作证据错记到它们头上。
+   */
+  const decisionStepGroups: Array<{ at: number; steps: TraceStep[] }> = [];
   // §8 步 2 影子记录器：仅 AMBERFLOW_RESCUE_SHADOW=1 创建；收尾 flush 到 outDir/rescue-shadow.json（失败静默）。
   let rescueShadow: ShadowRecorder | null = null;
   /**
@@ -206,6 +214,7 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
     rescueShadow = isRescueShadowEnabled() ? createShadowRecorder(runId) : null;
     if (opts.replayTrace !== undefined) {
       const recorded = readTrace(opts.replayTrace);
+      recordedTrace = recorded;
     const problems = replayCompatibility(recorded, {
       app: pack.id, script_sha256: loaded.scriptSha256, inputs_sha256: inputs,
     });
@@ -327,6 +336,11 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
       slots: slots as Record<string, string>,
       runtime: run.scope.runtime,
       ensureSession: () => run.session(), mw: getMw, trace, toolRunner,
+      // 步级 `slots` 里新出现的敏感值也要进收尾掩码清单（同一个数组被 `ctx.log` 与 result 深扫读取）。
+      secretSlotKeys: secretKeys,
+      collectSecrets: (values) => {
+        for (const v of values) if (v !== "" && !secretValues.includes(v)) secretValues.push(v);
+      },
       // T2：脚本路径与声明式旅程共享同一份运行级数据集（ctx.run 的 returns 写这里）。
       dataset,
       allowSources: opts.sources !== false,
@@ -359,7 +373,10 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
       onRunReport: (rep) => {
         const steps = rep.steps as TraceStep[];
         decisionSteps.push(...steps);
-        decisionStepGroups.push(steps); rememberAppStopContext(captured, rep);
+        // ctx-step 在 run 之后只读页面（标签枚举/信号求值）就落本步事件，中间不落别的
+        // 事件——所以这次 run 的 step 事件序号 = 下一条事件的序号（pushEvent 从 1 起编）。
+        decisionStepGroups.push({ at: trace.events.length + 1, steps });
+        rememberAppStopContext(captured, rep);
       },
       ...(opts.maxSteps === undefined ? {} : { maxSteps: opts.maxSteps }),
       // A6 walk：旗标只进 flow 应用路径；缺省关 = ctx 与产物逐字节不变。
@@ -375,6 +392,7 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
         },
       } : {}),
       verbose,
+      secretValues,
     });
     try {
       await loaded.flow(ctx);
@@ -429,7 +447,10 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
       rejectedConfMetrics = facts.rejectedAskConf;
     }
   }
-    invariants = invariantsFromTrace(trace, pack ?? {});
+    // 重放分支自己在分支里按**录制轨迹**算过不变量；重放的 ctx 只读录制轨迹、不往活轨迹
+    // 落事件，这里再按活轨迹算一遍会把它们全部覆盖成"不成立"——重放一次成功运行会变成
+    // invariant_failed 的假红（missing_done 那道闸同样只对真跑面生效）。
+    if (opts.replayTrace === undefined) invariants = invariantsFromTrace(trace, pack ?? {});
     partial = run.budgetExhausted(stopCode);
     captured.policy = policy;
     captured.anyDeclared = anyDeclared;
@@ -477,94 +498,28 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
     ...(stopReason === undefined ? {} : { stop_reason: stopReason }),
     invariants_ok: invariants.every((i) => i.held),
   });
-  const tracePath = opts.emitTrace === undefined ? undefined : writeTrace(opts.emitTrace, scrubSecrets(trace, secretValues));
+  // `--emit-trace` 写的是**引擎本次运行**的轨迹。重放没有自己的轨迹（只有录制证据），写一份空的
+  // `{events: []}` 绿轨迹会被后来者当成真跑证据——所以重放落盘录制证据并打上 `replay:true`。
+  const tracePath = opts.emitTrace === undefined ? undefined
+    : recordedTrace !== null
+      ? writeTrace(opts.emitTrace, { ...(scrubSecrets(recordedTrace, secretValues) as AppTrace), replay: true })
+      : writeTrace(opts.emitTrace, scrubSecrets(trace, secretValues));
   if (verbose) {
     console.log(`=== app ${pack.id} (script/flow) ===`);
     for (const ev of trace.events) {
       if (ev.call === "log") continue;
-      console.log(`  ${String(ev.i).padStart(2, " ")}. ${ev.call}${ev.desc ? ` ${ev.desc}` : ""}${ev.url ? ` → ${ev.url}` : ""}`
+      // stdout 与 result / trace 同一纪律：事件的 desc / url 可能被脚本拼进敏感槽位值。
+      const desc = ev.desc === undefined ? undefined : scrubSecrets(ev.desc, secretValues);
+      const url = ev.url === undefined ? undefined : scrubSecrets(ev.url, secretValues);
+      console.log(`  ${String(ev.i).padStart(2, " ")}. ${ev.call}${desc ? ` ${desc}` : ""}${url ? ` → ${url}` : ""}`
         + `${ev.ok === false ? ` [${ev.stop_code ?? "failed"}]` : ""}`);
     }
   }
 
-  // 08-C：flow 路径的进程步（run/dangerous）同样进 step_traces——记录层一直有事件
-  // （ctx.ts runTool/声明形式各有 pushEvent），缺的只是这里的投影准入；成功步嵌套
-  // result 无 stop_code（B6 口径），失败行带 stop_code，作者不再只能靠脚本自 log。
-  // A3/S3：四原语（scrollList/expand/setRange/collect）各计 1 个 flow step——投影口径必须与
-  // `ctx.budget.stepsUsed` 一致，否则"用了预算的 flow"会在产物里显示成 0 step。
-  // A5：`tab` 事件里只有 `action="switch"` 计步；`action="list"`（ctx.tabs）是免费只读观察。
-  const FLOW_STEP_CALLS = new Set(["step", "arrive", "scrollList", "expand", "setRange", "collect"]);
-  const isFlowStepEvent = (e: TraceEvent): boolean =>
-    FLOW_STEP_CALLS.has(e.call) || (e.call === "tab" && e.action === "switch");
-  const stepEvents = trace.events.filter((e) =>
-    isFlowStepEvent(e)
-    || e.call === "manual" || e.call === "run" || e.call === "dangerous");
-  const stepCount = trace.events.filter(isFlowStepEvent).length;
-  const manualSteps = trace.events.filter((e) => e.call === "manual").map((e, i) => ({
-    index: i,
-    desc: e.desc ?? "",
-    done: e.ok === true,
-    ...(e.ok === true && typeof e.result === "object" && e.result !== null
-      && (e.result as Record<string, unknown>)["attested"] === true ? { attested: true } : {}),
-    ...(e.stop_code === undefined ? {} : { reason: e.stop_code }),
-  }));
-  const TRANSIENT_STOP_CODES = new Set([
-    "page_not_ready", "space_empty", "action_space_exhausted", "low_confidence",
-    "no_progress", "stale_ref", "hint_matched_nothing",
-  ]);
-  let stepActionCursor = 0;
-  const stepTraces: NonNullable<AppRunResult["step_traces"]> = stepEvents.map((e, i) => {
-    const laterOk = stepEvents.slice(i + 1).find((s) => s.ok === true);
-    const recovered = e.ok === false
-      && e.stop_code !== undefined && TRANSIENT_STOP_CODES.has(e.stop_code)
-      && laterOk !== undefined;
-    // 只给 `ctx.step` 补动作证据；`ctx.arrive` / `ctx.manual` 不走 mw.run，没有动作 trace。
-    const group = e.call === "step" ? decisionStepGroups[stepActionCursor++] ?? [] : [];
-    const executed = group.filter((s) => s.executed === true);
-    // A1 子改动③：after 签名与 hows 一一对齐；全 null 时整字段省略（产物最小纪律）。
-    const afters = executed.map((s) => asAfterSignature(s.after));
-    // A1：动作执行证据来自该步的 trace event result（ctx 从 RunReport 原样透出；缺省不出现）。
-    const evResult = (typeof e.result === "object" && e.result !== null && !Array.isArray(e.result))
-      ? e.result as Record<string, unknown>
-      : {};
-    const evExecuted = evResult["executed"];
-    const evExecActions = evResult["executed_actions"];
-    const evSkipped = evResult["skipped_actions"];
-    const evPreheld = evResult["done_preheld"];
-    const evWarnings = evResult["warnings"];
-    const evState = evResult["state"];
-    // when 守卫跳过的步（ok:false + precondition_skipped）不是失败：与声明式路径同一口径记成
-    // "skipped"（见上方 rep.skipped 分支），审计者扫表即可分清“执行完成/不适用/失败”。
-    const skippedStep = e.ok === false && e.stop_code === "precondition_skipped";
-    return {
-      index: i,
-      id: e.id ?? null,
-      desc: e.desc ?? "",
-      status: recovered ? "recovered" : (e.ok === false ? (skippedStep ? "skipped" : "failed") : "done"),
-      hows: executed.map((s) => String(s.how ?? "")),
-      descs: executed.map((s) => String(s.desc ?? "")),
-      methods: group.map((s) => String(s.method ?? "")).filter(Boolean),
-      ...(afters.some((a) => a !== null) ? { afters } : {}),
-      ...(e.url === undefined ? {} : { url: e.url }),
-      // `dom_goal_signal` 这类是“done 已成立”的执行事实，不是失败；成功步不把它渲染成停因。
-      ...(e.ok === false && e.stop_code !== undefined ? { stop_code: e.stop_code } : {}),
-      ...(e.result === undefined ? {} : { result: e.result }),
-      ...(recovered ? { recovered: true, recovered_by: laterOk!.id ?? laterOk!.desc ?? null } : {}),
-      ...(typeof evExecuted === "boolean" ? { executed: evExecuted } : {}),
-      ...(Array.isArray(evExecActions) && evExecActions.length
-        ? { executed_actions: evExecActions as ExecutedAction[] } : {}),
-      ...(Array.isArray(evSkipped) && evSkipped.length
-        ? { skipped_actions: evSkipped as SkippedAction[] } : {}),
-      ...(typeof evPreheld === "boolean" ? { done_preheld: evPreheld } : {}),
-      ...(Array.isArray(evWarnings) && evWarnings.length
-        ? { warnings: evWarnings.map(String) } : {}),
-      ...(evState !== null && typeof evState === "object" && !Array.isArray(evState)
-        ? { state: evState as StepStateRecord } : {}),
-    };
-  });
+  // 08-C / A3 / A5：step_traces 的投影准入与预算口径一致性见 `app-runner-step-traces.ts`。
+  const { stepTraces, stepCount, manualSteps } = projectStepTraces(trace, decisionStepGroups);
   /**
-   * S1 run summary warnings：执行器已把前进性 flags 写成 step warnings（单一出处），
-   * 这里只做**跨步去重/汇总**——不重新判 flags、不改完成真值。
+   * S1 run summary warnings：执行器已把前进性 flags 写成 step warnings（单一出处），   * 这里只做**跨步去重/汇总**——不重新判 flags、不改完成真值。
    */
   const runWarnings: string[] = [];
   {
@@ -715,7 +670,7 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
     slots: maskSecretSlots(slots, secretKeys),
     // 步数只计 step/arrive（预算面）；只读观察调用免费不占预算（F10 口径），
     // 但审计上照样发生了——一行标注，避免「步骤 0」被误读成「什么都没跑」。
-    completed: `${trace.events.filter(isFlowStepEvent).length} step(s) via flow(ctx)`
+    completed: `${stepCount} step(s) via flow(ctx)`
       + `${(() => {
         const free = trace.events.filter((e) =>
           e.call === "read" || e.call === "extract" || e.call === "holds" || e.call === "waitFor"
@@ -786,6 +741,8 @@ export async function runScriptApp(loaded: LoadedScriptApp, opts: ScriptRunOptio
       steps: stepCount,
       script_sha256: loaded.scriptSha256,
       plan_sha256: loaded.planSha256,
+      // 重放：结论与不变量来自**录制证据**（用户作用域输入），不是本次引擎的验证。
+      ...(recordedTrace === null ? {} : { replay: true }),
       ...(tracePath === undefined ? {} : { trace_path: tracePath }),
       ...(stopCode === undefined ? {} : { stop_code: stopCode }),
       ...(stopReason === undefined ? {} : { stop_reason: stopReason }),

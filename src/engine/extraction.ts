@@ -27,17 +27,12 @@ import { elemFrameStamp, frameChainOf, frameGateExcludes, frameOriginOf, frameSc
 export { elemFrameStamp, frameChainOf, frameInHostsEnvelope, frameScopeMatches, frameScopeMatchesFrame, frameOriginOf } from "./frame-scope.ts";
 // 内嵌 JS 探针区（COLLECT_JS/PASS_*…）拆到 pool-js.ts（F6）；导出面不变，这里读回同一份。
 import { PASS_OBSERVE, PASS_WINDOW, PASS_UNDERLOAD, PASS_META, PASS_HINT, PASS_HINT_PROBE, PASS_LISTENER_FINGERPRINT } from "./pool-js.ts";
+import { evaluateJson } from "./page-transport.ts"; import { arrayField, noteFrameFailure, type FrameFailure } from "./transport-failures.ts";
 // FW8 身份回捞区（identityHintInfo/identityLookup 等）拆到 identity.ts（F6）；
 // 这里 re-export 维持既有导出面不变（executor 等既有调用方零改动）。
-export {
-  identityHintInfo, identityLookup, formatIdentityCandidates,
-} from "./identity.ts";
+export { identityHintInfo, identityLookup, formatIdentityCandidates } from "./identity.ts";
 export type { IdentityCandidate, IdentityHintInfo, IdentityLookupResult } from "./identity.ts";
-export {
-  COLLECT_JS, BUCKET_HELPERS_JS, WINDOW_AUDIT_JS, VIEWPORT_UNDERLOAD_JS, LABEL_HELPERS_JS,
-  EXTRACT_JS, OBSERVE_JS, PASS_EXTRACT, PASS_OBSERVE, PASS_WINDOW, PASS_UNDERLOAD,
-  PASS_META, PASS_NEAR, PASS_HINT, PASS_HINT_PROBE, FN_TAG, FN_FIRST, FN_WRAPPER,
-} from "./pool-js.ts";
+export { COLLECT_JS, BUCKET_HELPERS_JS, WINDOW_AUDIT_JS, VIEWPORT_UNDERLOAD_JS, LABEL_HELPERS_JS, EXTRACT_JS, OBSERVE_JS, PASS_EXTRACT, PASS_OBSERVE, PASS_WINDOW, PASS_UNDERLOAD, PASS_META, PASS_NEAR, PASS_HINT, PASS_HINT_PROBE, FN_TAG, FN_FIRST, FN_WRAPPER } from "./pool-js.ts";
 import { ADMIT_SEL, POOL_SEL, SURFACE_SELECTORS, admitSelectorWithJsFor, type SurfacePolicy } from "./surface.ts";
 
 /* ---- 纯区外搬（本轮拆分）：导出面由此处 re-export，既有 importer 零改动 ---- */
@@ -54,9 +49,7 @@ export type {
 export { BUCKET_FILL_ORDER, BUCKET_ORDER, POOL_QUOTAS, QUOTA_MODE_QUOTAS, QUOTA_MODE_WIDE_QUOTAS, WIDE_QUOTAS } from "./elem-model.ts";
 export { firstOf, framesOf, urlOf } from "./page-shapes.ts";
 
-export {
-  countAnyFrame, rowStatsAnyFrame, frameAt, frameGateOf, frameScopeEvidenceOf, framesScopedPage, locatorAnyFrame, splitFrameSuffixFromSelector,
-} from "./frame-scope.ts";
+export { countAnyFrame, rowStatsAnyFrame, frameAt, frameGateOf, frameScopeEvidenceOf, framesScopedPage, locatorAnyFrame, splitFrameSuffixFromSelector } from "./frame-scope.ts";
 export type { FrameGate, FrameScopeEvidence, SplitSelectorFrameSuffix } from "./frame-scope.ts";
 
 /* page 形状类型已下沉 L0（src/support/page-like.ts）：这里 re-export 保持既有 importer 不变。 */
@@ -231,7 +224,7 @@ export async function observeElements(
     includeStructure?: boolean;
     surface?: SurfacePolicy;
   },
-): Promise<{ rows: ObserveRawRow[]; total: number; frames: string[]; badSelector?: string }> {
+): Promise<{ rows: ObserveRawRow[]; total: number; frames: string[]; badSelector?: string; frameFailures: FrameFailure[] }> {
   const sel = opts.selector ?? admitSelectorWithJsFor(opts.surface);
   const admitSel = admitSelectorWithJsFor(opts.surface);
   const allFrames = framesOf(page);
@@ -240,6 +233,8 @@ export async function observeElements(
   // `row.frame` 就是这里的下标。
   const frameUrls: string[] = [];
   const rows: ObserveRawRow[] = [];
+  // 帧级传输失败事实（有界；健康页恒为空 ⇒ 既有返回面不变）。
+  const frameFailures: FrameFailure[] = [];
   let total = 0;
   let remaining = opts.max;
   type ObserveRawResult = { rows?: ObserveRawRow[]; total?: number; bad_selector?: string };
@@ -248,19 +243,21 @@ export async function observeElements(
     frameUrls.push(frameUrlOf(frames[fi]!));
     let raw: ObserveRawResult | null = null;
     try {
-      raw = (await frames[fi]!.evaluate(PASS_OBSERVE, {
+      const sent = await evaluateJson(frames[fi]!, PASS_OBSERVE, {
         sel, max: remaining, includeHidden: opts.includeHidden === true, admitSel,
         // B 批：结构证据 opt-in；帧下标前缀在 JS 内拼进 structure_path（截断也含前缀）。
         ...(opts.includeStructure === true ? { includeStructure: true, framePrefix: `f${fi}` } : {}),
-      })) as ObserveRawResult | null;
+      });
+      if (!sent.ok) noteFrameFailure(frameFailures, fi, "observe", sent);
+      raw = sent.ok ? (sent.value as ObserveRawResult | null) : null;
     } catch {
       raw = null;   // frame detached / 无执行上下文：跳过（与候选扫描同口径）
     }
     if (raw === null) continue;
     if (typeof raw.bad_selector === "string") {
-      return { rows: [], total: 0, frames: frameUrls, badSelector: raw.bad_selector };
+      return { rows: [], total: 0, frames: frameUrls, badSelector: raw.bad_selector, frameFailures };
     }
-    for (const row of raw.rows ?? []) {
+    for (const row of arrayField<ObserveRawRow>(raw.rows, fi, "observe", "observe rows", frameFailures)) {
       row.frame = fi;
       // A 批（frame:<origin>）：观察行带帧链两字段——syntheticElem 透传后，observe 自证池
       // 才能验证（并给出）帧限定候选（R2-9：observe 自证池无链 = 永远给不出链候选）。
@@ -272,7 +269,7 @@ export async function observeElements(
     total += Number(raw.total ?? 0) || 0;
     remaining = opts.max - rows.length;
   }
-  return { rows, total, frames: frameUrls };
+  return { rows, total, frames: frameUrls, frameFailures };
 }
 
 /**
@@ -290,7 +287,8 @@ export async function windowAudit(
   let raw: WindowRaw | null = null;
   try {
     // U3：只读计数面用 ADMIT_SEL（不是池基准）；绝不用它的下标当 scan。
-    raw = (await page.evaluate!(PASS_WINDOW, { sel: admitSelectorWithJsFor(), limit, cats: SURFACE_SELECTORS })) as WindowRaw | null;
+    const sent = await evaluateJson(page, PASS_WINDOW, { sel: admitSelectorWithJsFor(), limit, cats: SURFACE_SELECTORS });
+    raw = sent.ok ? (sent.value as WindowRaw | null) : null;
   } catch {
     raw = null;
   }
@@ -337,7 +335,7 @@ export async function poolSniff(page: PageLike, sel: string = ADMIT_SEL): Promis
   type SniffRaw = { admitted?: number; focusable?: number; aria?: number; body_text?: number; ready_state?: string };
   let raw: SniffRaw | null = null;
   try {
-    raw = (await page.evaluate!((arg: { sel: string }) => {
+    const sent = await evaluateJson(page, (arg: { sel: string }) => {
       const g = globalThis as unknown as { document: any };
       const visibleCount = (sel: string): number => {
         let n = 0;
@@ -365,7 +363,8 @@ export async function poolSniff(page: PageLike, sel: string = ADMIT_SEL): Promis
         body_text: String(body ? body.innerText || "" : "").trim().length,
         ready_state: String(g.document.readyState || "unknown"),
       };
-    }, { sel })) as SniffRaw | null;
+    }, { sel });
+    raw = sent.ok ? (sent.value as SniffRaw | null) : null;
   } catch {
     raw = null;
   }
@@ -411,7 +410,8 @@ export async function viewportUnderload(
 /** Batched visibility/main flags — the fallback path's ordering input. */
 export async function candidateMeta(page: PageLike): Promise<Array<{ i: number; vis: boolean; main: boolean }>> {
   try {
-    return (await page.evaluate!(PASS_META, INTERACTIVE_ALL)) as Array<{ i: number; vis: boolean; main: boolean }>;
+    const sent = await evaluateJson(page, PASS_META, INTERACTIVE_ALL);
+    return sent.ok && Array.isArray(sent.value) ? (sent.value as Array<{ i: number; vis: boolean; main: boolean }>) : [];
   } catch {
     return [];
   }

@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { REPO } from "../support/paths.ts";
 import { decisionBaseUrl, envText } from "../support/decision-env.ts";
 import { resolveConfig } from "../support/config-store.ts";
-import { applyEnvNoOverwrite, restoreEnv } from "../support/merge-env.ts";
-import { commandHelp, commandSpec, COMMANDS, globalHelp, helpCommandsPayload, suggestion } from "./registry.ts";
+import { applyEnvNoOverwrite, restoreEnv, type MergeEnvResult } from "../support/merge-env.ts";
+import { commandHelp, commandSpec, COMMANDS, globalHelp, helpCommandsPayload, OWN_TIMEOUT_COMMANDS, suggestion } from "./registry.ts";
 import { HOME_NEXT, OVERVIEW_TEXT } from "../support/help-map.ts";
 import { makeContext, say, emitJson, type CliContext, type GlobalOptions } from "./context.ts";
 import { CliError, EXIT, formatCliError, usageError } from "./errors.ts";
@@ -31,6 +31,12 @@ interface Invocation {
   rawRest: string[];
   globals: GlobalOptions;
   explicitConfig: string | null;
+  /**
+   * `--timeout` 是否由命令自己解释（`registry.OWN_TIMEOUT_COMMANDS`）。非 undefined 时旗标已原样
+   * 放进 `rest`，`globals.timeout` 保持 null——它**不是**本次命令的墙钟，套上去只会把整条命令
+   * 按单次操作的上限掐死（`test` 的 per-case 秒数尤其明显）。
+   */
+  ownTimeout: "sec" | "ms" | undefined;
   /** 命令前出现的 -h/--help；命令后的 help 交给命令自己。 */
   helpBeforeCommand: boolean;
   version: boolean;
@@ -114,6 +120,11 @@ function parseInvocation(rawArgv: string[]): Invocation {
   const command = argv[i] ?? null;
   const rawRest = argv.slice(i + 1);
   if (rawRest.includes("--version") || rawRest.includes("-V")) version = true;
+  // 自己解析 `--timeout` 的命令面（registry.OWN_TIMEOUT_COMMANDS）：毫秒档原样留给命令，
+  // 秒档照旧记进 globals（墙钟包装 + 命令各取所需）。不在表里的命令照旧全局吞掉。
+  // 命令面在**剥掉全局旗标之后**判定（`commandPath` 同一份推导）：`apps --timeout 5000 rehearsal`
+  // 与 `apps rehearsal --timeout 5000` 必须同判，而 `test --timeout 60` 的 `60` 不是子命令。
+  const timeoutTokens: string[] = [];
   const rest: string[] = [];
   for (let j = 0; j < rawRest.length; j++) {
     const a = rawRest[j]!;
@@ -124,36 +135,42 @@ function parseInvocation(rawArgv: string[]): Invocation {
     if (a === "--timeout") {
       const value = rawRest[j + 1];
       if (value === undefined || value.startsWith("-")) {
-        throw usageError("--timeout 需要秒数", { next: ["amber --help"] });
+        throw usageError("--timeout 需要一个数值", { next: ["amber --help"] });
       }
-      globals.timeout = value;
+      timeoutTokens.push(a, value);
       j++;
       continue;
     }
-    if (a.startsWith("--timeout=")) {
-      globals.timeout = a.slice("--timeout=".length);
-      continue;
-    }
+    if (a.startsWith("--timeout=")) { timeoutTokens.push(a); continue; }
     rest.push(a);
   }
-  return { command, rest, rawRest, globals, explicitConfig: config, helpBeforeCommand, version };
+  const ownTimeout = command === null ? undefined : OWN_TIMEOUT_COMMANDS[commandPath(command, rest)];
+  if (timeoutTokens.length > 0) {
+    // 自己的旗标：原样还给命令（毫秒/秒档都不进 globals 墙钟，单位由命令自己校验）。
+    if (ownTimeout !== undefined) rest.push(...timeoutTokens);
+    else globals.timeout = timeoutTokens.length === 1 ? timeoutTokens[0]!.slice("--timeout=".length) : timeoutTokens[1]!;
+  }
+  return { command, rest, rawRest, globals, ownTimeout, explicitConfig: config, helpBeforeCommand, version };
 }
+
+/** 有子命令（第二段）的命令面：帮助/分发与命令路径共用这一份名单。 */
+const SUBCOMMAND_COMMANDS = ["apps", "config", "plan", "model", "test", "schema"];
 
 function commandPath(command: string | null, rest: string[]): string {
   if (!command) return "amber";
-  if (["apps", "config", "plan", "model", "test", "schema"].includes(command) && rest[0] && !rest[0].startsWith("-")) {
+  if (SUBCOMMAND_COMMANDS.includes(command) && rest[0] && !rest[0].startsWith("-")) {
     return `${command} ${rest[0]}`;
   }
   return command;
 }
 
-function syncConfigEnv(baseEnv: NodeJS.ProcessEnv, effective: NodeJS.ProcessEnv): { touched: string[] } {
+function syncConfigEnv(baseEnv: NodeJS.ProcessEnv, effective: NodeJS.ProcessEnv): MergeEnvResult {
   // 「已设键不覆盖」合并语义单源在 support/merge-env.ts（CLI 与原始工具入口共用）。
   return applyEnvNoOverwrite(baseEnv, effective);
 }
 
-function restoreConfigEnv(baseEnv: NodeJS.ProcessEnv, touched: string[]): void {
-  restoreEnv(baseEnv, touched);
+function restoreConfigEnv(target: NodeJS.ProcessEnv, previous: Readonly<Record<string, string | undefined>>): void {
+  restoreEnv(target, previous);
 }
 
 function reportError(ctx: CliContext, command: string, err: unknown, json: boolean): number {
@@ -378,7 +395,7 @@ export async function main(argv: string[] = process.argv.slice(2), options: Main
   };
   ctx.explicitConfig = invocation.explicitConfig;
 
-  if (ctx.globals.timeout !== null) {
+  if (invocation.ownTimeout === undefined && ctx.globals.timeout !== null) {
     const seconds = Number(ctx.globals.timeout);
     if (!Number.isFinite(seconds) || seconds <= 0) {
       return reportError(ctx, "amber", usageError("--timeout 需要正数秒", {
@@ -469,7 +486,8 @@ export async function main(argv: string[] = process.argv.slice(2), options: Main
     ctx.env.NO_COLOR = "1";
     process.env.NO_COLOR = "1";
   }
-  const { touched } = syncConfigEnv(process.env, resolved.env);
+  // 合并作用于真实 process.env，快照与还原也必须针对它（拿副本还原 = 空操作）。
+  const appliedEnv = syncConfigEnv(process.env, resolved.env);
 
   try {
     if (!command) {
@@ -485,7 +503,7 @@ export async function main(argv: string[] = process.argv.slice(2), options: Main
       return reportError(ctx, commandPath(command, invocation.rest), err, jsonRequested || ctx.globals.json);
     }
   } finally {
-    restoreConfigEnv(baseEnv, touched);
+    restoreConfigEnv(process.env, appliedEnv.previous);
     if (invocation.globals.noColor) {
       if (baseEnv.NO_COLOR === undefined) delete process.env.NO_COLOR;
       else process.env.NO_COLOR = baseEnv.NO_COLOR;

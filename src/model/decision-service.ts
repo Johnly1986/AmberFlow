@@ -187,6 +187,17 @@ export function serviceConfigError(env: NodeJS.ProcessEnv = process.env): string
   if (minOptions !== "" && (!Number.isInteger(Number(minOptions)) || Number(minOptions) < 1)) {
     return "AMBERFLOW_DECISION_MIN_OPTIONS 必须 ≥1 的整数";
   }
+  // OpenAI Decisions 协议没有"选项下限/状态上下文/score 语义/调试日志"这几个面：设了却没生效
+  // 就是"配置了没反应"，与坏值同一条纪律——解析期就说清（而不是让操作者以为它生效了）。
+  if (protocol === "openai-decisions") {
+    const ignored = ["AMBERFLOW_DECISION_MIN_OPTIONS", "AMBERFLOW_DECISION_STATE_CONTEXT",
+      "AMBERFLOW_DECISION_SCORE_KIND", "AMBERFLOW_DECISION_LOG"]
+      .filter((k) => envText(env, k) !== "");
+    if (ignored.length > 0) {
+      return `${ignored.join(" / ")} 只在 systemone 协议生效；当前 AMBERFLOW_DECISION_PROTOCOL=openai-decisions，`
+        + "这些键不会影响请求——删掉它们，或改用 systemone 协议";
+    }
+  }
   return null;
 }
 
@@ -249,9 +260,17 @@ export function decisionServiceProvider(env: NodeJS.ProcessEnv = process.env): D
   const floor = parseFloatInRange(env.AMBERFLOW_DECISION_FLOOR, "AMBERFLOW_DECISION_FLOOR");
   if (serviceProtocol(env) === "openai-decisions") {
     return openaiDecisionsProvider({
-      endpoint: normalizeOpenAIDecisionsEndpoint(serviceBaseUrl(env)),
+      // 地址**每次现读**（端点/密钥/头都跟着当前配置走）：启动后改配置也生效；地址为空/畸形
+      // 时由 configError 在解析期先说清，这里不再在构造期硬归一（那会抛裸 TypeError）。
+      endpoint: "",
+      resolveEndpoint: () => {
+        const raw = serviceBaseUrl(env);
+        return raw === "" ? null : normalizeOpenAIDecisionsEndpoint(raw);
+      },
+      resolveHeaders: () => serviceHeaders(env),
       model: serviceModel(env),
       apiKey: serviceApiKey(env),
+      resolveApiKey: () => serviceApiKey(env),
       ...(floor === null ? {} : { floor }),
       timeoutMs: Number(envText(env, "AMBERFLOW_DECISION_TIMEOUT_MS") || String(DECISION_REQUEST_TIMEOUT_MS)),
       configError: () => serviceConfigError(env),

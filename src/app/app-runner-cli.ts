@@ -16,7 +16,8 @@ import { parseRunDefaults, type RunDefaults } from "../support/run-defaults.ts";
 import { appsOutDir, ensureDir, userAppsDir } from "../support/amberflow-home.ts";
 import { dryRunFlow, loadScriptApp, type LoadedScriptApp } from "./app-script.ts";
 import { listAppDirs } from "./app-pack.ts";
-import { SECRET_SLOT_NAME, maskSecretSlots, scrubSecrets, secretSlotKeys, secretValuesFromSlots } from "./redaction.ts";
+import { maskSecretSlots, scrubSecrets, secretSlotKeys, secretValuesFromSlots } from "./redaction.ts";
+import { looksSecretName } from "../support/mask.ts";
 import { checkArtifacts, missingPieces } from "../model/model-artifacts.ts";
 import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
 import { activeProviderInfo, applySpecToRuntime, resolveProviderSpec } from "../model/decision-provider.ts";
@@ -206,7 +207,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       ...(cliString(v, "out") === undefined ? {} : { outDir: cliString(v, "out") }),
     });
     const drySecretKeys = secretSlotKeys([...declaredSlots, ...Object.keys(slots)], pack.secret_slots);
-  const drySecretValues = secretValuesFromSlots(slots, drySecretKeys);
+    const drySecretValues = secretValuesFromSlots({ ...((pack.slots ?? {}) as Record<string, string>), ...slots }, drySecretKeys);
     const planLike = {
       app: pack.id, label: pack.label, goal: pack.goal,
       mode: "flow", dry_run: true, slots: maskSecretSlots(slots, drySecretKeys), problems: dry.problems,
@@ -338,8 +339,9 @@ function parseSlotArguments(v: CliValues): { slots: Record<string, unknown> } | 
     const key = s.slice(0, i);
     cliSlotKeys.add(key);
     if (Object.prototype.hasOwnProperty.call(slots, key)) {
-      console.error(`--slot ${JSON.stringify(key)} 给了两次（${JSON.stringify(slots[key])} 与 `
-        + `${JSON.stringify(s.slice(i + 1))}）：一个槽位只能有一个值`);
+      // 合法错误也可能碰到敏感值：回显只给键名与长度，不回显明文（stderr 同样受掩码纪律约束）。
+      console.error(`--slot ${JSON.stringify(key)} 给了两次（长度 ${String(slots[key] ?? "").length} 与 `
+        + `${s.slice(i + 1).length}）：一个槽位只能有一个值`);
       return null;
     }
     slots[key] = s.slice(i + 1);
@@ -378,7 +380,7 @@ function parseSlotArguments(v: CliValues): { slots: Record<string, unknown> } | 
     }
   }
   for (const key of cliSlotKeys) {
-    if (SECRET_SLOT_NAME.test(key)) {
+    if (looksSecretName(key)) {
       console.error(`[warn] --slot ${JSON.stringify(key)} 的明文会出现在进程参数/桥 argv；敏感值请用 --slot-file（或 meta/env）`);
     }
   }

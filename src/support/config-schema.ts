@@ -179,10 +179,24 @@ export const PROVIDER_ONLY_KEYS: readonly ConfigGroupSpec[] = [
   },
 ];
 
-const SECRETISH = /API_KEY|SECRET|PASSWORD|ACCESS_TOKEN/;
+/**
+ * 配置面"像凭据的键"判据（`doctor`/`config` 的唯一掩码入口用）。
+ *
+ * 两个来源取并集，缺一不可：
+ *   - **声明**：键表里 `secret: true`（`AMBERFLOW_DECISION_HEADERS` 这种名字看不出凭据、
+ *     但值里可能带 Authorization 的键，只能靠声明）；
+ *   - **词尾**：大小写不敏感且按词尾锚定——`TOKEN_PLAN_ENDPOINT`、`AMBERFLOW_DECISION_BASE_URL`
+ *     这类名字里带敏感词、本身却不是凭据的键不能被掩码（doctor 要能读出有效配置）。
+ */
+const SECRETISH = /(?:^|[_-])(?:api[_-]?key|apikey|key|secret|password|passwd|access[_-]?token|token)$/i;
+
+/** 键表里显式声明过的凭据键（声明优先于名字猜测）。 */
+const DECLARED_SECRET = new Set<string>(
+  CONFIG_GROUPS.flatMap((g) => g.keys.filter((k) => k.secret === true).map((k) => k.key)),
+);
 
 export function isSecretKey(key: string): boolean {
-  return SECRETISH.test(key);
+  return DECLARED_SECRET.has(key) || SECRETISH.test(key);
 }
 
 /** doctor/config 的唯一掩码入口：秘密只留长度。 */

@@ -30,7 +30,7 @@ import type { PickProposal } from "./executor-types.ts";
 import { urlOf } from "./page-shapes.ts";
 import { effectiveNotes, hasSiteFactsNotes } from "./decision-request.ts";
 import { WIDE_QUOTAS, ariaInteractiveLines, criteriaView } from "./extraction.ts";
-import { WIDER_ELEMENTS, WIDER_ELEMENTS_MAX, describeActionError } from "./executor-pure.ts";
+import { WIDER_ELEMENTS, WIDER_ELEMENTS_MAX, describeActionError, sigEq } from "./executor-pure.ts";
 import { runWindowEscalationRung } from "./window-escalation.ts";
 import type { BrowserMiddleware } from "./executor.ts";
 import { drivingGoalText, type DecisionHistoryStep } from "./decision-goal-text.ts";
@@ -492,6 +492,46 @@ export async function askPick(
 
 
 /**
+ * 按元素签名在 `view` 里找 `from[ref]` 那个元素的新键。ref 是位置键（每次抽池重排），换视图后
+ * 同一个键已经是另一个元素——禁选表因此才要 `pruneForbids`。找不到 = 该元素不在新视图里；
+ * **签名在视图里不唯一**（同 tag/同 label/无 data-test 的两个"删除"按钮）= 迁移有歧义，同样
+ * 返回 null：宁可退回旧视图或停，也不猜一个位置（猜错就是点到另一个元素）。
+ */
+export function carryRef(view: ElemPool, from: ElemPool, ref: string): string | null {
+  const el = from[ref];
+  if (el === undefined) return null;
+  const sig = esig(el);
+  // 旧池里签名就不唯一 = 这个提名本身无法用签名表达（同 tag/同 label/无 data-test 的 N 行"删除"），
+  // 迁移必然是猜。新池唯一也不行：唯一命中可能只是恰好共享签名的兄弟元素。
+  let inFrom = 0;
+  for (const candidate of Object.values(from)) if (sigEq(esig(candidate), sig)) inFrom++;
+  if (inFrom > 1) return null;
+  let hit: string | null = null;
+  for (const [key, candidate] of Object.entries(view)) {
+    if (!sigEq(esig(candidate), sig)) continue;
+    if (hit !== null) return null;   // 新池里不唯一：无法确定是哪一个
+    hit = key;
+  }
+  return hit;
+}
+
+/**
+ * 视图换池后处理**保留下来的提名**（新池的意见没被采纳时 `st.ref` 仍是旧视图的位置键）：
+ *   - 新视图里找得到同一元素 → `st.ref` 改指新键；
+ *   - 找不到且 `keepView`（新视图已有待裁决的意见）→ `st.ref = null`：旧位置键在新视图里指向
+ *     别的元素，绝不能拿去执行；后续只能走待裁决意见，否则结构化停；
+ *   - 找不到且没有待裁决意见 → 退回旧视图，`st.ref` 仍指向模型选中的那个元素。
+ */
+export function carryKeptRef(host: RunPickHost, st: PickAcc, prev: ElemPool, keepView: boolean): void {
+  if (st.ref === null) return;
+  const moved = carryRef(st.elems, prev, st.ref);
+  if (moved !== null) { st.ref = moved; return; }
+  if (keepView) { st.ref = null; return; }
+  st.elems = prev;
+  host.pruneForbids(prev);
+}
+
+/**
  * 分支⑤c：低置信宽扫（OBSERVATION-BOTTLENECK RECOVERY）。宽视图**成为本步视图**，即使本地
  * 提问仍不过闸；第二档由共享的窗口递增链 helper 扩到硬顶重问一次（命中即停）。两档都只在
  * 宽池**真引入新身份**时才付询问——计数变大不算新信息。
@@ -509,6 +549,7 @@ export async function runWideReobserve(host: RunPickHost, ctx: RunPickCtx, st: P
   const wideAsk = host.orderedPool(wide);
   const [ref2, conf2] = await askPick(host, ctx, st, askGoalOf(ctx), wideAsk, forbiddenOf(ctx, wideAsk), ctx.noted);
   // The wider view BECOMES the step's view even when the local model still abstains.
+  const prev = st.elems;
   st.elems = wide;
   if (ref2 !== null && conf2 >= floor) {
     st.ref = ref2;
@@ -523,15 +564,32 @@ export async function runWideReobserve(host: RunPickHost, ctx: RunPickCtx, st: P
     rec.widePick = { ref: ref2, conf: conf2 };
     rec.gateRejected.push(conf2);   // 宽看重问的意见也未过 floor（adjudicate 复用时撤回）
   }
+  // 宽看的意见没被采纳：保留的是**原提名**，而 ref 是位置键——按元素签名把它迁到宽视图
+  // （迁不过去就退回旧视图 / 置空），否则执行器会拿旧位置键在宽池里点到另一个元素。
+  carryKeptRef(host, st, prev, rec.widePick !== null);
   ctx.windowChainFacts.push({ window: WIDER_ELEMENTS, miss: 1, resolved: false });
   if (ctx.verbose) console.log(`  step ${ctx.stepNo}: re-observed wider (${Object.keys(wide).length} elements) -> still below floor`);
   // 窗口递增链第二档（硬顶）：widePick/"最后一次观察到的意见"随档位滚动（硬顶档成为最后一次观察）。
   const rung = await runWindowEscalationRung(rungCarrierOf(host), { pg: ctx.pg, stepNo: ctx.stepNo, instruction: askGoalOf(ctx), verbose: ctx.verbose, elems: st.elems, floor, forbidden: ctx.forbidden, noted: ctx.noted, candidatePriority: ctx.candidatePriority, frameHosts: host.frameHosts, stepTimeoutLeft: host.stepTimeoutLeft, pickElement: (g, _page, pool, blocked, notes) => askPick(host, ctx, st, g, pool, blocked, notes), orderedPool: host.orderedPool, pruneForbids: host.pruneForbids, windowChainFacts: ctx.windowChainFacts, logTag: "re-observed wider",
     hitNote: (poolSize, ref3, conf3) => `(${poolSize} elements) -> ${ref3} conf=${conf3.toFixed(2)}`, missNote: () => "still below floor" });
   if (rung.grew) {
+    const beforeRung = st.elems;
+    const carried = rec.widePick;   // 上一档视图（beforeRung）里的待裁决意见
     st.elems = rung.pool;
     if (rung.adopted && rung.ref !== null) { st.ref = rung.ref; st.conf = rung.conf; st.method = `${mm}:reobserve`; rec.recovered = true; }
-    else if (rung.ref !== null) { rec.widePick = { ref: rung.ref, conf: rung.conf }; rec.gateRejected.push(rung.conf); }
+    else {
+      if (rung.ref !== null) {
+        // 硬顶档自己给了未采纳的意见：`rung.ref` 已经是 `rung.pool` 的键，按原样采用（不迁移）。
+        rec.widePick = { ref: rung.ref, conf: rung.conf };
+        rec.gateRejected.push(rung.conf);
+      } else if (carried !== null) {
+        // 硬顶档没给意见：上一档的待裁决意见按签名迁到硬顶档（迁不过去就作废——拿旧位置键
+        // 在硬顶档里执行会点到别的元素）。
+        const moved = carryRef(rung.pool, beforeRung, carried.ref);
+        rec.widePick = moved === null ? null : { ref: moved, conf: carried.conf };
+      }
+      carryKeptRef(host, st, beforeRung, rec.widePick !== null);
+    }
   } else if (rung.identityFlat) rec.identityFlat = WIDER_ELEMENTS_MAX;
 }
 

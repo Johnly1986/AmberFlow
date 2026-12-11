@@ -13,6 +13,26 @@ import { declaredRunProblems, resolveRunAdapter } from "./ctx-validate.ts";
 import { toolReturns, toolFailureReason } from "./ctx-tool.ts";
 import type { CtxRuntime } from "./ctx-runtime.ts";
 
+/**
+ * `ctx.dangerous` 的门面：干跑/确认只有 cli 形式一条实现（`app-runner-tool-step`）。带
+ * adapter/rawStep 的声明会绕过它直接跑适配器——那等于把"危险步"的语义拆成两种，所以在入口拒绝。
+ * 放在模块层：createCtxTools 已是搬移函数（规模基线只减不增）。
+ */
+function dangerousCall(
+  runTool: (source: string, args: string[], req: ToolRunRequest, dangerous: boolean) => Promise<StepResult>,
+): Ctx["dangerous"] {
+  return async (req) => {
+    if (!Array.isArray(req?.dryRunArgs) || req.dryRunArgs.length === 0) {
+      throw new StopError("config_error", "ctx.dangerous requires dryRunArgs (a failed dry run must never apply)");
+    }
+    const raw = req as { adapter?: unknown; rawStep?: unknown };
+    if (raw.adapter !== undefined || raw.rawStep !== undefined) {
+      throw new StopError("config_error", "ctx.dangerous 只接受 cli 形式（source + args）：适配器步没有干跑与确认，不能声明为危险步");
+    }
+    return runTool(req.source, req.args, req, true);
+  };
+}
+
 export function createCtxTools(rt: CtxRuntime): Pick<Ctx, "run" | "dangerous"> {
     const { deps, trace, budget, assertOpen, checkBudget, paceBeforeStep } = rt;
 
@@ -169,8 +189,8 @@ export function createCtxTools(rt: CtxRuntime): Pick<Ctx, "run" | "dangerous"> {
       return runTool(declaredSource, cliArgs, cliReq, dangerous);
     }
     if (deps.toolRunner === undefined) throw new StopError("config_error", "ctx.run: no tool runner wired in this build");
-    checkBudget();
-    await paceBeforeStep();
+    assertOpen(`ctx.run ${JSON.stringify(declaredDesc)}`);   // 非 cli 适配器不走 runTool 的闸门
+    checkBudget(); await paceBeforeStep();
     const started = Date.now();
     const desc = declaredDesc;
     let r: ToolRunResult;
@@ -201,11 +221,6 @@ export function createCtxTools(rt: CtxRuntime): Pick<Ctx, "run" | "dangerous"> {
       const step = sourceOrStep as Record<string, unknown>;
       return runDeclaredTool(step, false);
     }) as Ctx["run"],
-    dangerous: async (req) => {
-      if (!Array.isArray(req?.dryRunArgs) || req.dryRunArgs.length === 0) {
-        throw new StopError("config_error", "ctx.dangerous requires dryRunArgs (a failed dry run must never apply)");
-      }
-      return runTool(req.source, req.args, req as ToolRunRequest, true);
-    },
+    dangerous: dangerousCall(runTool),
   };
 }

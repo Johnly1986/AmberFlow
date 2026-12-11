@@ -6,8 +6,7 @@
  * 类体与外部面反复引用。集中到这里后，任何一面都能引用同一份类型而不造成执行器类的
  * 加载依赖（也避免 `import type` 与运行时 import 混在同一个 6000 行文件里）。
  */
-import type { TraceStep } from "./audit.ts";
-import type { BrowserLike, LaunchOptions } from "../browser/browser-env.ts";
+import type { TraceStep } from "./audit.ts"; import type { BrowserLike, LaunchOptions } from "../browser/browser-env.ts";
 import type { ElemFamily, PageLike } from "./extraction.ts";
 import type { SurfacePolicy } from "./surface.ts";
 
@@ -143,7 +142,8 @@ export type StopCode =
    * 耗 3–4 分钟且不受任何约束，4 次运行被外层墙钟击杀。未声明 `timeoutMs` 的步骤
    * 没有这个帽（缺省行为逐字节不变）。与 `max_steps` 的分工：那是动作步数预算，这是挂钟。
    */
-  | "step_timeout";
+  | "step_timeout"
+  | "page_builtins_clobbered";
 
 /** Minimal locator surface used by the executor (superset of `extraction.LocLike`). */
 export interface AnyLoc {

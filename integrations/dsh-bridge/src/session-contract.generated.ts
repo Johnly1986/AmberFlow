@@ -276,3 +276,50 @@ export const BRIDGE_EVIDENCE_SUMMARY_CAPS = {
   intentReasonMaxChars: 40,
   cacheKeys: 2,
 } as const;
+
+/** readiness 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_READINESS_FIELDS = ["document_state", "elements", "verdict", "pool_verdict", "evidence", "hint"] as const;
+
+/** readiness 证据块 documentStates 的闭集。 */
+export const BRIDGE_EVIDENCE_READINESS_DOCUMENTSTATES = ["loading", "interactive", "complete", "unknown"] as const;
+
+/** readiness 证据块 verdicts 的闭集。 */
+export const BRIDGE_EVIDENCE_READINESS_VERDICTS = ["loading", "empty"] as const;
+
+/** readiness 证据块 poolVerdicts 的闭集。 */
+export const BRIDGE_EVIDENCE_READINESS_POOLVERDICTS = ["navigating", "not_ready", "ready", "ready_empty"] as const;
+
+/** readiness 证据块 settleSensors 的闭集。 */
+export const BRIDGE_EVIDENCE_READINESS_SETTLESENSORS = ["unavailable"] as const;
+
+/** readiness 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_READINESS_FIELDS）。 */
+export const BRIDGE_EVIDENCE_READINESS_CAPS = {
+  hintMaxChars: 200,
+} as const;
+
+/** environment 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_ENVIRONMENT_FIELDS = ["builtins_clobbered", "probed", "source"] as const;
+
+/** environment 证据块 sources 的闭集。 */
+export const BRIDGE_EVIDENCE_ENVIRONMENT_SOURCES = ["snapshot", "global", "none"] as const;
+
+/** environment 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_ENVIRONMENT_FIELDS）。 */
+export const BRIDGE_EVIDENCE_ENVIRONMENT_CAPS = {
+  clobberedMaxItems: 20,
+  clobberedNameMaxChars: 32,
+} as const;
+
+/** attention 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_ATTENTION_FIELDS = ["kind", "frame_failures"] as const;
+
+/** attention 证据块 kinds 的闭集。 */
+export const BRIDGE_EVIDENCE_ATTENTION_KINDS = ["transport_failed", "page_builtins_clobbered"] as const;
+
+/** attention 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_ATTENTION_FIELDS）。 */
+export const BRIDGE_EVIDENCE_ATTENTION_CAPS = {
+  frameFailuresMax: 6,
+  frameMax: 10000,
+  passMaxChars: 32,
+  errorNameMaxChars: 64,
+  messageHeadMaxChars: 120,
+} as const;

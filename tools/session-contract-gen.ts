@@ -615,6 +615,9 @@ const EVIDENCE_PROJECTIONS = [
   ["wide", "wideScanEvidence"],
   ["started", "driveStarted"],
   ["summary", "driveSummary"],
+  ["readiness", "readinessEvidence"],
+  ["environment", "environmentEvidence"],
+  ["attention", "attentionEvidence"],
 ] as const;
 
 /** `private <name>(…)` 的方法体（花括号配对；签名里没有对象字面量）。 */

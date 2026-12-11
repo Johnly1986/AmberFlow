@@ -251,8 +251,9 @@ export const SESSION_HANDOFF_CAP_TABLE = [
 ] as const;
 
 /**
- * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的八个投影：滚动 / 范围 / 歧义
- * 诊断 / 落空判别 / 宽扫 / 驾驶 started / pilot_end 摘要 / act 后置回读）。每块的 `fields`
+ * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的十一个投影：滚动 / 范围 / 歧义
+ * 诊断 / 落空判别 / 宽扫 / 驾驶 started / pilot_end 摘要 / act 后置回读 / 就绪判档 /
+ * 环境读数 / 帧级传输失败）。每块的 `fields`
  * 是白名单（引擎给了才出现，桥不补键），数值项是各块字段的上限。
  *
  * 每个块的 `fields` 与桥投影方法发的键**双向**相等（`tools/session-contract-gen.ts` 按
@@ -369,6 +370,35 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     intentObservedMaxChars: 80, intentReasonMaxChars: 40,
     cacheKeys: 2,
     note: "`drive_close` 的 pilot_end 摘要（有界白名单；cache 固定只投影 hits/misses 两个整数，异常路径另带 code/reason，last_error 只在有值时出现）",
+  },
+  readiness: {
+    bridgeKey: "readiness",
+    fields: ["document_state", "elements", "verdict", "pool_verdict", "evidence", "hint"],
+    documentStates: ["loading", "interactive", "complete", "unknown"],
+    verdicts: ["loading", "empty"],
+    poolVerdicts: ["navigating", "not_ready", "ready", "ready_empty"],
+    settleSensors: ["unavailable"],
+    hintMaxChars: 200,
+    note: "会话 observe/act 的就绪判档（池非空时缺键）：document_state/elements/verdict（loading|empty）是**已发布的兼容口径**（按 document.readyState 二档判读，键与值域不动）；pool_verdict 是引擎 `_poolReadiness` 的四档判档、evidence 是同一份判据的观测事实（settle_sensor:\"unavailable\" = 传感器读不到，此时 settle_timed_out 不表示页面在变）、hint 是有界的下一步建议（旧引擎缺 pool_verdict/evidence = 桥不补键）",
+  },
+  environment: {
+    bridgeKey: "environment",
+    fields: ["builtins_clobbered", "probed", "source"],
+    sources: ["snapshot", "global", "none"],
+    clobberedMaxItems: 20,
+    clobberedNameMaxChars: 32,
+    note: "内建被换的现场读数（会话面：首次出现传输失败事实时探测一次并缓存；全部原生 = 缺键）：builtins_clobbered 是被换成非原生实现的内建名，source 是原生来源档",
+  },
+  attention: {
+    bridgeKey: "attention",
+    fields: ["kind", "frame_failures"],
+    kinds: ["transport_failed", "page_builtins_clobbered"],
+    frameFailuresMax: 6,
+    frameMax: 10_000,
+    passMaxChars: 32,
+    errorNameMaxChars: 64,
+    messageHeadMaxChars: 120,
+    note: "帧级传输失败事实（observe/act 面共用；无帧失败 = 缺键）：kind 是主因闭集，frame_failures 逐帧点名失败种类与有界上下文",
   },
 } as const;
 

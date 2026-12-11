@@ -96,7 +96,7 @@ export const STOP_NEXT: Readonly<Record<string, string>> = {
   decision_service_choice_limit: "候选窗口超过决策服务上限（MAX_CHOICES=200，服务侧 255）：不要放大窗口——用更窄的 act hint 收窄候选，或接受分桶优先级（chrome/viewport 先入池）",
   no_model_runtime: "rules-only 模式需要规则命中：加 target_hint，或配置决策源（docs/DECISION_SERVICE_CONFIG.md）",
   config_error: "停因 reason 自带具体声明错误；改 meta/声明后先 amber apps check <id>（离线）再重跑",
-  unreachable: "站点此刻不可达（DNS/连接/导航超时）：先 curl/fetch 验证站点可达——可达则放宽 --timeout（秒，覆盖导航 goto 缺省 30s）或稍后重试；不是声明错误，改 meta 无效",
+  unreachable: "站点此刻不可达（DNS/连接/导航超时）：先 curl/fetch 验证站点可达——可达则放宽 --timeout（秒，本次命令的墙钟上限）或稍后重试；不是声明错误，改 meta 无效",
   host_not_allowed: "目标主机加进 meta.hosts，或改用 meta.site.pages + ctx.openPage；amber apps check 离线可验",
   navigation_forbidden: "entry-only 拦下入口外直达：改经页面元素导航；确需直达就移除该 policy（`amber apps check` 离线可验）",
   invariant_failed: "看 steps[] 最后一步是否真的到达结束页；amber inspect --probe 实证不变量选择器后再改",
@@ -122,6 +122,7 @@ export const STOP_NEXT: Readonly<Record<string, string>> = {
   space_empty: "声明的命令空间在页面无任何可解析元素：先 inspect --wide --pool 实证页面；环境与声明严重不符时修声明",
   nominated_family_empty: "提名族在该页无候选：inspect 实证该族元素是否存在；修 roles/meta 提名或放宽提名",
   nominated_family_mismatch: "动作族与提名不符：按 inspect 实证改提名，或改用页面真实控件族",
+  page_builtins_clobbered: "页面内建被换且无法恢复：引擎零动作；改 --cdp attach 直连或让页面在引导后恢复原生内建，不要改 hint/hosts 声明",
 };
 
 /**

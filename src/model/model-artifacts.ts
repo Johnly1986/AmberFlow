@@ -16,8 +16,11 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { MODELS_DIR } from "../support/paths.ts";
 import { findDefaultTokenizerDir } from "./laya-onnx.ts";
+import { onnxModelPath } from "./model-paths.ts";
+
+/** 图/权重与 tokenizer 的落点判据在 `model-paths.ts` / `laya-onnx.ts`（本模块只组合与探测）。 */
+export { DEFAULT_ONNX_PATH, onnxModelPath } from "./model-paths.ts";
 
 /** 图/权重是否齐全只看这两个文件；tokenizer 由 laya-onnx 的发现逻辑回答。 */
 export interface ModelArtifacts {
@@ -33,17 +36,6 @@ export interface ModelArtifacts {
   tokenizerDir: string | null;
   /** 三件齐 = 真模型可用。 */
   ready: boolean;
-}
-
-/**
- * 默认图路径：项目目录 `models/laya_dec.onnx`（`MODELS_DIR` 是这一落点的单一出处，
- * `src/model/laya-onnx.ts` 也读它——两处写死两个默认值正是"两处实现"的形状）。
- */
-export const DEFAULT_ONNX_PATH = path.join(MODELS_DIR, "laya_dec.onnx");
-
-/** 约定的图路径：环境变量优先（`LAYAA_*` 是旧名，兼容保留）。 */
-export function onnxModelPath(env: NodeJS.ProcessEnv = process.env): string {
-  return env.LAYA_ONNX_MODEL ?? env.LAYAA_ONNX_MODEL ?? DEFAULT_ONNX_PATH;
 }
 
 /** 外置权重的约定位置：图路径 + `.data`（onnxruntime external-data 的形状）。 */

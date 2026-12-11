@@ -603,6 +603,15 @@ export interface CtxDeps {
   deadline?: number;
   verbose?: boolean;
   /**
+   * 敏感槽位的原始值（`meta.secretSlots` ∪ 名称启发；驱动从槽位袋算好）。`ctx.log` 打到
+   * stdout 前按它掩码——stdout 与 result / report / trace / dry 同一纪律（见 redaction.ts）。
+   */
+  secretValues?: readonly string[];
+  /** 敏感槽位键集（步级 `slots` 里新出现的敏感值要靠它认出来）。 */
+  secretSlotKeys?: ReadonlySet<string>;
+  /** 步级新引入的敏感值收集器（运行面收尾的深扫与 `ctx.log` 掩码都读同一份清单）。 */
+  collectSecrets?: (values: readonly string[]) => void;
+  /**
    * S1 effect 读回开关（来自 `meta.policy.effect_readback`；缺省两项都开）。
    * fill 的读回在执行器里（构造参数），这里只控制 `ctx.setRange` 结果的 applied/accurate。
    */

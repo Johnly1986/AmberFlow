@@ -11,6 +11,8 @@
  */
 
 import { OVERVIEW_TEXT, WHEN_TO_USE } from "../support/help-map.ts";
+// 节名唯一出处 = schema-gen 的 SCHEMA_TOPICS；帮助面只渲染，不手抄第二份（否则两处会漂移）。
+import { SCHEMA_TOPICS } from "./schema-gen.ts";
 
 export interface CommandSpec {
   name: string;
@@ -41,6 +43,7 @@ ${OVERVIEW_TEXT}
   apps      列出 / 查看 / 校验应用${whenFor("apps")}
   inspect   只读观察页面元素与候选 hint${whenFor("inspect")}
   session   决策驾驶 / 停驶接管会话${whenFor("session")}
+  schema    无源码时查引擎语义契约${whenFor("schema")}
   doctor    环境、配置、决策源体检${whenFor("doctor")}
   config    查看 / 修改机器配置${whenFor("config")}
   model     本地决策模型状态与安装${whenFor("model")}
@@ -55,7 +58,8 @@ ${OVERVIEW_TEXT}
   --no-color       禁用颜色
   --yes            非交互确认（不隐含 --allow-dangerous）
   --config FILE    指定配置文件
-  --timeout SEC    覆盖超时（秒）：run = 导航 goto（缺省 30s）；test = site/case 超时
+  --timeout SEC    覆盖超时（秒）：整体墙钟上限（run 的 run entry / test 的 per-case 超时）；
+                   inspect 与 apps rehearsal 自带 --timeout MS，按毫秒原样透传
 
 示例：
   amber test --tier smoke
@@ -72,6 +76,19 @@ function whenFor(cmd: string): string {
   return hit ? ` —— ${hit.when}` : "";
 }
 
+/**
+ * 自己解析 `--timeout` 的命令面（全局解析不再把它一律吞成"子进程墙钟"）。
+ *
+ * `sec` = 与本表外的全局 `--timeout SEC` 同单位（值同时传给命令与墙钟包装）；
+ * `ms` = 命令自己声明的是毫秒（`inspect` / `apps rehearsal`），全局秒语义不适用——
+ * 原样把旗标与值留给命令，绝不臆测单位换算（把 5000 秒换算成毫秒只会得到离谱的超时）。
+ */
+export const OWN_TIMEOUT_COMMANDS: Readonly<Record<string, "sec" | "ms">> = {
+  test: "sec",
+  inspect: "ms",
+  "apps rehearsal": "ms",
+};
+
 export const COMMANDS: readonly CommandSpec[] = [
   {
     name: "run",
@@ -81,7 +98,7 @@ export const COMMANDS: readonly CommandSpec[] = [
       "先 --dry-run 验调用序列（不启浏览器）",
       "再 --max-steps 3 --trace 预算试跑，拿结构化反馈",
       "最后完整运行；失败看停因 next——失败输出自带回流建议与停手规则",
-      "导航超时（unreachable）先放宽 --timeout（秒）重试，不是声明错误",
+      "导航超时（unreachable）先放宽超时重试，不是声明错误",
     ],
     usage: `amber run [应用] [选项]
 amber run --plan [文件] [选项]
@@ -314,7 +331,7 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
     summary: "引擎语义契约（Agent 无源码自描述面：facts/signals/hints/commands/budget/…）",
     when: whenOf("schema"),
     flow: [
-      "amber schema ctx --json 看完整契约（九节 + overview）",
+      `amber schema ctx --json 看完整契约（${SCHEMA_TOPICS.length} 节：${SCHEMA_TOPICS.join(" / ")}）`,
       "不确定某算子/hint/停因语义时 --topic <节> 只查那一节",
     ],
     usage: "amber schema ctx [--topic <节>] [--out <文件>] [--check] [--json]",
@@ -324,7 +341,8 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
       "amber schema ctx --out dist/schema/ctx.json && amber schema ctx --check",
     ],
     flags: [
-      "--topic <节>             只输出一节：facts / signals / hints / commands / budget / navigation / flow_control / dry / stopcodes",
+      // 节名唯一出处 = schema-gen 的 SCHEMA_TOPICS（这里只渲染，不再手抄第二份）
+      `--topic <节>             只输出一节：${SCHEMA_TOPICS.join(" / ")}`,
       "--out <文件>              把契约写成 JSON 快照（构建/发布物；缺省落点 dist/schema/ctx.json）",
       "--check                   与快照比对，漂移 exit 2（CI 新鲜度）",
       "--json                    输出 JSON envelope",

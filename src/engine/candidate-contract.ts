@@ -13,6 +13,7 @@
  */
 import type { ElemPool, PageLike, PoolQuotas } from "./extraction.ts";
 import type { SurfacePolicy } from "./surface.ts";
+import type { FrameFailure } from "./transport-failures.ts";
 
 /** 一次候选抽取请求（字段与应用层扫描 `src/app/candidate-scan.ts` 的实参面一一对应）。 */
 export interface CandidateExtractRequest {
@@ -41,8 +42,21 @@ export interface CandidateExtractRequest {
   deadlineMs?: number;
 }
 
+/**
+ * 抽池结果 + 帧级传输失败事实（additive）：`frame_failures` 有界（≤6），健康页恒为空。
+ * 失败事实只回答「哪一帧、哪个 pass、怎么坏的」，行集合仍按该帧无数据处理。
+ */
+export interface CandidatePoolDetail {
+  elems: ElemPool;
+  frame_failures: FrameFailure[];
+}
+
 /** 候选生产者：引擎唯一依赖的抽池 seam（实现由应用层注入，见 `src/app/candidate-source.ts`）。 */
 export interface CandidateProducer {
   extract(req: CandidateExtractRequest): Promise<ElemPool>;
+  /**
+   * additive 详细面：不实现 = 引擎按「无传输失败」处理（`extract` 的既有语义逐字节不变）。
+   */
+  extractDetailed?(req: CandidateExtractRequest): Promise<CandidatePoolDetail>;
 }
 

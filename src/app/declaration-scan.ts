@@ -656,18 +656,16 @@ class Evaluator {
     }
     if (parts[1] === "value") {
       switch (parts[2]) {
-        case "literal": return { literal: arg(0) };
         case "slot": return { from: "slot", key: arg(0) };
         case "option": {
           const match = evaled[1];
           if (match !== undefined && hasHole(match)) return hole("ctx.value.option 的 match 不可静态求值");
           return { from: "option", key: arg(0), match };
         }
-        case "list": {
-          const order = evaled[1];
-          if (order !== undefined && hasHole(order)) return hole("ctx.value.list 的 order 不可静态求值");
-          return { from: "list", by: arg(0), order };
-        }
+        case "list":
+          // 命令值不接受 list 绑定（`validateCommands` 没有 allowList 调用点）：静态面同判，
+          // 别让扫描器把一个必然 config_error 的命令算成"可静态求值"。
+          return hole("ctx.value.list 不是命令值来源（按行取值请走数据腿 ctx.source）");
         default: return hole(`ctx.value.${String(parts[2])} 不是已知构造器`);
       }
     }

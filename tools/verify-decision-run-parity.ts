@@ -620,8 +620,8 @@ async function checkIdentityStop(origin: string): Promise<number> {
       const got = await observeCase(c, origin);
       const asks = (got["asks"] as unknown[]).length;
       const code = String((got["stop"] as Record<string, unknown>)["code"]);
-      // 停因闭集：判据只减 ask，不得造出 12 码之外的新停因。
-      if (!(PILOT_STOP_CODES as readonly string[]).includes(code)) throw new Error(`停因 ${code} 不在冻结 12 码内`);
+      // 停因闭集：判据只减 ask，不得造出 13 码之外的新停因。
+      if (!(PILOT_STOP_CODES as readonly string[]).includes(code)) throw new Error(`停因 ${code} 不在冻结 13 码内`);
       console.log(`identity OK  ${c.name.padEnd(24)} asks=${asks} stop=${code}`);
     } catch (e) {
       failures += 1;

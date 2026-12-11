@@ -9,7 +9,7 @@ import { StopError, validateCollectRequest, validateExpandRequest, validateExtra
 import { createKit } from "./kit.ts";
 import type { TraceCall, TraceEvent, AppTrace } from "./trace.ts";
 import { canonicalJson } from "./trace.ts";
-import { validateObserveOptions, type ObserveResult } from "../engine/observe.ts";
+import { OBSERVE_ERRORS, validateObserveOptions, type ObserveError, type ObserveResult } from "../engine/observe.ts";
 import { pickRowMin, pickRowMax } from "./ctx-tool.ts";
 
 export interface ReplayCtxDeps {
@@ -185,7 +185,7 @@ export function createReplayCtx(deps: ReplayCtxDeps): { ctx: Ctx; remaining: () 
         return {
           ok: false, replay: true, url: currentUrl, counts,
           truncated: ev.truncated === true, elements: [],
-          ...(recorded["error"] === "bad_selector" ? { error: "bad_selector" as const } : {}),
+          ...(typeof recorded["error"] === "string" && (OBSERVE_ERRORS as readonly string[]).includes(recorded["error"]) ? { error: recorded["error"] as ObserveError } : {}),
           ...(typeof recorded["reason"] === "string" ? { reason: recorded["reason"] } : {}),
         };
       }

@@ -4,6 +4,234 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 页面内建污染修复（传输层加固 / 失败可见 / 会话就绪判档 / 桥透传）
+
+> 现象：真实设备页面在引导脚本末尾把 `window.Map` 换成只有 `put/get/keySet` 的 shim，Playwright
+> 页内工具脚本的入参解析（`refs.set`）与返回序列化（`visited`）双双抛错并被吞——池与观察面整片
+> 变成 0 行，会话 `act` 冒 `internal_error: Cannot read properties of undefined (reading 'filter')`。
+> 修复分五步落地，全程 additive：健康页面产物逐字节不变；删键即回滚（停因那一码的回滚 = 移除该码
+> 及其 `baseUnblockHints` case）。
+
+### Added — 传输层（`src/engine/page-transport.ts`）
+
+- **内建被换仍能取数**：新增 `evaluateJson` 走**字符串通道**——入参由宿主 `JSON.stringify`、页内
+  把 pass 结果封成字符串信封，两条路都不碰工具脚本的 `new Map()`。原生内建按
+  `__afNative` 快照（init script，`document start`，不可删改）→ 页面自身 → 同源 iframe 的
+  顺序取**只读别名**，**绝不回写 `globalThis`**（页面自身依赖 shim 的代码继续可用）。
+- `probeBuiltins`（只读）报出被换成非原生实现的内建名与原生来源档；`installNativeSnapshot`
+  在三个入口都在 `goto` 之前装快照（`launchOwnedBrowser` / `browserSession` /
+  `pilot-attach` 与 `learn --cdp`）。附着（attach）到已加载页面时退到页内 iframe 的原生恢复；
+  仍不可用 ⇒ `page_builtins_clobbered`、零动作。
+- **pass 常量一字未动**：主形态是宿主侧把「原生内建 prelude + pass 源码」拼成一个函数体交给
+  `page.evaluate`（不新增页内 eval 面，也不依赖目标站 CSP）；`verify-element-views` 的子串 pin 与
+  16 份离线金标因此逐字节不变。
+
+### Fixed — 失败必须可见 / 兜底不许崩
+
+- 抽池/观察的每帧 pass 传输失败记**有界帧级事实** `frame_failures`（≤6 条
+  `{frame,pass,kind,error_name?,message_head?}`）；`extractElements` 签名与返回不变，详细面
+  `extractElementsDetailed` 才回传事实。
+- `ObserveResult` additive `attention{kind,frame_failures}`；主帧失败且 0 行 = `ok:false` +
+  `error:"transport_failed"|"page_builtins_clobbered"` + ≤400 字 reason（点名帧/失败种类/下一步），
+  绝不把传输故障洗成 `ok:true` 空池。
+- 兜底不崩：`candidateMeta` 的 ok:true 非数组值返回 `[]`（不再把 `null` 交给 `.filter`）、
+  `extractRowsPerElement` 形状违约/异常 = 空池不抛、`internal_error` 附有界 `stack_head`
+  （≤400 字、前三帧；code 与既有 reason 文案不变）。
+- `settle` 传感器不可读 = `sensor_unavailable:true`（仅该情形出现键）：不触发 rehydrate 重扫，
+  也不把 `timedOut` 当「页面在变」。
+- **新停因 `page_builtins_clobbered`（`PILOT_STOP_CODES` 12→13）**：抽池阶段池 0 行且主帧抽池
+  pass 报内建被换 ⇒ 结构化停因、**零动作**、不猜、不回写；`STOP_NEXT` 给下一步（CDP 直连 /
+  让页面恢复原生内建；不要改 hint/hosts 声明）。
+
+### Added — 会话与桥的证据面（observe / act）
+
+- 池空时 `readiness` 仍是**旧二档兼容形状**（`document_state`/`elements`/`verdict`＝`loading|empty`，
+  键与值域一字不动），并**新增**并存事实 `pool_verdict`（`navigating|not_ready|ready_empty|ready`，
+  判据唯一出处 = 引擎 `_poolReadiness`）+ `evidence`（含 `settle_sensor:"unavailable"`）+ `hint`。
+  只读、默认开、判档失败不阻断动作；**池非空 = 缺键**；整块 ≤600 字符（超限先丢 hint、再丢
+  evidence，旧三键恒在）。
+- `environment:{builtins_clobbered,probed,source}`：会话首次出现传输失败事实时探测一次并缓存
+  （`open` 不探测 ⇒ 健康会话零额外求值、零新键）。
+- `attention{kind,frame_failures}` 在 act 面同样透传（observe 面随 `ObserveResult` 已带）。
+- 桥面：三个键进 observe/act 投影白名单（`SESSION_EVIDENCE_CAP_TABLE`，含闭集与 cap）与工具文本
+  渲染；失败面 `error` 闭集补 `transport_failed` / `page_builtins_clobbered`（此前只透
+  `bad_selector`）。`session-contract-gen --write` 重生成两个生成物。
+
+### 已知代价 — 门禁覆盖面减少
+
+- **删除 `tools/golden/splits/candidate-scan-pure.json`**：`candidate-scan` 的三个被钉符号本轮
+  **全部有意改动**（换传输 + 失败事实），而 `split-check` 对空 manifest 判红、空目录判绿——机械上
+  没有别的出口，只能整体删除。这等于该文件的「纯搬移等价」守护消失，是**可验证性的净损失**；
+  其余 manifest 的 hash 保持不变。后续若要恢复，需先重构出新的纯区再录制 manifest。
+
+### 站点事实（真实设备）
+
+- **大华 Web 后台（`192.168.1.123`）把 `Map` 与 `JSON` 都换成了非原生实现**（`probeBuiltins`
+  实测 `["Map","JSON"]`，`source:"snapshot"`）。修复前的诊断只发现 `Map`；`JSON` 同被替换说明
+  「页内用 `JSON` 解析」这条通道在该站点同样会坏——传输层的页内信封因此只用原生别名里的 `JSON`。
+  该站点是实测样本，不写进任何默认配置。
+
+## [Unreleased] — 全面审查修复（桥会话生命周期 / 应用面诚实性 / 决策阶梯换池 / 门禁与配置面）
+
+> 一次覆盖全部模块的审查：每条缺陷先构造失败场景再修，修复带可复现的反向验证；随后经
+> 架构 / 契约 / 回归 / 安全四路独立评审，评审给出的 blocker 与 major 已全部修掉（见本节末尾
+> 「评审收口」）。门禁全绿（`npm run check`、`verify:offline`、`verify:runtime:offline` 与相关 lane）。
+
+### Fixed — 桥面会话（`integrations/dsh-bridge`）
+
+- **idle 回收会带走一个**在途**的驾驶**：TTL 只看 `lastActivity`，而长 `drive` 在回执前不刷新
+  它（进度行只复位看门狗）——会话被出册、`close` 排队，`drive` 回执照样返回、会话随后消失。
+  reaper 现在跳过"有在途请求 / `open` 未完成"的会话（活性由静默看门狗判）。
+- **桥侧回收的会话不说原因**：`closeSession` 会出册，`sessionGoneMessage(id, deadReason)` 再也
+  读不到 `idle_timeout`，调用方只看到"不存在"。新增有界墓碑（id → 回收时刻，64 条），
+  回收后的 op 仍得到 `reclaimed:true` 与"被 idle 回收"的原文。
+- **`open{goal}` 委托驾驶把引擎带死时 `open` 仍报成功**：会话已不可用（看门狗 kill /
+  子进程退出 / `session_end`），调用方会拿着死 `session_id` 继续走。现在 `open` 报
+  `ok:false` + `session_alive:false`，`drive` 子块照常带停因，会话出册并杀残留进程组。
+- **`next:` 提醒与 `drive` 子块只在 JSON 里、渲染面丢失**：`renderSessionResult` 只有 `open`
+  分支读 `advisory`，`goto`/`observe`（含 `tree`）/`act` 的成功回执在模型可见文本里看不到提醒；
+  `open` 失败时 `drive` 子块也不渲染。渲染器统一在 `tag` 之后处理 `advisory` 与 `drive` 子块，
+  并导出给回归断言（`bridge:test` 增两条渲染面用例）。
+
+### Fixed — 应用面（`src/app`）
+
+- **重放一次成功运行被判失败**：`--replay` 分支已按**录制轨迹**算过不变量，收尾又按活轨迹
+  （重放 ctx 不写活轨迹）覆盖成全部 `held:false` → `invariant_failed` 假红。覆盖只对真跑面生效。
+- **dry 面缺「`ctx.done()` 之后不许再动作」闸门**：`step`/`scrollList`/`expand`/`setRange`/
+  `collect`/`run`/`dangerous` 在 dry 下照常"成功"，而真跑抛 `config_error`——`apps check` 假绿。
+  七个原语补齐同一文案的闸门；非 cli 适配器的 `ctx.run` 在真跑面也补上（与 `runTool` 同一语义）。
+- **动作证据错记到别的步**：`step_traces` 按"第几个 step 事件"顺序配对执行器 run，而 newTab
+  采用已有标签、`navigation_forbidden` 闸门也会落 `call:"step"` 却没有 run——后一步的动作证据
+  会挂到它们头上。改为按**事件序号**配对；配不上宁可不给（完整证据仍在 `decisions` 与 trace）。
+- **`kit.value.literal()` 产出的绑定永远不合法**：`{literal}` 过不了 `validateBinding`，错误却
+  指向 `from`，把作者引向错的方向；`declaration-scan` 也镜像了这个不存在的形状。构造器与静态
+  扫面一起移除，访问 `literal` 当场给出"值只来自声明绑定 + 缺值返回 needs_value"的说明。
+- **敏感值在 dry JSON 与 stdout 泄漏**：dry 的敏感值只按 CLI 槽位袋收集（漏 `meta.slots` 里的
+  敏感缺省）；verbose 的轨迹行与 `ctx.log` 直接打印未掩码文本。三处都按 `scrubSecrets` 掩码
+  （`ctx.log` 经 `CtxDeps.secretValues`）。
+- **入口槽被失败的直接导航烧掉**：`meta.policy.navigation:"entry-only"` 下，`ctx.step({url})`
+  无论导航是否落地都建立入口——执行器早停（goto 未发生）或落在浏览器错误页时，同目标重试会
+  `navigation_forbidden`。现在只有"真的落地"才建立入口（执行器新增只读 `stateNavEpoch`）。
+
+### Fixed — 引擎（`src/engine`）
+
+- **宽池换视图后仍按旧位置键执行**：R2b / 低置信宽扫在"宽看意见未采纳"时保留原提名，却把视图换成
+  宽池——ref 是位置键，执行器会点到另一个元素（或空位 `TypeError`）。`carryKeptRef`/`carryRef`
+  按元素签名迁移（迁不过去就退回原视图 / 置空），选择段出口再加一道"ref 不在本步池"的结构化停；
+  硬顶档自己给出的未采纳意见按 `rung.pool` 的键**原样采用**（不参与迁移），避免把新池的键当旧池的键。
+- **签名迁移在同名控件上会指错元素**：`esig` 只含 tag/label/data-test，N 行同名"删除"按钮下
+  "旧池唯一 + 新池唯一"也可能落到兄弟行。迁移只接受**两侧都唯一**的签名命中；同位置的键不再
+  作为捷径（那正是会指错元素的路），歧义一律退回旧视图或置空。
+- **`page_not_ready` 停因与诊断互相矛盾**：闸门停时先 `break`、后落账，报告尾的
+  `diagnostics.pool_size/waited_ms/readiness` 全是上一轮的陈旧值。事实先落账再 break。
+- **setup 期内失败泄漏浏览器且抛裸栈**：`ownsBrowser` 时 goto 超时/启动失败发生在句柄交给
+  `run()` 的 `finally` 之前——Chromium 不会关，异常直接穿透 `run()`。新增
+  `executor-setup-launch.ts`：失败就地关自启浏览器并返回结构化 early 报告（导航分类沿用
+  `nav-error.ts` 的原文+处置建议）。
+- **`false_done` 的"否定式 done + 零前进"档在计划面永不触发**：`runOnce` 没把子目标信号传给
+  `doneSpec`（flow 面传了）。计划面补齐同一事实。
+- `runPlan` 的 `[pace]` 行不再无视 `--quiet`；`TaskPlan.load` 对"合法 JSON 但形状错"的 checkpoint
+  点名文件而不是抛裸 `TypeError`。决策阶梯的换池/迁移**没有** lane 覆盖（`verify-decision-run-parity`
+  只走"宽看意见被采纳"的路径），本轮用离线探针钉住 `carryRef` 的四种判定（唯一/新池歧义/旧池歧义/
+  元素不在新池）；分歧场景的运行时覆盖仍待补。
+- 死代码与失效引用：`actions.instantiateSpace`（无调用者、且会绕过 hint 策略选项）、
+  `executor.ts` 两个未闭合的 JSDoc 占位块、`planner.ts` 引用不存在的单测/日期戳、`plan.ts` 指向
+  已不存在的 Python 参考路径。
+
+### Fixed — 模型 / 配置 / CLI / 线上套件
+
+- **非 JSON 的 2xx 被当成"模型没答"**（OpenAI Decisions 适配器）：网关登录页/HTML 错误页会变成
+  `low_confidence`，把基础设施故障伪装成模型意见。现在先读文本再解析，2xx 非 JSON 响亮报错。
+- **`openai-decisions` 协议的半接线**：端点/密钥/请求头在构造期冻结且地址为空时抛裸
+  `TypeError`、`AMBERFLOW_DECISION_HEADERS` 完全不生效、`MIN_OPTIONS`/`STATE_CONTEXT`/
+  `SCORE_KIND`/`LOG` 被静默忽略。前两件改为**每次现读**并生效；后四件在解析期报"只在
+  systemone 生效"（配置了没反应 = 坏配置，不静默）。
+- **本地模型的路径判据两处实现且 tokenizer 旧名优先**：图路径与 tokenizer 目录在只设一个旧名/
+  两个都设时会分叉。抽出 `model/model-paths.ts` 单源，tokenizer 也改为规范名优先。
+- **线上用例的明文凭据闸形同虚设**：`SECRETISH` 区分大小写（`password`/`token` 全不命中），且
+  只要求"包含 `{{env:`"（`hunter2{{env:X}}` 通过，运行期拼出真凭据）。改为共用的
+  `support/mask.ts` 判据（大小写不敏感、与应用槽位面同一词表）+ **整值**占位符。
+- **配置掩码改用词尾锚定**：`TOKEN_PLAN_ENDPOINT` 这类"名字带敏感词但不是凭据"的键不再被掩码，
+  而 `…_API_KEY`/`…_TOKEN`/`…_SECRET` 照旧掩码（doctor 仍能读出有效配置）。
+- **`process.env` 的配置层补丁从不还原**：`restoreEnv` 在写入后重读"原值"，只能写回新值；且
+  `main` 拿副本还原。`applyEnvNoOverwrite` 现在返回补丁前快照，`main` 按真实 `process.env` 还原。
+- **`--timeout` 全局解析吞掉命令自己的旗标**：`amber inspect --timeout 5000` / `apps rehearsal
+  --timeout MS` 的旗标被静默丢弃，`amber test --timeout 60` 也到不了命令（三个都被当成全局墙钟）。
+  现在按命令面判定（`registry.OWN_TIMEOUT_COMMANDS`）：旗标原样交给命令、**不再**同时充当整条命令
+  的墙钟（否则 `test` 的 per-case 秒数会把整个套件按 60 秒掐死）；不在表里的命令照旧走全局墙钟。
+  帮助与 `schema` 的节名清单都改从单源渲染（补回漏列的 `schema` 命令）。
+- **`plan-cli new --url` 是空操作**（骨架没有步骤可继承）、`--max abc` 让规则比较恒 false
+  （超预算计划被判 OK）、`--confirm foo` 抛裸 `Error`、`plan check` 的规则不过返回 1 而新 CLI
+  返回 2。分别改为写进计划数据袋并由 `TaskPlan.insert` 继承给新步骤（`plan add` / `plan run` 都认）、
+  用法错误 exit 2、闭集校验、`run` 与 `check` 的规则不过统一 exit 2。
+- 死代码：`online/case.ts` 的 `FORBIDDEN_URL` 分支（被 http(s) 前置判定完全覆盖）。
+
+### 评审收口（架构 / 契约 / 回归 / 安全四路独立评审后的修复）
+
+- **桥面在途请求的绝对上限**：跳过"有在途请求"的会话后，一个**一直在吐进度行却永不回执**的引擎
+  能同时喂饱看门狗、绕开 TTL。新增 `pendingMaxMs`（缺省 30 分钟，测试可调小）：超限即按
+  `engine_unresponsive` 判死、落 `session-stuck.json`、杀进程组（`bridge:test` 增一条"进度行 + 静默
+  请求"用例）。
+- **`--timeout` 的命令面判定修正**：上一版按"第一个非旗标 token"取子命令，`test --timeout 60`
+  会把 `60` 当子命令，`apps --timeout 5000 rehearsal` 取到 `5000`——两个声明都没生效。改为剥掉
+  全局旗标后按 `rest` 推导（与 `commandPath` 同一份），两种参数顺序同判。
+- **`plan run` 与 `plan check` 退出码对齐**：规则不过一律 2（此前 `run` 走通用异常映射成 1）。
+- **`kit.value.list()` 也移除**：`{from:"list"}` 只用于数据腿，命令面的 `validateCommands` 从不
+  放行（没有 allowList 调用点），构造器等于教作者写一个必然 `config_error` 的命令；静态扫面同判，
+  并给出"用数据腿 + slot"的替代写法。
+- **明文凭据闸补三个洞**：`start_url` 的 `user:password@`、`goal`/`subgoal.desc` 里的
+  `password=hunter2`（运行期 `extractSlots` 会把它当槽位读走）、以及小写 env 名
+  （`{{env:my_lower}}` 通过了闸却永远不会被展开）。占位符词表与运行期展开器统一为 `[A-Z0-9_]+`；
+  弱词判据收紧到名字结尾（`pin_count`/`session_notes`/`passenger_count` 不再被当成凭据）。
+- **`ctx.dangerous` 不能走适配器**：带 `adapter`/`rawStep` 的声明会绕过干跑/确认直接跑适配器；
+  入口与 dry 校验都拒绝，适配器分支再加一道 fail-closed（危险步只能写成 cli 形式）。
+- **dry 输出的掩码收到源头**：`dryRunFlow` 返回前就把 `trace`/`problems` 按敏感值深扫——
+  `apps explain`、`run --dry-run --json` 与 check 的 stderr 不再各自漏（此前只有 `app-runner` 的
+  收尾面做了掩码）。
+- **`--replay` 不再伪造绿轨迹**：重放没有自己的轨迹，`--emit-trace` 写出的空 `{events:[]}` 会被
+  后来者当成真跑证据。现在落盘的是**录制证据**并打 `replay:true`，`result.script.replay` 同时标明
+  结论来自用户作用域输入。
+- **配置面按声明掩码**：`AMBERFLOW_DECISION_HEADERS` 名字看不出凭据但值可能带 Authorization，
+  `isSecretKey` 现在取"键表 `secret:true` ∪ 词尾判据"的并集（`doctor`/`config show` 不再明文回显）。
+- **短敏感值也掩码**：`scrubSecrets` 对 1–3 位的 PIN/OTP 只做"边界独立"替换——`otp is 123` 会被
+  掩掉，但不会把 `1234` 切成 `***4`。
+- **`--slot` 重复值的错误回显不再带明文**（只给键名与长度）；OpenAI Decisions 端点拒绝
+  `user:password@` 且配置错误单独归类（归一化的畸形 URL 不再被当成"网络不可达"）；密钥改为
+  `resolveApiKey` 每请求现读。
+- **步级 `slots` 的敏感值进掩码清单**：此前只有运行级清单，`ctx.step(..., { slots: { password } })`
+  的值在 `ctx.log`/desc/tool stdout 里是明文（执行器的 effect 读回本来就掩码）。
+- **其它口径修正**：`step_traces` 只给带 `desc` 的 step 事件配动作证据（newTab 采用/导航闸门事件
+  不再继承上一步）；`schema-gen` 的 F33 `truth` 指向搬到 `app-runner-step-traces.ts` 的符号；
+  `app-adapters` 的加载期错误文案不再教 `{literal}`；`--timeout` 的全局错误文案去掉"毫秒"；
+  `prompt-hit` 的"已删 API 名"清单加入 `kit.value.literal`/`kit.value.list`/`{literal:`。
+- 评审提出但**未改**（明确保留）：签名迁移的"把池与 ref 一起存进 `PickAcc`"重构（本次用
+  "两侧唯一 + 歧义即退回"达到同一安全边界，重构更大）；`renderSessionResult` 仍从插件入口导出
+  （现为回归断言缝，独立模块拆分另行处理）；`session-values` 录制态的按名掩码（`--record` 只存
+  `value_hash`，残余风险已在安全评审记录）。
+
+## [Unreleased] — 主驾优先成为桥面默认路径（open{goal} 入场委托 + drive 前持续 next 提醒）
+
+> 产品口径：主驾优先是产品目标，不再只是"软提醒"。同一会话在首次 `drive` 之前，任何成功的手工
+> op 都带一条可照抄的 `next:`；`open{goal}` 把「打开即驾驶」做成调用形状。`act` 不禁止（默认 ≠
+> 禁止），但它的合法例外收窄为三条可命名条件：交接已开 / 决策源不可用 / `read`·`extract` 取数。
+
+### Added
+
+- 桥面 `open{goal}`：打开成功后立即在同一会话跑一轮 `drive{goal}`，回执 = open 字段 + `drive`
+  子块（驾驶失败不把 open 判失败；`open.goal` 空串在 spawn 之前 `config_error`）；同一请求里的
+  其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮。
+- 会话级 `driveStarted` 状态位：首个**成功**驾驶回执（完成/交接/咨询）置位，之后手工 op 不再带提醒。
+
+### Changed
+
+- **行为变更**：`advisory` 不再只在 `open` 上出现——会话未 `drive` 前，`open`/`goto`/`observe`/`act`
+  的成功回执各带同一行（`next: op:"drive" …`）；首次 `drive` 后消失。旧断言「act 不重复」随之
+  改口径（`integrations/dsh-bridge/test/passthrough.test.ts`）。
+- `amberflow_session` 工具描述改写为「Drive first — the product default」：即使已知下一步也先
+  `drive`（点名走交接后的 `drive_command{cmd:"resume",hint}`）；`handoff_open`/`drive_terminal`
+  的失败语义从描述压进 `goal` 参数，描述总长不涨（prompt-hit bridge_desc：104/104、>800 为 0）。
+- `docs/AGENT_INTERFACE.md` 的会话工具行与 drive 段同步「主驾优先 + 入场委托」。
+
 ## [Unreleased] — 独立验收收口（会话修复记忆 off 落点 + 第 7 档 E7 补偿 + 生成面回归钉）
 
 > 独立验收确认运行期行为与安全语义无错（零新键 / 只提示不执行 / HOME 隔离 / 第 7 档

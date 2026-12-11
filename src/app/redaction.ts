@@ -12,11 +12,10 @@
  * 纪律：**不修改入参**；返回新对象。掩码只换值、保留键，报告仍能看出"这里有一个敏感槽位"。
  */
 
-import { MASK } from "../support/mask.ts";
+import { MASK, looksSecretName } from "../support/mask.ts";
 
-/** 槽位名启发：命中即按敏感处理（显式声明优先，启发只加不减）。 */
-export const SECRET_SLOT_NAME =
-  /(pass(word|wd)?|secret|token|api[_-]?key|apikey|credential|passwd|pwd|pin|cookie|session|otp)/i;
+/** 槽位名启发（唯一出处 = `support/mask.ts`）：显式声明优先，启发只加不减。 */
+export { looksSecretName } from "../support/mask.ts";
 
 /** 掩码后的值（sentinel 唯一出处 = support/mask.ts）：不保留长度/前缀，避免"长度也是信息"。 */
 export const MASKED_SLOT = MASK;
@@ -28,7 +27,7 @@ export function secretSlotKeys(
 ): Set<string> {
   const keys = new Set<string>(explicit ?? []);
   for (const k of declaredSlots) {
-    if (SECRET_SLOT_NAME.test(k)) keys.add(k);
+    if (looksSecretName(k)) keys.add(k);
   }
   return keys;
 }
@@ -62,19 +61,27 @@ export function secretValuesFromSlots(
 }
 
 /**
- * 深扫输出对象：把敏感值的**精确出现**换成 `***`；长度 ≥4 的值还做子串替换。
+ * 深扫输出对象：把敏感值的**精确出现**换成 `***`；长度 ≥4 的值做子串替换，短值（1–3 位的
+ * PIN/OTP）只替换**边界独立**的出现——`otp is 123` 里的 `123` 要掩掉，而不会把 `1234` 里的
+ * `123` 也切碎（那会把正常数字切成 `***4`）。
  * 用于 result / report 之外的输出面（logs、step_traces.result、trace）——
  * 槽位袋本身由 `maskSecretSlots` 按键掩码；这里兜底"值被流程写进别的字段"。
  */
 export function scrubSecrets<T>(value: T, secrets: readonly string[]): T {
   const literals = secrets.filter((s) => s.length > 0);
   if (literals.length === 0) return value;
+  const short = literals.filter((s) => s.length < 4);
   const scrub = (v: unknown): unknown => {
     if (typeof v === "string") {
       let out = v;
       for (const s of literals) {
+        if (out !== s && s.length < 4) continue;   // 短值走下面的边界替换
         if (out === s) return MASKED_SLOT;
         if (s.length >= 4 && out.includes(s)) out = out.split(s).join(MASKED_SLOT);
+      }
+      for (const s of short) {
+        if (!out.includes(s)) continue;
+        out = out.replace(new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(s)}(?![A-Za-z0-9])`, "g"), MASKED_SLOT);
       }
       return out;
     }
@@ -87,4 +94,8 @@ export function scrubSecrets<T>(value: T, secrets: readonly string[]): T {
     return v;
   };
   return scrub(value) as T;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

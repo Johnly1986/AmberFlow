@@ -2,11 +2,10 @@
  * Plan contract: `PlanningRules` (one rule set that both renders into the LLM
  * prompt AND validates manual edits) + `TaskPlan` (JSON checkpoint / resume).
  *
- * Ported from `layaapp/planner.py` with one deliberate FIX carried over from the
- * Python audit: `insert()` there dropped `when`/`retries`, so a replan amendment
- * lost its guards and retry policy (finding M2). The port makes the manual
- * editing surface complete — every contract field survives insert(), update(),
- * and every disk round-trip.
+ * Ported from a Python reference implementation with one deliberate FIX: `insert()`
+ * there dropped `when`/`retries`, so a replan amendment lost its guards and retry
+ * policy. The port makes the manual editing surface complete — every contract field
+ * survives insert(), update(), and every disk round-trip.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -54,7 +53,7 @@ export interface Subgoal {
   /**
    * P2 命令层：这一步的**命令闭集**（可选；不写 = 今天的一步一指针，逐字节不变）。
    * 声明半在加载期对着引擎能力面校验（`actions.validateCommands`），
-   * 实例化半在运行期把声明 × 当次元素池收成候选（`actions.instantiateSpace`）。
+   * 实例化半在运行期把声明 × 当次元素池收成候选（`executor-phases-a.runDeclaredTargets`）。
    */
   commands?: CommandDecl[];
   /**
@@ -379,9 +378,13 @@ export class TaskPlan {
     let d: PlanFile;
     try {
       d = JSON.parse(fs.readFileSync(p, "utf-8")) as PlanFile;
+      // 形状校验与解析同一处：磁盘计划是 checkpoint，坏形状（缺 subgoals / goal 非串）要点名
+      // 文件，不能把 `Cannot read properties of undefined (reading 'map')` 这类裸栈抛给用户。
+      if (typeof d !== "object" || d === null || typeof d.goal !== "string" || !Array.isArray(d.subgoals)) {
+        throw new Error("expected {goal: string, subgoals: [...]}");
+      }
     } catch (e) {
-      // 磁盘上的计划是 checkpoint：坏了要点名文件，不能把裸 JSON.parse 栈抛给用户。
-      throw new Error(`plan file ${p} is not valid JSON: ${e instanceof Error ? e.message : String(e)}`);
+      throw new Error(`plan file ${p} is invalid: ${e instanceof Error ? e.message : String(e)}`);
     }
     const plan = new TaskPlan(d.goal, d.subgoals, p, d.slots ?? null);
     plan.subgoals = d.subgoals;   // disk is authoritative: verbatim, no re-filtering
@@ -407,7 +410,11 @@ export class TaskPlan {
      */
     extra: { id?: string | null; next?: string[] | null } | null = null,
   ): void {
-    const sg: Subgoal = { desc, signal, start_url: startUrl, status: "pending", obstacle: null };
+    // 计划级入口页是新增步骤的缺省 start_url（显式给了就用显式的）：`plan new --url` 只把它写进
+    // 数据袋，缺了这条继承，`add` 出来的步骤全部没有入口页，`--url` 就成了空操作。
+    const bagUrl = this.slots["start_url"];
+    const inherited = typeof bagUrl === "string" && bagUrl.trim() !== "" ? bagUrl : null;
+    const sg: Subgoal = { desc, signal, start_url: startUrl ?? inherited, status: "pending", obstacle: null };
     // Complete contract surface: Python's insert() silently dropped when/retries —
     // and the same lesson applies to every field added later, so `commands`/`id`/`next`
     // ride here too (a replan amendment must never lose a step's command space or its edges).

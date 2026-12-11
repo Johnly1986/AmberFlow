@@ -17,7 +17,7 @@
 | # | 主张 | 含义 |
 |---|---|---|
 | ① | 计划权可委托，**证明权不可委托** | 沿用既有红线，并补「题面权」这个漏洞（§1.2 B / §7.2） |
-| ② | Agent 现在不是护栏，是**故障客服** | 它只在 12 停因后出现；护栏必须能事前否决、事中见证 |
+| ② | Agent 现在不是护栏，是**故障客服** | 它只在 13 停因后出现；护栏必须能事前否决、事中见证 |
 | ③ | 监督必须比驾驶便宜 | 判据是 **O(歧义/边界)**，不是 O(步数)；线性于步数即已退化成遥控器 |
 | ④ | 走查的产出是 `app.mjs` | 主驾的价值必须落成**可零介入重放的资产**，否则只是更贵的演示 |
 
@@ -34,7 +34,7 @@
 |---|---|
 | 单步控制已归决策引擎 | 抽池 → 规则先行 → 模型闭集 pick（闸门缺省 0.5）→ affordance 定动作 → 唯一执行器 → 步尾验证 |
 | 决策面已状态机化 | 引擎 `TREE_STATE_KINDS` / 逐 kind 结果闭集 / `walkTree`（`src/engine/decision-tree.ts`）；应用层 `BROWSER_TREE` **5 状态 / 15 边**（`src/app/pilot-tree.ts`，代码实测），加载期校验 |
-| 失败已分型、证据已上浮 | 12 停因闭集（`PILOT_STOP_CODES`）；交接块 18 顶层键；`low_confidence` 三义；403/权益当轮即 `no_model_runtime` |
+| 失败已分型、证据已上浮 | 13 停因闭集（`PILOT_STOP_CODES`）；交接块 18 顶层键；`low_confidence` 三义；403/权益当轮即 `no_model_runtime` |
 | 兜底协议是闭集 | `resume / redirect / finish / abort` 四指令；`resume` 不重置预算、`redirect` 清步史不清预算；交接未决时再 `drive` 显式拒绝 `handoff_open` |
 | 桥面投影已有双向校验 | `SESSION_EVIDENCE_CAP_TABLE` + `session-contract-gen` 双向比对；`pilot:true` 不冒充 run 结论 |
 
@@ -112,7 +112,7 @@ provider 降级不落 `drive_status` / `pilot_end` 的结构化字段（评估�
 |---|---|---|---|
 | 计划权 | 模型/Agent **提名**，引擎裁决 | 可（仅提名） | leg 声明 + 闭集弃权原因 |
 | 执行权 | 唯一执行循环 + `gate()` | 不可；只收闭集 ref/值 | `resume{hint\|value}` 一次性消费 |
-| 证明权 | `checkSignal` / 12 停因 | **不可** | 预声明信号才 `verified` |
+| 证明权 | `checkSignal` / 13 停因 | **不可** | 预声明信号才 `verified` |
 | 否决权 | default-deny / 信封 / 预算 | Agent 只能**收紧** | `veto` → 终止，不添新停因码 |
 | 知情权 | 桥面有界投影 | 全给（只读） | 一律顶层键 |
 

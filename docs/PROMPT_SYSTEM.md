@@ -1,4 +1,4 @@
-# 统一提示词系统（三层级）
+﻿# 统一提示词系统（三层级）
 
 状态：现行设计。目标：让任意 Harness（Claude Code、Codex、WorkBuddy、DSH 桥调用方）的
 Agent 在三个时机拿到同一出处的提示词——**索引命中时知道这是什么（层 1）、help 时知道
@@ -17,7 +17,7 @@ Agent 在三个时机拿到同一出处的提示词——**索引命中时知道
 | `src/cli/registry.ts` | 命令表（name/summary/usage/flags） | `amber --help` / `amber help <cmd>` |
 | `src/engine/grammar-prompt.ts` | hint 六形状（+ `within:` / `frame:` 尾缀）、信号算子、属性匹配模型 | executor 停因、plan promptText、桥生成物、文档 |
 | `src/engine/planning-playbook.ts` | 六步法 v2.2、失败特征速查、STOP_NEXT 停因→下一步 | apps new 骨架、inspect next、run 失败 next、桥、文档 |
-| `src/cli/schema-gen.ts` | 引擎语义契约（facts/signals/…/stopcodes 九节） | `amber schema ctx`（快照 + `--check` 防漂移） |
+| `src/cli/schema-gen.ts` | 引擎语义契约（facts/signals/…/stopcodes，节名清单见 `SCHEMA_TOPICS`） | `amber schema ctx`（快照 + `--check` 防漂移） |
 | `tools/prompt-hit.ts` | 分组离线闸门（组清单见 §5） | `npm run check` |
 | `AGENTS.md` | 跨 harness 的 Agent 指令枢纽 | Claude Code（经 CLAUDE.md 薄壳）等 |
 

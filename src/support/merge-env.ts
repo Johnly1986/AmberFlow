@@ -14,32 +14,41 @@
 export interface MergeEnvResult {
   /** 本调用实际补进 env 的键（env 已设的键不会被覆盖，不会出现在这里）。 */
   touched: string[];
+  /**
+   * 补进前的原值快照（`undefined` = 原本没有这个键）。`restoreEnv` 只认这份快照——
+   * 事后从 env 里读"原值"读到的只会是刚补进去的新值，还原必然是空操作。
+   */
+  previous: Record<string, string | undefined>;
 }
 
 /**
  * 把 `effective` 里**当前未设**（undefined 或空串）的键补进 `baseEnv`；已设的键原样保留。
- * 返回补进的键清单（供 `restoreEnv` 还原）。
+ * 返回补进的键清单与补进前的快照（供 `restoreEnv` 还原）。
  */
 export function applyEnvNoOverwrite(
   baseEnv: NodeJS.ProcessEnv,
   effective: NodeJS.ProcessEnv,
 ): MergeEnvResult {
   const touched: string[] = [];
+  const previous: Record<string, string | undefined> = {};
   for (const key of Object.keys(effective)) {
     const before = baseEnv[key];
     const next = effective[key];
     if ((before === undefined || before === "") && next !== undefined && next !== "") {
+      previous[key] = before;
       baseEnv[key] = next;
       touched.push(key);
     }
   }
-  return { touched };
+  return { touched, previous };
 }
 
-/** 还原 `applyEnvNoOverwrite` 补进的键（undefined 删除，有值恢复原样）。幂等。 */
-export function restoreEnv(baseEnv: NodeJS.ProcessEnv, touched: string[]): void {
-  for (const key of touched) {
-    const before = baseEnv[key];
+/** 按 `applyEnvNoOverwrite` 的 `previous` 快照还原（undefined 删除，有值恢复原样）。幂等。 */
+export function restoreEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  previous: Readonly<Record<string, string | undefined>>,
+): void {
+  for (const [key, before] of Object.entries(previous)) {
     if (before === undefined) delete baseEnv[key];
     else baseEnv[key] = before;
   }

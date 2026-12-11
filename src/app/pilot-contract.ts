@@ -10,7 +10,7 @@
  *   - 值不猜：`needs_value` 停 → 只接受 Agent 兜底显式给值（`resume.value`）或
  *     预声明 `--slots`；两袋解析与 run 同一套（values → slots）。
  *
- * 零新 stopCode：下表全部来自引擎既有停因（见 executor/actOnce 的返回面），
+ * 停因全部来自引擎既有停因（见 executor/actOnce 的返回面），本表不新造语义；
  * 只有 `final_signal_held` 是 pilot 收尾语义（正因，不是失败）。
  */
 import type { PilotIntentSpec } from "./pilot-intent.ts";
@@ -55,6 +55,7 @@ export const PILOT_STOP_CODES = [
   "stuck_inert",       // 连续动作无变化（anti-repeat 同参数口径）
   "no_model_runtime",  // rules-only 环境需要模型选点（如实停，不装会抛的 runtime）
   "browser_dead",      // 页面/浏览器已死（isDeadPageError 同判据）
+  "page_builtins_clobbered", // 页面内建被换且无法恢复：传输层抽池 0 行，引擎零动作
 ] as const;
 export type PilotStopCode = (typeof PILOT_STOP_CODES)[number];
 
@@ -69,7 +70,7 @@ export type PilotStopCode = (typeof PILOT_STOP_CODES)[number];
  * 本版**不产**非登录型跨站漂移（那个方向由已声明 hosts 的信封负责，停因 `host_not_allowed`），
  * 所以闭集里没有 `url_drift`——宁缺一个值，不留一条永不发生的契约。
  *
- * 与 12 码的关系：两条都落 `stop_code:"off_task_page"`，本字段是它的细分。
+ * 与 13 码的关系：两条都落 `stop_code:"off_task_page"`，本字段是它的细分。
  */
 export const PILOT_STOP_REASONS = ["account_wall_before", "account_wall_after"] as const;
 export type PilotStopReason = (typeof PILOT_STOP_REASONS)[number];
@@ -333,7 +334,7 @@ export interface PilotHandoff extends PilotHandoffStopFacts {
    */
   signal_source?: "predeclared";
   /**
-   * 派生停因（见 `PILOT_STOP_REASONS`）：`stop_code` 仍是闭集 12 码，这一层回答"为什么停在这"。
+   * 派生停因（见 `PILOT_STOP_REASONS`）：`stop_code` 仍是闭集 13 码，这一层回答"为什么停在这"。
    * 顶层字段——桥面丢弃 `why_stuck.evidence`，只有顶层到得了 Agent。
    */
   stop_reason?: PilotStopReason;
@@ -705,6 +706,12 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
       ];
     case "browser_dead":
       return ["redirect 重开入口页（浏览器已死，现场不可恢复）"];
+    case "page_builtins_clobbered":
+      // 零动作的页面故障：不走 hint/hosts（那两步不会让页面恢复内建），现场只有两条真解。
+      return [
+        "改 --cdp attach 直连（或让页面在引导后恢复原生 JS 内建）后重试；不要改 hint/hosts 声明",
+        "先只读核对被换的内建（probeBuiltins），确认恢复不了再换入口或放弃该页",
+      ];
     case "final_signal_held":
       return []; // 正因收尾，无需解锁
   }

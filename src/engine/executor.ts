@@ -78,12 +78,6 @@ import { optionCandidatesFrom, type OptionCandidate } from "./bindings.ts";
 
 /* ------------------------------------------------------------------ shapes */
 
-/**
- * A live Playwright page. `extraction.PageLike` already tolerates both runtimes
- * (property vs method `url`/`first`); this makes the page surface the executor
- * needs (locator/goto/title/waitForLoadState/context) explicit and non-optional,
- * so `page.locator(...)` is callable without a `!`. Still structurally assignable
- * to `extraction.PageLike`, which is what the helpers take.
 /* 类型面拆到 executor-types.ts（F2）：export * 保持对外 API；import 供本文件类体用。 */
 export * from "./executor-types.ts";
 import {
@@ -214,16 +208,7 @@ export type SetupPhase =
 
 /* ------------------------------------------------------------------ helpers */
 
-/**
- * Navigation envelope (P0-4).
- *
- * `hosts` used to be a LOAD-TIME fact only: type-checked in `app-pack.ts`, the input
- * of the leak gate — and never consulted at runtime, so any pack could navigate to
- * any host. With an allow-list given, a URL whose host is not declared is refused
- * BEFORE the page goes there (and a mid-journey redirect onto an undeclared host
- * stops the subgoal with a structured reason). An empty/absent list disables the
- * envelope: offline fixture packs declare no hosts and must keep working unchanged.
-/** 纯函数区（helpers/池判定/风险刻画/缺省确认）—— 拆到 executor-pure.ts（F2）。 */
+/* 纯函数区（helpers/池判定/风险刻画/缺省确认）—— 拆到 executor-pure.ts（F2）。 */
 import { _executeElement, _missingRequired, _hintOpts, resolveCommandRef } from "./executor-resolve-a.ts";
 import { _resolveOne, _rehydrateRescanOnce, _liveDomIdFallback, _probeCleanup, _domFallbackResolve, _resolveAxFallback, _resolveClickxyFallback } from "./executor-resolve-b.ts";
 import { actOnce, _scrollIntoViewWithEvidence, scrollIntoView, _scrollContainerForElement, _scrollWithLoc, scrollContainer, scrollDocument, setRange } from "./executor-actions.ts";
@@ -238,7 +223,7 @@ import { createRunAccounting, type RunAccounting } from "./run-context.ts";
 import { createRunDecisionAccounting } from "./decision-accounting.ts";
 import { askDoneProvider, askRiskProvider } from "./decision-questions.ts";
 import { attachDecisionContext, rememberStopDecisionContext, withStopDecisionContext } from "./decision-context-evidence.ts";
-import type { CandidateProducer } from "./candidate-contract.ts";
+import type { CandidatePoolDetail, CandidateProducer } from "./candidate-contract.ts";
 import { createDeclaredTargetsResolver, type DeclaredTargetsResolver } from "./declared-targets.ts";
 import { declaredHiddenSuffix, declaredMissSuffix, drfHintSuffix, identityHiddenSuffix } from "./evidence.ts";
 
@@ -585,6 +570,10 @@ export class BrowserMiddleware {
    * 用它排除第三方 iframe；null = 无声明 = 与今天逐字节相同。
    */
   _frameHosts: string[] | null = null;
+  /** 最近一次抽池的帧级传输失败事实（`_extractPoolSettled` 每次重写；空 = 传输层健康）。 */
+  _lastFrameFailures: CandidatePoolDetail["frame_failures"] = [];
+  /** 最近一次抽池前的 settle 结论（同上，供会话面就绪判档读；null = 未跑 settle）。 */
+  _lastSettle: SettleResult | null = null;
   /** task-11（B3）：会话级池高峰（每次抽池记账，零成本）——限速骤降判据的基线。 */
   _sessionPoolHigh = 0;
   _sessionFirstPoolTs = 0;
@@ -592,14 +581,12 @@ export class BrowserMiddleware {
   _lastFailSniff: { body_text: number; admitted: number } | null = null;
   /** task-16（B3+）：会话正文峰值（每次失败嗅探记账；arrive 侧限速判据的基线来源）。 */
   _bodyTextPeak = 0;
-
   /**
    * task-26（D2 A/B）：模型面注入的 fenced 站点事实块（opt-in——app-runner 按
    * AMBERFLOW_SITE_FACTS_INTO_MODEL=1 渲染后赋值；缺省 null = notes 原样，逐字节不变）。
    * 只进 pick 的 notes（done 票/风险问询不注入）；本地 laya（schema 固定）忽略 notes。
    */
   siteFactsNotes: string | null = null;
-
   /** task-16（B3+）：arrive 侧限速判据读的会话正文峰值（零参数只读）。 */
   sessionBodyTextPeak(): number {
     return this._bodyTextPeak;
@@ -873,6 +860,14 @@ export class BrowserMiddleware {
     return this._state.current?.epoch ?? 0;
   }
   /**
+   * 本次 run 的导航代数（只读）：setup 的 `goto` 每成功一次 +1，早停在 goto 之前 = 0。
+   * 调用方据此判"这一步声明的直接导航是否真的发生过"——报告里没有这个事实（早停报告不带
+   * state），而导航闸门的重试语义依赖它。
+   */
+  stateNavEpoch(): number {
+    return this._state.navEpoch;
+  }
+  /**
    * S2：抽池前等页面静默（按 `settlePolicy`）。已静默立即返回；超时不抛、不阻断抽取。
    * 等待毫秒数累计到本 run 的 `StepStateRecord.settleMs`。
    */
@@ -897,11 +892,15 @@ export class BrowserMiddleware {
     page: AnyPage, candidatePriority: "bucketed" | "main-first", deadlineMs?: number,
   ): Promise<{ elems: ElemPool; settle: SettleResult | null }> {
     const settleRes = await this._settleBeforeExtract(page, deadlineMs);
-    const elems = await this.candidates!.extract({
+    const req: Parameters<CandidateProducer["extract"]>[0] = {
       page, jsProbe: true, candidatePriority, surface: this.surfacePolicy,
-      hosts: this._frameHosts,   // P0-D：被排除 frame 不进池
-      ...(this.poolQuotaMode === "quota" ? { poolQuotaMode: "quota" } : {}),   // E1-b
-    });    return { elems, settle: settleRes };
+      hosts: this._frameHosts, ...(this.poolQuotaMode === "quota" ? { poolQuotaMode: "quota" } : {}),   // P0-D / E1-b
+    };
+    // 失败事实每次抽池重写：详细面不可用时按「无传输失败」处理（无该方法的 producer 行为不变）。
+    const detail: CandidatePoolDetail = this.candidates!.extractDetailed === undefined
+      ? { elems: await this.candidates!.extract(req), frame_failures: [] } : await this.candidates!.extractDetailed(req);
+    this._lastFrameFailures = detail.frame_failures; this._lastSettle = settleRes;
+    return { elems: detail.elems, settle: settleRes };
   }
   /**
    * U3 判档（唯一出处 = ARCH §5.3 判档表）：只在**池空**且预算耗尽时调用一次。
@@ -2154,9 +2153,10 @@ export class BrowserMiddleware {
         clickxyHit = null;
         const pool = await runPoolGate(this, { pg, stepNo, candidatePriority, poolReady, poolReadyTimeoutMs,
           poolReadyPollMs, poolGate, verbose, observeState, trace, warnings, pendingAfterIdx, beforeFp,
-          lastPoolSize, lastPoolWaitedMs, lastReadiness, poolEmptyThisStep, readyEmptyWarned, stop }); if (pool.stopped) break;
+          lastPoolSize, lastPoolWaitedMs, lastReadiness, poolEmptyThisStep, readyEmptyWarned, stop });
+        // 闸门停（page_not_ready）也先把这批事实落账再 break：报告尾 diagnostics/收尾指纹读的就是它们。
         let { stepStartUrl, stepStartTabs, elems, gateSettle } = pool; ({ lastPoolSize, lastPoolWaitedMs, beforeFp,
-          pendingAfterIdx, lastReadiness, poolEmptyThisStep, readyEmptyWarned } = pool);
+          pendingAfterIdx, lastReadiness, poolEmptyThisStep, readyEmptyWarned } = pool); if (pool.stopped) break;
 
         // A1 §2.2.3：命令步在解析/动作前评估一次 done 并记录 done_preheld（**决策步不付**这次
         // 评估）。默认不改变执行：既有流程照旧动作，这个记录只回答"动作前信号是否已成立"——

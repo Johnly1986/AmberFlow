@@ -22,6 +22,7 @@ import { lowerMeta, type ScriptMeta } from "./app-meta.ts";
 import { StopError, type Ctx } from "./ctx.ts";
 import { isWeakNegativeSignal } from "../engine/signals.ts";
 import { createDryCtx } from "./ctx-dry.ts";
+import { scrubSecrets, secretSlotKeys, secretValuesFromSlots } from "./redaction.ts";
 import { finishTrace, inputsSha256, newTrace, type AppTrace } from "./trace.ts";
 
 /** 脚本文件名（按优先级）。`.ts` 靠 Node 22.6+ 的 strip-types 解释，仍不进项目编译。 */
@@ -366,5 +367,8 @@ export async function dryRunFlow(loaded: LoadedScriptApp, opts: {
     }
   }
   finishTrace(trace, { done: problems.length === 0 });
-  return { trace, problems };
+  // dry 的**每个**消费面都拿这份返回值：把敏感值就地掩掉，`apps explain` / `run --dry-run --json`
+  // / check 的 stderr 就不会各有各的漏法（`ctx.log` 文本与 desc/url 都在这里过一遍）。
+  const secretValues = secretValuesFromSlots(slots, secretSlotKeys(Object.keys(slots), loaded.pack.secret_slots));
+  return { trace: scrubSecrets(trace, secretValues), problems: problems.map((p) => scrubSecrets(p, secretValues)) };
 }

@@ -38,6 +38,7 @@ import { captureStateView, induceSignals } from "../src/flow/signal-induction.ts
 import { evalSignalOnState, type SignalSpec, type StateView } from "../src/engine/signals.ts";
 // S2：录制前后各等一次页面静默（复用引擎同一份 settle；页面不可读时回退现状）。
 import { settle, type SettlePage } from "../src/engine/settle.ts";
+import { installNativeSnapshot } from "../src/engine/page-transport.ts";
 import { packToFlowSource } from "../src/app/app-meta.ts";
 import { loadScriptApp } from "../src/app/app-script.ts";
 
@@ -928,6 +929,8 @@ async function connectPage(opts: {
     const browser = await pw.chromium.connectOverCDP(opts.cdp);
     const ctx = browser.contexts()[0] ?? await browser.newContext();
     const page = ctx.pages()[0] ?? await ctx.newPage();
+    // 挂载形态：文档已加载，快照只覆盖后续导航；当前文档由求值面自己的原生恢复兜底。
+    await installNativeSnapshot(page);
     // 挂载模式**也认 `--url`**：给了就导航到那一页（实测过一次：不给会停在 about:blank，
     // 然后拿着用户给的选择器点不到东西，报出来的是"找不到元素"而不是"你其实在空白页"）。
     if (opts.url) {

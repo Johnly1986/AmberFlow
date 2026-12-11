@@ -93,6 +93,11 @@ export interface AppTrace {
   stop_reason?: string;
   /** 结束时是否所有不变量成立（没有不变量时 true）。 */
   invariants_ok?: boolean;
+  /**
+   * 这份轨迹是 `--replay` 的**录制证据**（不是本次运行写出的事实）：`done`/`invariants_ok`
+   * 来自录制文件本身，消费者不能把它当作"引擎本次验证过"。
+   */
+  replay?: boolean;
 }
 
 /**

@@ -1,4 +1,4 @@
-/**
+﻿/**
  * **应用支持器（AppAdapter）**——应用层的类型抽象。
  *
  * 为什么要这层：应用层原来只有两种步型，且靠"有没有 `source` 键"隐式判定、核心两处
@@ -382,12 +382,12 @@ export const webAdapter: AppAdapter = {
       p.push(`${where}.returns: web 步的返回值抽取尚未实现（Slice 4：DOM 抽取）——先别声明`);
     }
     // U2b 值管道：`value_binding` = 用声明绑定填 target_hint（fill 的简写）。
-    // 只认 slot / literal 两来源；绑定键是否已声明由 app-pack 的计划面校验（同一份
+    // 只认 slot 来源；绑定键是否已声明由 app-pack 的计划面校验（同一份
     // validateCommands + slotKeys）判定——这里只校形状与动作面（填一个、不是有序多目标）。
     const binding = step["value_binding"];
     if (binding !== undefined) {
       if (!isDict(binding)) {
-        p.push(`${where}.value_binding: must be an object {from:"slot",key} or {literal:"…"}`);
+        p.push(`${where}.value_binding: must be an object {from:"slot",key}（常量不是值来源）`);
       } else {
         const keys = Object.keys(binding);
         const from = binding["from"];
@@ -403,10 +403,10 @@ export const webAdapter: AppAdapter = {
           // 值来源的红线：命令/计划面的绑定只认 slot/option/list/dataset（literal 不可用）。
           // 这里显式拒绝而不是让它漏到运行期变成 unsupported value source。
           p.push(`${where}.value_binding.literal: literal 不是命令/计划面的合法值来源——`
-            + `这一简写只支持 {from:"slot",key}；常量值请等绑定面支持后写 commands，不要新增 literal 语义`);
+            + `这一简写只支持 {from:"slot",key}；常量请放进 meta.slots 再用 kit.value.slot`);
         } else {
           p.push(`${where}.value_binding: must be {from:"slot",key} `
-            + `(option/list/dataset 请直接写 commands；literal 不可用)`);
+            + `(option/dataset 请直接写 commands；常量不是值来源)`);
         }
         if (!step["target_hint"]) {
           p.push(`${where}.value_binding: needs target_hint (exactly one control to fill)`);

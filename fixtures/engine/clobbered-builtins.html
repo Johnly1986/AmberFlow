@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>clobbered-builtins — 页面把 window.Map 换成非原生实现</title>
+<!--
+  非门禁夹具（tools/verify-clobbered-builtins.ts 的页 A）。
+  断言锚点:
+  - 页面在自己的引导脚本末尾把 `window.Map` 换成与设备同形的 shim
+    （`function Map(){this.container={}}` + 原型只有 constructor/put/get/keySet/size/remove/getMsg，
+    没有 set/get/has/delete/forEach）；
+  - 未加固的页面求值（对象入参）仍必须报 `refs.set`（Playwright 页内工具脚本的入参解析）；
+  - 加固后的传输（JSON 字符串入参 + 原生快照）必须能重新拿到池与观察行。
+  页面自身不使用 Map/Set，shim 之后页面照常可用（引擎不得回写原生内建）。
+  - 变体 `?iframe=off`：再把 document.createElement 打断（页内 iframe 原生恢复失败），
+    用于「无快照 + 恢复失败 ⇒ page_builtins_clobbered、零动作」这条终态。
+-->
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 24px; }
+  .row { margin: 8px 0; }
+  button, input, select { margin-right: 8px; }
+</style>
+</head>
+<body>
+<h1>设备面板</h1>
+<main id="panel">
+  <div class="row"><button id="btn-save" type="button">保存配置</button></div>
+  <div class="row"><button id="btn-cancel" type="button">取消</button></div>
+  <div class="row"><a id="link-help" href="/help">帮助中心</a></div>
+  <div class="row"><input id="in-name" type="text" aria-label="设备名称" value="网关-01"></div>
+  <div class="row"><select id="sel-mode" aria-label="运行模式"><option value="auto">自动</option><option value="manual">手动</option></select></div>
+</main>
+<script>
+  // 自引导：页面先按原生内建跑完自己的逻辑，末尾才换掉 Map（与设备同形）。
+  (function bootstrap() {
+    var nativeMap = window.Map;
+    var log = [];
+    var m = new nativeMap();
+    m.set("boot", "ok");
+    log.push(m.get("boot"));
+
+    function Map() { this.container = {}; }
+    Map.prototype.constructor = Map;
+    Map.prototype.put = function (k, v) { this.container[k] = v; };
+    Map.prototype.get = function (k) { return this.container[k]; };
+    Map.prototype.keySet = function () { return Object.keys(this.container); };
+    Map.prototype.size = function () { return Object.keys(this.container).length; };
+    Map.prototype.remove = function (k) { delete this.container[k]; };
+    Map.prototype.getMsg = function () { return "device-map"; };
+    window.Map = Map;
+
+    var shim = new window.Map();
+    shim.put("device", "gw-01");
+    document.documentElement.setAttribute("data-boot", log.join(",") + "|" + shim.get("device"));
+
+    // 变体（?iframe=off）：连页内 iframe 的原生恢复也打断——验证「不可恢复 ⇒
+    // page_builtins_clobbered、零动作」这条终态（工具 lane 只在 attach 上下文里用它）。
+    if (/[?&]iframe=off(&|$)/.test(location.search)) {
+      document.createElement = function () { throw new Error("createElement disabled by fixture"); };
+    }
+  })();
+</script>
+</body>
+</html>

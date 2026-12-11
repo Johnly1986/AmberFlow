@@ -28,6 +28,7 @@ import type { ElemLabelSource } from "./elem-model.ts";
 import type { SurfacePolicy } from "./surface.ts";
 import { suggestHints } from "./rules.ts";
 import { countAxNotInPool, snapshotAx, type AxNode, type AxPageLike } from "./ax.ts";
+import { transportAttention, transportFailureReason, transportObserveError, type FrameFailure } from "./transport-failures.ts";
 
 /** `ctx.observe({max})` 的缺省与硬上限（有界：单次观察最多 200 行）。 */
 export const OBSERVE_DEFAULT_MAX = 120;
@@ -171,6 +172,20 @@ export type ObserveAxEvidence = {
   reason: string;
 };
 
+/**
+ * observe 面结构化错误闭集：`bad_selector` = 脚本声明错；`transport_failed` = 主帧读取失败
+ * （pass reject / 信封被吞 / 结果不可序列化）；`page_builtins_clobbered` = 传输层明确报页面
+ * 把 JS 内建换成非原生实现且拿不到可用快照（**只按该 kind 使用，不拿它冒充其它失败**）。
+ */
+export const OBSERVE_ERRORS = ["bad_selector", "transport_failed", "page_builtins_clobbered"] as const;
+export type ObserveError = (typeof OBSERVE_ERRORS)[number];
+
+/** 帧级传输失败的结构化事实（**仅在确有帧失败时出现**；部分帧失败不影响其余帧的成功行）。 */
+export interface ObserveAttention {
+  kind: "transport_failed" | "page_builtins_clobbered";
+  frame_failures: FrameFailure[];
+}
+
 export interface ObserveResult {
   ok: boolean;
   url: string;
@@ -186,9 +201,17 @@ export interface ObserveResult {
    * `ok:false` 的结构化错误响应（bad_selector 走早期返回）。
    */
   ax?: ObserveAxEvidence;
-  /** 结构化错误（目前只有非法 `selector`）；`ok:false` 时出现，不抛栈、不中断 flow。 */
-  error?: "bad_selector";
+  /**
+   * 结构化错误（闭集 `OBSERVE_ERRORS`）；`ok:false` 时出现，不抛栈、不中断 flow。
+   * 主帧 pass 失败且 0 行 = 传输层故障（不是「页面没有元素」），绝不 ok:true。
+   */
+  error?: ObserveError;
   reason?: string;
+  /**
+   * 帧级传输失败证据（additive；**无帧失败 = 键不出现**，既有产物逐字节不变）。
+   * `ok:true` 也可能带它：部分子帧读取失败、其余帧的行照常返回。
+   */
+  attention?: ObserveAttention;
   /** dry 面合成标记（无页面观察）。 */
   dry?: true;
   /** replay 面合成标记（元素明细未进 trace，只还原 counts/truncated）。 */
@@ -326,6 +349,18 @@ function whyNotAdmitted(row: ObserveRawRow, classNames: string[] | undefined): s
     + " THIS observation set, not the run pool window (admitted ≠ in the 40/120 pool)";
 }
 
+/** 观察面结构化失败信封：主帧读取失败与非法 selector 都走这里（绝不把失败洗成 ok:true 空池）。 */
+function observeErrorResult(
+  url: string, attention: ObserveAttention | undefined, error: ObserveError, reason: string,
+): ObserveResult {
+  return {
+    ok: false, url,
+    counts: { elements: 0, admitted: 0, omitted: 0 }, truncated: false, elements: [],
+    error, reason,
+    ...(attention === undefined ? {} : { attention }),
+  };
+}
+
 /**
  * 在当前会话页上做一次只读观察。**不**调用 provider、**不**抽决策池、**不**写文件。
  * 非法 selector 返回 `{ok:false, error:"bad_selector", reason}`（不抛栈、不中断 flow）。
@@ -351,13 +386,14 @@ export async function observePage(
   });
   const url = urlOf(page);
   const frames = collected.frames.slice(0, OBSERVE_FRAME_LIMIT);
+  const attention = transportAttention(collected.frameFailures);
   if (collected.badSelector !== undefined) {
-    return {
-      ok: false, url,
-      counts: { elements: 0, admitted: 0, omitted: 0 }, truncated: false, elements: [],
-      error: "bad_selector",
-      reason: `selector ${JSON.stringify(normalized.selector)} is not valid CSS: ${collected.badSelector}`,
-    };
+    const reason = `selector ${JSON.stringify(normalized.selector)} is not valid CSS: ${collected.badSelector}`;
+    return observeErrorResult(url, attention, "bad_selector", reason);
+  }
+  const transportError = collected.rows.length === 0 ? transportObserveError(collected.frameFailures) : null;
+  if (transportError !== null) {
+    return observeErrorResult(url, attention, transportError, transportFailureReason(collected.frameFailures, "ctx.observe"));
   }
   const elements: ObserveElement[] = collected.rows.map((row, i) => {
     const classNames = Array.isArray(row.class_names) && row.class_names.length > 0 ? row.class_names.slice(0, 8) : undefined;
@@ -480,5 +516,6 @@ export async function observePage(
     truncated: omitted > 0,
     elements,
     ax,
+    ...(attention === undefined ? {} : { attention }),
   };
 }

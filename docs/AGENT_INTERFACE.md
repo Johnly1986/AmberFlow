@@ -228,7 +228,7 @@ amber apps remove <id> [--yes] [--force]
 | `amberflow_apps` | `amber apps list --json` | 列出可运行应用 |
 | `amberflow_app_show` | `amber apps show --json --code` | 路径、元数据、当前源码、版本锚点 |
 | `amberflow_app_check` | `amber apps check --json` | 加载 + dry 调用序列校验 |
-| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`act` 缺省歧义零动作；`drive` 系列在**同一 page** 上跑 pilot 驾驶；`drive` 可带 `policy`（只能收紧，`completion.attest` 开终点 consult；caller 不能授 waiver/handoff）（`pilot:true`/`attached:true`，见下） |
+| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`act` 缺省歧义零动作；`open{goal}` = 打开即起驾驶（**主驾优先**的产品默认路径，回执带 `drive` 子块）；`drive` 系列在**同一 page** 上跑 pilot 驾驶；`drive` 可带 `policy`（只能收紧，`completion.attest` 开终点 consult；caller 不能授 waiver/handoff）（`pilot:true`/`attached:true`，见下） |
 | `amberflow_app_create` | `amber apps new … --json` | 生成 flow 骨架 |
 | `amberflow_run` | `app-runner`（与 `amber run` 同一运行器） | 运行；**桥用部署配置**决策三件套；`max_steps` 是执行预算，`timeout_sec` 是本次墙钟上限；决策通道故障时结果带恢复指引 |
 | `amberflow_learn` | `tools/learn.ts --json --yes`（`npm run learn` 同入口） | 一次录制 → 归纳信号 → 生成 `app.mjs` flow（回放门通过才落盘） |
@@ -327,6 +327,35 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - 观察失败/超时只让对应键缺省，不改 `ok`/`changed`/`executed`，也不新增停因。
 - `post` 非 boolean = `config_error`，且在**动作执行前**拒绝。`post` 缺省/false 时 `after`
   的键集与值与之前逐字节一致。
+
+`amberflow_session` 的**传输/就绪证据**（observe 与 act 共用；引擎给了才有，健康路径三个键都不出现）：
+
+- `readiness:{document_state,elements,verdict,pool_verdict?,evidence?,hint?}`：**池为空**时出现
+  （池非空 = 缺键）。两种口径**并存**：
+  - `document_state` ∈ `loading|interactive|complete|unknown`、`elements`（观察到的元素数）、
+    `verdict` ∈ `loading|empty`（`complete` ⇒ `empty`，其余 ⇒ `loading`）——**已发布的兼容口径**，
+    键与值域不变（任何按 `verdict==="empty"` / `document_state` 分支的消费方继续可用）；
+  - `pool_verdict` ∈ `navigating|not_ready|ready_empty|ready` + `evidence` + `hint`——引擎
+    `_poolReadiness`（U3 判档表）的四档判档（唯一判据出处，会话面**只读**、判档失败不阻断动作；
+    旧引擎缺这两个键 = 桥不补）。`evidence` 是同一份判据的观测事实：`ready_state` 同上四档、
+    `settled`（`null` = 本面没有 settle 证据——observe 不跑 settle，绝不按"已静默"处理）、
+    `settle_timed_out`、`pool_size`、`waited_ms`、`budget_ms`（会话面没有池就绪预算，恒 0）、
+    `sniff{admitted,focusable,aria,frames,body_text}`，以及 **`settle_sensor:"unavailable"`**
+    （settle 传感器读不到页面突变——此时 `settle_timed_out` **不**表示"页面在变"）。`hint` 是有界
+    的下一步建议（桥面 ≤200 字符）。整块 ≤600 字符，超限先丢 `hint`、再丢 `evidence`，旧三键恒在。
+- `environment:{builtins_clobbered[],probed:true,source}`：页面把 JS 内建换成非原生实现时出现。
+  会话面**首次出现传输失败事实时探测一次并缓存**（`open` 不探测 ⇒ 健康会话零额外求值）；
+  全部原生 = 缺键。`source` ∈ `snapshot|global|none`（原生别名的来源档：init script 快照 /
+  页面自身 / 都拿不到）。
+- `attention:{kind,frame_failures[]}`：帧级传输失败事实（与 `ObserveResult.attention` 同一形状）。
+  `kind` ∈ `transport_failed|page_builtins_clobbered`；`frame_failures` ≤6 条
+  `{frame,pass,kind,error_name?,message_head?}`。**部分子帧失败不影响其余帧的行**；主帧失败且
+  0 行时 observe 直接是 `ok:false`（见下）。
+- 失败面 `error` 闭集从 `bad_selector` 扩为三值：`bad_selector`（脚本声明错）/ `transport_failed`
+  （主帧读取失败：pass reject / 信封被吞 / 结果不可序列化）/ `page_builtins_clobbered`（页面把 JS
+  内建换成非原生实现且拿不到可用快照、**零动作**）。桥按同一闭集透传 `error`（不再只认
+  `bad_selector`），并在模型可见文本里追加 `readiness:` / `hint:` / `environment:` /
+  `attention:` 行——事实只在 JSON 里而不渲染，对调用方等于不存在。
 
 `amberflow_session` 的 `act` 失败现场（B1）：
 
@@ -556,6 +585,8 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   交接处返回 → Agent 用 `act/observe` 人工补一步 → `drive_command{cmd:"resume",hint?/value?/target?/skip?}`
   继续。`drive` 内部的抽池/取证**不替代**会话的 `observe`/`read`/`extract`：三者语义与缺省不变，
   需要完整元素明细或自定义字段时继续用它们。不新开浏览器、不重新导航；跨工具调用由 session 子进程保状态。这是 **agent 侧唯一走查入口**；原 `amberflow_pilot` one-shot 工具已移除（独立会话无登录态，易撞登录墙）。
+- **主驾优先（产品默认路径）**：会话尚未首次 `drive` 前，`open`/`goto`/`observe`/`act` 的**成功**回执各带一行 `advisory`（`next: op:"drive" …`，同一个字符串，桥侧状态位 `driveStarted` 置位即消失）。首个成功 `drive`（完成/交接/咨询都算）置位。例外的可命名条件只有三条：交接已开（`handoff`/`handoff_open` 指向 `observe`/`act`）、决策源不可用（`amberflow_status` 的 decision / ask probe）、以及 `read`/`extract` 取数（始终可用）。**已知下一步也要先 `drive`**：点名入口是交接后的 `drive_command{cmd:"resume",hint}`，不是 `act`；桥不拒绝手工 `act`（默认 ≠ 禁止），但未驾驶前它会带提醒。
+- `{"op":"open","url":"…","goal":"…"}`：**入场委托**——打开成功后，桥立即在同一会话跑一轮 `drive{goal}`；回执 = open 字段 + `drive` 子块（`drive` 失败不把 open 判失败：会话已可用，驾驶失败结构化落在子块；**例外**：委托驾驶把引擎带死（看门狗/子进程退出/`session_end`）时会话已不可用，open 报 `ok:false` + `session_alive:false`，`drive` 子块仍带停因）。同一请求里的其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮；`open.goal` 空串 = `config_error`（在 spawn 之前拒绝）。
 - `{"op":"drive","session_id":"s-…","goal":"…","max_steps?":1..200,"final_signal?":{…},
   "conf_floor?":0..1,"expect_url?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
   构造附着式 pilot（`ownsSession:false`、`skipStartNavigation:true`、hosts=会话信封、独立 pilot 证据
@@ -793,11 +824,17 @@ Google 地图的评价页就有 3 个同名「查看更多」，裸词永远 `ta
 
 ```json
 "readiness": {"document_state":"loading","elements":0,"verdict":"loading",
+              "pool_verdict":"not_ready",
+              "evidence":{"ready_state":"loading","settled":null,"settle_timed_out":false,
+                          "pool_size":0,"waited_ms":0,"budget_ms":0,"sniff":{…}},
               "hint":"页面仍在加载（document.readyState=loading）：重试 observe，或用 waitFor 等到目标出现"}
 ```
 
 `document_state` ∈ `loading|interactive|complete|unknown`（`unknown` = 读不到，按 `loading` 处理）；
-`verdict` 两档：`complete` ⇒ `empty`（已就绪、确实没有候选），其余 ⇒ `loading`。
+`verdict` 两档：`complete` ⇒ `empty`（已就绪、确实没有候选），其余 ⇒ `loading`——**这两个键与值域
+是已发布的兼容契约，不变**。`pool_verdict` ∈ `navigating|not_ready|ready_empty|ready` 是引擎
+`_poolReadiness` 的四档判档（配 `evidence` 观测事实与有界 `hint`；旧引擎缺这两个键 = 桥不补），
+口径见 §3「传输/就绪证据」节。整块 ≤600 字符，超限先丢 `hint`、再丢 `evidence`，旧三键恒在。
 **元素非空时这个键不出现**（响应形状与改动前逐字节一致）。它是**事实不是门**：不改 `ok`、不阻断、不判完成。
 
 列说明：**引擎 observe** = `src/engine/observe.ts` 的 `ObserveElement` 键（`—` = 该面不产）；
@@ -952,7 +989,7 @@ lane 直接驱动）。交互式常驻驾驶（跨调用同现场、逐交接喂
 
 | 字段 | 口径 | 说明 |
 |---|---|---|
-| `stop_code` | 闭集 12 码 | `final_signal_held` / `budget_exceeded` / `off_task_page` / `host_not_allowed` / `unreachable` / `config_error` / `low_confidence` / `target_ambiguous` / `needs_value` / `stuck_inert` / `no_model_runtime` / `browser_dead` |
+| `stop_code` | 闭集 13 码 | `final_signal_held` / `budget_exceeded` / `off_task_page` / `host_not_allowed` / `unreachable` / `config_error` / `low_confidence` / `target_ambiguous` / `needs_value` / `stuck_inert` / `no_model_runtime` / `browser_dead` / `page_builtins_clobbered` |
 | `low_confidence_kind` | 可选，仅 `low_confidence` 且未被 `precondition_named` 命名 | 三义分类闭集 `observation-empty` / `observation-all-forbidden` / `model-unsure`：池里没候选 / 抽到但全被排除 / 有可用候选但模型没把握。同一码的三种处置方向相反；`summary` 里带同档位的人话方向（"先查抽取/等渲染，不要调题面" / "先查为什么都被排除" / "这才该调题面或换问法"）。其它停因**键不出现**（旧形状不变）；必须放顶层（桥面丢 `why_stuck.evidence`） |
 | `observation` | 可选，仅 `low_confidence` | `{pool_size,forbidden,empty_labels}`（三个整数，取自当场池与禁选集）：档位说处境，计数说"是不是真的"——两者必须一起读。必须放顶层（理由同 `low_confidence_kind`） |
 | `model_abstain` | 可选，仅 `low_confidence` 且模型显式弃权 | `{pool_size,asks}`：区分「模型看了 N 个候选说都不行」与「引擎根本没拿到选择」——两者同落一个码，没有它摘要可能对第二种说"该调题面"。`pool_size` 与 `observation.pool_size` 同一份读数，`asks` 与 `drive_close.summary.model_asks` 同口径 |

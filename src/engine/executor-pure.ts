@@ -8,13 +8,12 @@
 import os from "node:os";
 import * as browserEnv from "../browser/browser-env.ts";
 import { lastBrowserLaunchFacts } from "../browser/browser-env.ts";
-import { actionCapabilities, elemFamily, urlOf, type ActionCapability, type Elem, type ElemPool, type ExcludedHintProbe, type HintInDomProbe, type PageLike } from "./extraction.ts";
-import { WIDE_POOL_ELEMENTS } from "./extraction.ts";
+import { WIDE_POOL_ELEMENTS, actionCapabilities, elemFamily, urlOf, type ActionCapability, type Elem, type ElemPool, type ExcludedHintProbe, type HintInDomProbe, type PageLike } from "./extraction.ts";
 import { WIDE_SCAN_POOL_ELEMENTS_MAX } from "../support/tuning.ts";
 import type { CommandDecl } from "./actions.ts";
 import { hintShapeProblem, parseHint, type HintShapeProblem } from "./hint.ts";
-import { hintCandidates, type HintMatchCandidate, type HintMatchOptions, type HintMatchOthersDiag } from "./rules.ts";
-import { FILLER_TOKENS, ROLE_TOKENS, STOP_TOKENS } from "./rules.ts";
+import { FILLER_TOKENS, ROLE_TOKENS, STOP_TOKENS, hintCandidates, type HintMatchCandidate, type HintMatchOptions, type HintMatchOthersDiag } from "./rules.ts";
+import { installNativeSnapshot } from "./page-transport.ts";
 
 import type { AnyLoc, BrowserSession, PwLike, BrowserHandle, AnyPage } from "./executor-types.ts";
 /** Frame URL 的 host gate：host 边界覆盖 frame，而不是只覆盖顶层导航。 */
@@ -808,6 +807,7 @@ export async function browserSession(
     } else {
       page = (await browser.newPage()) as AnyPage;
     }
+    await installNativeSnapshot(page);   // 文档起始装原生内建快照（先于任何 goto）；装不上不阻断会话
   } catch (err) {
     await browser.close();
     throw err;

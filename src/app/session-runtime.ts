@@ -29,7 +29,8 @@ import { doActScroll } from "./session-act-scroll.ts";
 import { doActSetRange } from "./session-act-range.ts";
 // act 失败面的证据组装在独立模块（doAct 存量行数只减不增）。
 import { actFailureEvidence, missDiagRecord } from "./session-act-failure-evidence.ts";
-import { observeReadiness } from "./session-readiness.ts";
+import { sessionReadiness } from "./session-readiness.ts";
+import { environmentEvidence, newEnvironmentProbeCache, transportFacts, type EnvironmentProbeCache } from "./session-environment.ts";
 // F76/P3：tab 请求处理体（校验/匹配/切页）在独立模块（主文件只减不增）。
 import { doTabRequest, type TabOpDeps } from "./session-ops-extra.ts";
 // 会话内托管 pilot 驾驶：附着式 driver（状态机/响应投影在独立模块，主文件只加接线）。
@@ -54,7 +55,7 @@ import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormali
 
 import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
-import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
+import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, errStackHead, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
 
 export class SessionRuntime {
@@ -94,6 +95,11 @@ export class SessionRuntime {
   private readonly recentResolutions = new RecentResolutions();
   /** 修复记忆（`--hint-memory`，缺省关）：只学人工修复、只作落空证据，永不自动执行。 */
   private readonly actRepair: ActRepairMemory;
+  /**
+   * 传输层的内建探测缓存（`environment` 证据）：健康会话零页面求值，首次出现传输失败事实时
+   * 才探测一次并缓存——`open` 不探测（成本纪律见 `session-environment.ts`）。
+   */
+  private readonly envProbe: EnvironmentProbeCache = newEnvironmentProbeCache();
   /** 惰性单驾驶员：驾驶请求才构造；同一会话复用同一个 pilot（driveClose 后不再复用）。 */
   private driver: SessionPilotDriver | null = null;
   private headfulDisplay: HeadfulDisplayHandle | null = null;
@@ -348,7 +354,12 @@ export class SessionRuntime {
         this.respond({ type: "session_end", unsolicited: true, ok: false, code: "browser_dead", reason: msg });
         return true;
       } else {
-        resp = { ok: false, code: "internal_error", reason: msg };
+        // 兜底不许只吐一行 message：附有界栈头（≤400，前三帧），reason 文案与 code 不变。
+        const stackHead = errStackHead(e);
+        resp = {
+          ok: false, code: "internal_error", reason: msg,
+          ...(stackHead === undefined ? {} : { stack_head: stackHead }),
+        };
       }
     }
     this.respond({ id, type, ...resp });
@@ -536,8 +547,13 @@ export class SessionRuntime {
         index, url, elements: rows.filter((e) => (e as { frame?: number }).frame === index).length,
       }));
     }
-    // 空元素时的就绪事实（additive）：有元素 = 零探测零新键，缺省响应逐字节不变。
-    Object.assign(extra, await observeReadiness(await this.page(), result));
+    // 空元素时的就绪判档（additive）：有元素 = 零探测零新键，缺省响应逐字节不变。
+    const page = await this.page();
+    if (result.ok && (Array.isArray(result.elements) ? result.elements.length : 0) === 0) {
+      Object.assign(extra, await sessionReadiness({ mw: () => this.mw(), page, poolSize: 0, elementCount: result.counts.elements }));
+    }
+    // 内建被换的现场读数：只在本次响应已带传输失败事实时探测一次（健康路径零求值、零新键）。
+    Object.assign(extra, await environmentEvidence(page, this.envProbe, result.attention !== undefined || result.error !== undefined));
     return { ...result, ...extra };
   }
 
@@ -679,7 +695,7 @@ export class SessionRuntime {
       this.actRepair.noteFailure(urlOf(page), target, actOp);
       return actFailureEvidence(out, {
         page, target, actOp, req, startedAt: started, actionCount: this.actionCount,
-        outDir: this.outDir, hosts: this.hosts,
+        outDir: this.outDir, hosts: this.hosts, envCache: this.envProbe,
         mw: () => this.mw(), log: (l) => this.log(l),
         recentHint: () => this.recentResolutions.hint(target, this.actionCount),
         rememberedHint: () => this.actRepair.rememberedHint(urlOf(page), target),
@@ -716,6 +732,8 @@ export class SessionRuntime {
       // E1-c：`#id` 直查兜底命中的解析通道证据（additive；其余路径键集不变）。
       ...(out.resolved_via === undefined ? {} : { resolved_via: out.resolved_via }),
       ...missDiagnosticsResponse(out.diagnostics), ...amb,
+      // 抽池阶段的帧级失败事实（additive）：健康抽池 = 空对象、键集与之前一致。
+      ...(await transportFacts(this.mw(), page, this.envProbe)),
       ...(await observeAfter(this.ctx(), req, { clickSettled: out.click_settled, page: () => this.page() })),
     };
   }

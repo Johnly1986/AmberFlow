@@ -18,8 +18,21 @@ import { FULL_LABEL_MAX, MODEL_LABEL_MAX } from "../engine/elem-model.ts";
 import { elemFrameStamp, frameGateExcludes } from "../engine/frame-scope.ts";
 import { FN_FIRST, FN_TAG, FN_WRAPPER, PASS_EXTRACT, PASS_HEURISTIC, PASS_NEAR } from "../engine/pool-js.ts";
 import { SURFACE_SELECTORS, WINDOW_CAPS, poolSelectorWithJsFor, type SurfacePolicy } from "../engine/surface.ts";
+import { evaluateJson } from "../engine/page-transport.ts";
+import { noteFrameFailure, noteFrameShapeFailure, type FrameFailure } from "../engine/transport-failures.ts";
 
-export async function extractElements(
+/** `extractElementsDetailed` 的结果：池 + 有界的帧级传输失败事实。 */
+export interface DetailedElemPool {
+  elems: ElemPool;
+  frame_failures: FrameFailure[];
+}
+
+/**
+ * 池抽取的详细面：与 `extractElements` 同一实现，额外回传每帧 pass 的传输失败事实
+ * （旧签名/返回由下方薄壳保持逐字节不变）。失败事实只记录、不改既有行集合语义：
+ * 该帧按「无数据」处理（与 evaluate reject 的既有处理一致）。
+ */
+export async function extractElementsDetailed(
   page: PageLike, jsProbe = true, maxElements: number = MAX_ELEMENTS,
   opts?: {
     widgets?: boolean;
@@ -57,7 +70,7 @@ export async function extractElements(
      */
     poolQuotaMode?: "legacy" | "quota";
   },
-): Promise<ElemPool> {
+): Promise<DetailedElemPool> {
   // 缺省 bucketed；main-first 显式回退。quota 由预算档决定（40/120 两档常量单一出处）。
   const quotaMode = opts?.poolQuotaMode === "quota" ? "quota" : "legacy";
   const quotas = opts?.candidatePriority === "main-first"
@@ -75,6 +88,8 @@ export async function extractElements(
     }
   }
   const elems: ElemPool = {};
+  // 帧级传输失败事实（有界；健康页恒为空 ⇒ 调用方产物零变化）。
+  const frameFailures: FrameFailure[] = [];
   const frames = framesOf(page);
   // A 批（frame:<origin>）：每帧算一次链打点（parentFrame 上溯；未知 origin 帧 = 不打点）。
   const frameStamps = frames.map((fr) => elemFrameStamp(fr));
@@ -84,7 +99,7 @@ export async function extractElements(
     if (frameGateExcludes(fi, frames[fi]!, opts?.hosts)) continue;   // P0-D：排除帧不进池
     let rows: Elem[] | null = null;
     try {
-      rows = (await frames[fi]!.evaluate(PASS_EXTRACT,
+      const sent = await evaluateJson(frames[fi]!, PASS_EXTRACT,
         { sel: poolSelectorWithJsFor(opts?.surface), max: remaining, quotas,
           ...(quotaMode === "quota" ? { quotaMode: "quota" } : {}),
           cats: SURFACE_SELECTORS, caps: WINDOW_CAPS,
@@ -92,7 +107,12 @@ export async function extractElements(
           ...(opts?.classNames === true ? { classNames: true } : {}),
           ...(opts?.fullLabel === true ? { fullLabel: true } : {}),
           // B 批：结构证据 opt-in；帧下标前缀在 JS 内拼进 structure_path（截断也含前缀）。
-          ...(opts?.structurePath === true ? { structurePath: true, framePrefix: `f${fi}` } : {}) })) as Elem[] | null;
+          ...(opts?.structurePath === true ? { structurePath: true, framePrefix: `f${fi}` } : {}) });
+      if (!sent.ok) noteFrameFailure(frameFailures, fi, "extract", sent);
+      else if (!Array.isArray(sent.value)) {
+        noteFrameShapeFailure(frameFailures, fi, "extract", `extract rows is ${typeof sent.value}, expected an array`);
+      }
+      rows = sent.ok && Array.isArray(sent.value) ? (sent.value as Elem[]) : null;
     } catch {
       rows = null;
     }
@@ -108,19 +128,33 @@ export async function extractElements(
       elems[row.ref!] = row;
     }
   }
-  await addNearContext(page, elems);
+  await addNearContext(page, elems, frameFailures);
   // R2：宽扫通道（opts.widgets）才展开启发式伪按钮——ref 续主池编号，主池字节不变。
   if (opts?.widgets) {
     const startRef = Object.keys(elems).length;
-    const extra = await extractHeuristicWidgets(page, startRef, maxElements - startRef);
+    const extra = await extractHeuristicWidgets(page, startRef, maxElements - startRef, frameFailures);
     for (const row of extra) if (row.ref) elems[row.ref] = row;
   }
-  return elems;
+  return { elems, frame_failures: frameFailures };
 }
 
-export async function extractRowsPerElement(page: PageLike, maxElements: number = MAX_ELEMENTS): Promise<Elem[]> {
-  const handles = await page.locator!(INTERACTIVE_ALL).all!();
-  const meta = await candidateMeta(page);
+/** 既有抽池签名（逐字节不变）：只给池；需要失败可见性走 `extractElementsDetailed`。 */
+export async function extractElements(
+  page: PageLike, jsProbe = true, maxElements: number = MAX_ELEMENTS,
+  opts?: Parameters<typeof extractElementsDetailed>[3],
+): Promise<ElemPool> {
+  return (await extractElementsDetailed(page, jsProbe, maxElements, opts)).elems;
+}
+
+/**
+ * 逐元素兜底池（主 pass 失败时的恢复面）。**永不抛**：locator/meta 或形状违约一律按空池
+ * 处理——这是恢复通道，不得把一次抽池升级成崩溃。
+ */
+async function extractRowsPerElementImpl(page: PageLike, maxElements: number): Promise<Elem[]> {
+  const handlesRaw = await page.locator!(INTERACTIVE_ALL).all!();
+  const handles = Array.isArray(handlesRaw) ? handlesRaw : [];
+  const metaRaw = await candidateMeta(page);
+  const meta = Array.isArray(metaRaw) ? metaRaw : [];
   let order = [...meta.filter((m) => m.vis && m.main).map((m) => m.i),
                ...meta.filter((m) => m.vis && !m.main).map((m) => m.i)];
   if (!meta.length) order = handles.map((_h, i) => i);   // meta pass failed: DOM order
@@ -177,13 +211,31 @@ export async function extractRowsPerElement(page: PageLike, maxElements: number 
   return elems;
 }
 
+export async function extractRowsPerElement(page: PageLike, maxElements: number = MAX_ELEMENTS): Promise<Elem[]> {
+  try {
+    return await extractRowsPerElementImpl(page, maxElements);
+  } catch {
+    return [];
+  }
+}
+
 export async function extractHeuristicWidgets(
-  page: PageLike, startRef: number, max: number,
+  page: PageLike, startRef: number, max: number, failures?: FrameFailure[],
 ): Promise<Elem[]> {
   if (max <= 0) return [];
   try {
-    const rows = (await page.evaluate!(PASS_HEURISTIC, { startRef: startRef, max: max })) as
-      Array<Record<string, unknown>> | null;
+    const sent = await evaluateJson(page, PASS_HEURISTIC, { startRef: startRef, max: max });
+    if (!sent.ok) {
+      if (failures !== undefined) noteFrameFailure(failures, 0, "heuristic", sent);
+      return [];
+    }
+    if (!Array.isArray(sent.value)) {
+      if (failures !== undefined) {
+        noteFrameShapeFailure(failures, 0, "heuristic", `heuristic rows is ${typeof sent.value}, expected an array`);
+      }
+      return [];
+    }
+    const rows = sent.value as Array<Record<string, unknown>>;
     // A 批（frame:<origin>）：heuristic 宽扫是 page.evaluate（**仅主帧**，JS pass 连 frame
     // 都不设）——宿主侧显式补 `frame=0` + 主帧 origin（frame_path 省略 = 主帧链 [origin]）。
     const mainStamp = elemFrameStamp(page as unknown as FrameLike);
@@ -444,7 +496,9 @@ export async function jsInteractiveWidgets(page: PageLike, maxAdd = JS_PROBE_MAX
  * **(frame, tag+label) 子组 scan 升序**编号 1..K 写入 `elems[r].row_index`（v1.0 §3.4 编号
  * 口径：帧内 dup 组 DOM 先序；跨帧同名网格各自编号——四面 JS pass 天然 per-frame 对齐）。
  */
-export async function addNearContext(page: PageLike, elems: ElemPool): Promise<void> {
+export async function addNearContext(
+  page: PageLike, elems: ElemPool, failures?: FrameFailure[],
+): Promise<void> {
   const cnt = new Map<string, number>();
   for (const e of Object.values(elems)) {
     const k = `${e.tag}\u0000${e.label}`;
@@ -480,8 +534,12 @@ export async function addNearContext(page: PageLike, elems: ElemPool): Promise<v
     try {
       // F82：NEAR_JS 返回 {near, rows}——near 仍是 out 前 3 行切片（宿主 pick 消费面不动），
       // rows 是独立行过滤的全量行上下文（row_texts 底座，≤6 行）。
-      const res = (await fr.evaluate(PASS_NEAR,
-      { sel: INTERACTIVE_ALL, pairs, labels })) as Array<{ near?: string[]; rows?: string[] }>;
+      const sent = await evaluateJson(fr, PASS_NEAR, { sel: INTERACTIVE_ALL, pairs, labels });
+      if (!sent.ok) {
+        if (failures !== undefined) noteFrameFailure(failures, fi, "near", sent);
+        continue;
+      }
+      const res = sent.value as Array<{ near?: string[]; rows?: string[] }>;
       pairs.forEach(([r], j) => {
         const got = j < (res?.length ?? 0) ? res[j] : undefined;
         candsAll[r] = (Array.isArray(got?.near) ? got!.near! : []) as string[];

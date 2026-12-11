@@ -667,7 +667,7 @@ async function scenarioPickRejected(origin: string): Promise<void> {
     assert.equal("abstain_reason" in block, false, "naming a precondition suppresses abstain_reason");
     assert.ok(String(pre!["evidence"]).startsWith("unhittable:covered"));
     assert.ok((PILOT_STOP_CODES as readonly string[]).includes(String(block["stop_code"])),
-      "the stop code stays inside the frozen 12-code closed set");
+      "the stop code stays inside the frozen 13-code closed set");
     const view = projectHandoff(block as unknown as PilotHandoff);
     assert.deepEqual(view["precondition_named"], { name: "modal-blocking", evidence: pre!["evidence"] },
       "the session projection keeps the precondition (evidence is not a carrier)");
@@ -1500,8 +1500,8 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
     "facts are read from the pool and the forbidden set");
   assert.deepEqual(observationFactsOf(null, new Set()), { pool_size: 0, forbidden: 0, empty_labels: 0 },
     "no pool yet is still reported honestly (zero)");
-  // ③ 闭集：停因码仍是冻结的 12 码，分类是三值闭集（新增值 = 改契约）。
-  assert.equal(PILOT_STOP_CODES.length, 12, "the stop-code closed set stays frozen at 12 codes");
+  // ③ 闭集：停因码仍是冻结的 13 码，分类是三值闭集（新增值 = 改契约）。
+  assert.equal(PILOT_STOP_CODES.length, 13, "the stop-code closed set stays frozen at 13 codes");
   assert.equal(new Set(PILOT_STOP_CODES).size, PILOT_STOP_CODES.length, "stop codes are unique");
   assert.deepEqual([...LOW_CONFIDENCE_KINDS], ["observation-empty", "observation-all-forbidden", "model-unsure"],
     "the classification closed set has exactly three values");
@@ -2835,6 +2835,32 @@ async function scenarioEvidenceKeysPriority(_origin: string): Promise<void> {
   assert.deepEqual(project(small), small, "an in-budget evidence block is projected byte-identically");
 }
 
+/**
+ * 抽池 0 行 + 主帧抽池 pass 传输失败（页面内建被换）：driver 面必须以该码结构化停。
+ * 合成面——只替身浏览器腿（抽池结果 + middleware 的帧失败事实），选点状态走真实实现：
+ * 点名/规则/模型票都排在传输事实之后，因此这条停没有任何候选级参与。
+ */
+async function scenarioClobberedPoolStops(_origin: string): Promise<void> {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-pilot-out-"));
+  const rt = new PilotRuntime({ url: "http://fake.invalid/", goal: "do nothing", outDir }, { respond: () => { /* 本场景直判状态，不读事件流 */ } });
+  const seam = rt as unknown as {
+    mw(): { _lastFrameFailures: unknown[] };
+    extractPoolForDrive(page: unknown): Promise<Record<string, never>>;
+    selectTool(board: Record<string, unknown>): Promise<StateOutcome>;
+  };
+  seam.mw = () => ({ _lastFrameFailures: [{ frame: 0, pass: "extract", kind: "page_builtins_clobbered" }] });
+  seam.extractPoolForDrive = async () => ({});
+  const board: Record<string, unknown> = { page: {}, urlNow: "http://fake.invalid/", goal: "do nothing" };
+  try {
+    const out = await seam.selectTool(board);
+    assert.deepEqual(out, { stop: "page_builtins_clobbered" }, "0 行池 + 主帧内建被换 = 选点状态直接停");
+    assert.equal(board["stopCode"], "page_builtins_clobbered", "停因写进黑板，交接从这里取");
+    assert.equal(rt.stepCount, 0, "零动作：没有点、没有票");
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
 const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["arrival(rules 零模型到达)", scenarioArrival],
   ["proof：agent 现场 finish 只算 attested", scenarioAgentDeclaredProof],
@@ -2905,6 +2931,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["停驶恢复：resume_actions 自证唯一 + 只对 model-unsure", scenarioResumeActionsPure],
   ["歧义恢复：target_ambiguous 带自证 hint + skip", scenarioAmbiguityResumeActions],
   ["离屏目标：滚入视口再点（不交接）", scenarioOffscreenRescue],
+  ["抽池 0 行 + 主帧内建被换 → page_builtins_clobbered 零动作停（合成面）", scenarioClobberedPoolStops],
 ];
 
 async function main(): Promise<number> {

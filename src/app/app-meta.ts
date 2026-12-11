@@ -330,7 +330,7 @@ export function packToFlowSource(pack: AppPack): string {
     const hints = Array.isArray(rawStep["target_hints"])
       ? (rawStep["target_hints"] as unknown[]).filter((h): h is string => typeof h === "string" && h.length > 0)
       : [];
-    // U2b 值绑定：fill 的简写 → 命令闭集的一项；值来自 `ctx.value.slot/literal`（绝不硬编码
+    // U2b 值绑定：fill 的简写 → 命令闭集的一项；值来自 `ctx.value.slot`（绝不硬编码
     // 演示字面值——`--slot` 覆盖后 done 与动作必须一起走槽位值）。
     const binding = rawStep["value_binding"];
     if (binding !== undefined) {

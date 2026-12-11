@@ -42,6 +42,15 @@ import {
   BRIDGE_EVIDENCE_STARTED_CAPS,
   BRIDGE_EVIDENCE_SUMMARY_CAPS,
   BRIDGE_EVIDENCE_CONSULT_CAPS,
+  BRIDGE_EVIDENCE_READINESS_DOCUMENTSTATES,
+  BRIDGE_EVIDENCE_READINESS_VERDICTS,
+  BRIDGE_EVIDENCE_READINESS_POOLVERDICTS,
+  BRIDGE_EVIDENCE_READINESS_SETTLESENSORS,
+  BRIDGE_EVIDENCE_READINESS_CAPS,
+  BRIDGE_EVIDENCE_ENVIRONMENT_SOURCES,
+  BRIDGE_EVIDENCE_ENVIRONMENT_CAPS,
+  BRIDGE_EVIDENCE_ATTENTION_KINDS,
+  BRIDGE_EVIDENCE_ATTENTION_CAPS,
   BRIDGE_HANDOFF_CAPS,
 } from './session-contract.generated.ts'
 
@@ -55,6 +64,12 @@ export const CLI_ORPHAN_IDLE_MS = BRIDGE_SESSION_IDLE.orphanDefaultMs
 export const DEFAULT_ENGINE_SILENT_MS = BRIDGE_SESSION_WATCHDOG.engineSilentMs
 /** 返回体有界裁剪（与设计 §6 一致）。observe 的元素行 cap/截断合同在 `./element-view.ts`。 */
 export const EXTRACT_MAX_ROWS = 20
+/**
+ * 引擎失败响应里**机器可读** `error` 标记的闭集（桥只透传、不重算）：`bad_selector` 是脚本
+ * 声明错，`transport_failed` / `page_builtins_clobbered` 是传输层失败（同一份闭集见引擎
+ * `src/engine/observe.ts` 的 `OBSERVE_ERRORS`——桥包不能 import 仓库 src，故此处镜像）。
+ */
+export const BRIDGE_SESSION_ERROR_VALUES = ['bad_selector', 'transport_failed', 'page_builtins_clobbered'] as const
 /** P1-B：observe `format:"tree"` 的模型可见文本上限（字符；行数上限仍由 `max` 决定）。 */
 export const OBSERVE_TREE_MAX_CHARS = 6000
 /**
@@ -66,6 +81,12 @@ export const SAVE_MAX = 2000
 export const SAVE_MAX_BYTES = 4 * 1024 * 1024
 export const READ_MAX_CHARS = 2000
 export const STDERR_TAIL_BYTES = 2048
+/** 桥侧 idle 回收的墓碑上限（id → 回收时刻）：只为了让"被 idle 回收"与"不存在"可区分，不含任何页面内容。 */
+const REAPED_TOMBSTONES_MAX = 64
+/** 单次在途请求的绝对上限：进度行能无限期喂饱看门狗，只有时间上限能判"这一条永远不回"。 */
+const PENDING_MAX_MS = 30 * 60_000
+/** `pendingMaxMs` 的下限：小于一个 reaper 周期的上限会在正常请求上误杀。 */
+const PENDING_MAX_FLOOR_MS = 1_000
 
 /**
  * P0-B：`config_error` 的 `problems[]` 透传上限（会话 `extract` 的 `fields` 闭集逐字段问题 /
@@ -111,11 +132,18 @@ export interface SessionManagerOptions {
   env?: NodeJS.ProcessEnv
   /** reaper 扫描间隔（缺省 5s；测试可调小）。 */
   reaperMs?: number
+  /**
+   * 单次请求的在途上限（缺省 `PENDING_MAX_MS`，30 分钟；测试可调小）。在途请求不算空闲，
+   * 但如果引擎**一直在说话却始终不回这一条**（进度行会复位看门狗），只有这个绝对上限能兜住。
+   */
+  pendingMaxMs?: number
 }
 
 interface Pending {
   resolve(value: Record<string, unknown>): void
   reject(error: Error): void
+  /** 请求写出时刻（同一个 `since` 在 `pending` 里活多久 = 这次 op 已经等了多久）。 */
+  since: number
 }
 
 interface SessionState {
@@ -143,6 +171,8 @@ interface SessionState {
   extractSaves: number
   dead: boolean
   deadReason?: string | undefined
+  /** 主驾默认：本会话是否已经起过 `drive`（首个成功驾驶回执置位；未置位时手工 op 带 `next:`）。 */
+  driveStarted: boolean
   /** 已解析的第一条响应（auto-open 的 `{id:null,type:"open"}`）；ready 前到达的行进这里。 */
   readyLine?: Record<string, unknown> | undefined
   readyWaiter?: { resolve(v: Record<string, unknown>): void; reject(e: Error): void } | undefined
@@ -233,7 +263,10 @@ export interface SessionToolArgs {
   /** F76：tab switch 的匹配条件（AND；至少一个键的语义校验在引擎 ctx-validate，桥只做形状校验）。 */
   match?: { index?: number; urlContains?: string; titleContains?: string }
   // ---- drive（pilot 在**同一会话页**上驾驶；不新增工具/命令，op 扩展）----
-  /** drive：一行目标（必填；与 `engine pilot protocol goal` 同义）。 */
+  /**
+   * open：可选的一行目标——给了就打开后立即起驾驶（入场委托，结果带 `drive` 子块）；
+   * drive：一行目标（首段必填；与 `engine pilot protocol goal` 同义）。
+   */
   goal?: string
   /** drive：可选完成信号（与 run done / pilot --final-signal 同一信号语言）。 */
   final_signal?: Record<string, unknown>
@@ -376,16 +409,19 @@ export function sessionGoneMessage(id: string, deadReason?: string): string {
 }
 
 /**
- * 打开会话时的一次性提示（软默认）：真实事故里 agent 把 `drive` 理解成"导航器"，认为它拿不到
- * 抽取数据，于是整条流程手工逐 op、且在 headful 失败后再没回到驾驶。这里把两件事说清：
- * `drive` 负责推进与交接证据，`read`/`extract` 在同一会话随时可用，二者不是二选一。
+ * 主驾优先（产品默认）的路径提醒：会话尚未 `drive` 过时，open/goto/observe/act 的回执各带同一行
+ * `next:`；一次 `drive`（完成或停在交接）即置位消失。只提示、不拒绝手工——`observe`/`act` 在
+ * 交接后与决策源不可用时仍是正确路径；`read`/`extract` 与驾驶并存，不是二选一。
  */
-const DRIVE_ADVISORY = 'drive first: `op:"drive"` with a one-line goal is the default walkthrough; '
-  + '`observe`/`act` only after a handoff. `read`/`extract` stay available either way.'
+const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product default walkthrough; '
+  + '`observe`/`act` are the handoff fallback (or when the decision source is unavailable); '
+  + '`read`/`extract` stay available either way.'
 
 export class SessionManager {
-  private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs'>> & SessionManagerOptions
+  private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs' | 'pendingMaxMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
+  /** 本桥按 idle 回收掉的会话 id → 回收时刻（有界墓碑；只给 session_not_found 一个准确的说法）。 */
+  private readonly reaped = new Map<string, number>()
   /** 本管理器 spawn 过的引擎子进程（不论是否还在 sessions 表、是否已终态）——teardown 兜底依据。 */
   private readonly children = new Set<ChildProcess>()
   private readonly evidenceRoot: string
@@ -400,6 +436,7 @@ export class SessionManager {
       maxSessions: Math.max(BRIDGE_SESSION_CONCURRENCY.configMinSessions, options.maxSessions ?? DEFAULT_MAX_SESSIONS),
       watchdogMs: Math.max(BRIDGE_SESSION_WATCHDOG.floorMs, options.watchdogMs ?? DEFAULT_ENGINE_SILENT_MS),
       reaperMs: Math.max(BRIDGE_SESSION_TIMEOUTS.reaperFloorMs, options.reaperMs ?? BRIDGE_SESSION_TIMEOUTS.reaperDefaultMs),
+    pendingMaxMs: Math.max(PENDING_MAX_FLOOR_MS, options.pendingMaxMs ?? PENDING_MAX_MS),
     }
     this.evidenceRoot = options.evidenceRoot
       ?? path.join(userHome({ ...buildEnv(options.bridge), ...(options.bridge.appsEnv ?? {}), ...(options.env ?? {}) }), 'session')
@@ -475,6 +512,15 @@ export class SessionManager {
     }))
   }
 
+  /**
+   * 会话不可用的**唯一收尾**（open 失败与"委托驾驶把引擎带死"共用）：先出册再杀树——
+   * 反过来的话，杀树期间到来的 op 还能拿到一个正在死的会话。
+   */
+  private async discard(state: SessionState): Promise<void> {
+    this.sessions.delete(state.id)
+    await this.terminate(state)
+  }
+
   /** TTL：超过 idleMs 没活动的会话 → 先 close（能优雅就优雅）再杀树。 */
   private async reap(): Promise<void> {
     const now = Date.now()
@@ -482,7 +528,26 @@ export class SessionManager {
       if (s.dead) { this.sessions.delete(id); continue }
       // F80：会话级 TTL —— `0` = 显式不限（reaper 跳过该会话）；undefined = 管理器缺省（逐字节不变）。
       const ttl = s.idleMs
+      // 在途请求（或还没完成的 open）不算空闲：TTL 量的是"多久没有请求"，而一次长 drive
+      // 发出后、回执前不刷新 lastActivity（进度行只复位看门狗）。在途期间回收会把会话从
+      // 在册表摘掉，再把 close 排在它后面——回执照样返回，会话随后就没了。在途请求的活性
+      // 由看门狗判（静默超阈 = 真故障并 kill），另有一条绝对上限兜住"一直在说话却永不回执"。
+      if (s.pending.size > 0 || s.readyWaiter !== undefined) {
+        const oldest = s.pending.size > 0 ? Math.min(...[...s.pending.values()].map((p) => p.since)) : now
+        if (now - oldest > this.options.pendingMaxMs) {
+          await this.onRequestStuck(s, now - oldest)
+        }
+        continue
+      }
       if (ttl !== 0 && now - s.lastActivity > (ttl ?? this.options.idleMs)) {
+        // closeSession 会把会话出册，回收原因随之丢失；留一张有界的墓碑，下一次按该 id 的
+        // op 才能说清"是被 idle 回收的"而不是"不存在"（见 sessionGoneMessage）。
+        this.reaped.set(id, now)
+        while (this.reaped.size > REAPED_TOMBSTONES_MAX) {
+          const oldest = this.reaped.keys().next().value
+          if (oldest === undefined) break
+          this.reaped.delete(oldest)
+        }
         await this.closeSession(id, 'idle_timeout').catch(() => undefined)
       }
     }
@@ -518,18 +583,23 @@ export class SessionManager {
     if (state === undefined || state.dead) {
       // F80：idle 回收是正常行为，但「不存在」与「因空闲超时被回收」是两件事——后者要
       // 明说（否则调用方会去猜"是不是我传错 id / 会话崩了"），并给出重开方式。
-      const reaped = state?.deadReason === 'idle_timeout'
-      throw new SessionToolError('session_not_found', sessionGoneMessage(id, state?.deadReason), {
+      // 桥侧 reaper 回收的会话已出册（原因在墓碑里）；引擎自己报的 session_end(idle_timeout)
+      // 则还留在册、带着 deadReason。
+      const deadReason = state === undefined
+        ? (this.reaped.has(id) ? 'idle_timeout' : undefined)
+        : state.deadReason
+      const reaped = deadReason === 'idle_timeout'
+      throw new SessionToolError('session_not_found', sessionGoneMessage(id, deadReason), {
         sessions: this.list(),
-        ...(state?.deadReason === undefined ? {} : { last_code: state.deadReason }),
+        ...(deadReason === undefined ? {} : { last_code: deadReason }),
         ...(reaped ? { last_code: 'idle_timeout', reclaimed: true } : {}),
       })
     }
     try {
       switch (op) {
-        case 'goto': return await this.gotoOp(state, args)
-        case 'observe': return await this.observe(state, args)
-        case 'act': return await this.act(state, args)
+        case 'goto': return this.withDriveNext(state, await this.gotoOp(state, args))
+        case 'observe': return this.withDriveNext(state, await this.observe(state, args))
+        case 'act': return this.withDriveNext(state, await this.act(state, args))
         case 'read': return await this.read(state, args)
         case 'extract': return await this.extract(state, args)
         case 'signal': return await this.signal(state, args)
@@ -568,6 +638,11 @@ export class SessionManager {
 
   private async openSession(args: SessionToolArgs): Promise<SessionToolResult> {
     if (!nonEmpty(args.url)) throw new SessionToolError('config_error', 'open needs a url')
+    // P1 入场委托：goal 在 spawn 之前验形——空串/非串直接拒绝，不静默当成"没给"
+    //（否则会先建会话再悄悄不驾驶，是最坏的假事实）。
+    if (args.goal !== undefined && (typeof args.goal !== 'string' || args.goal.trim() === '')) {
+      throw new SessionToolError('config_error', 'open.goal must be a non-empty string when present')
+    }
     const url = this.validateUrl(args.url)
     // F80：open 专属 idle TTL。undefined = 管理器缺省（逐字节不变）；`0` = 不限（仅显式）；
     // 非整数或 1..999 = config_error（不静默取缺省）。没有上限帽——不受部署 sessionIdleMs
@@ -680,6 +755,7 @@ export class SessionManager {
       requests: 0,
       extractSaves: 0,
       dead: false,
+      driveStarted: false,
       exitPromise: Promise.resolve(),
       closing: false,
     }
@@ -720,7 +796,7 @@ export class SessionManager {
             ...(typeof ready['suggestion'] === 'string' ? { suggestion: String(ready['suggestion']).slice(0, 200) } : {}),
           }
         : {}
-      return {
+      const opened: SessionToolResult = {
         ok: true,
         op: 'open',
         session_id: id,
@@ -731,14 +807,44 @@ export class SessionManager {
         record: recordPath,
         // F80：回显本会话的生效 TTL（显式 0 = 不限；缺省 = 管理器缺省，逐字节不变）。
         idle_ttl_ms: state.idleMs ?? this.options.idleMs,
-        // 软默认：把"驾驶优先 + 取数并存"的选择点放在会话打开时（手工计划在此之前就已成形，
-        // 等到第一次 act 再提示已经晚了）。只提示、不拦手工、不改默认。
-        advisory: DRIVE_ADVISORY,
         ...flapFields,
       }
+      // 入场委托（主驾优先的调用形状）：open{goal} 打开即起驾驶。驾驶失败不吞——会话仍活着时
+      // open 仍成功（会话可用），结构化失败落在 `drive` 子块，调用方不会把"打开成功"误读成
+      // "已驾驶"。同一请求里的其它 drive 参数（max_steps/final_signal/driver/policy/slots…）
+      // 原样透传，不静默丢弃（否则"配了没生效"就是假事实）；op/url 等 open 专属字段 driveOp 不读。
+      if (args.goal !== undefined) {
+        const drive = await this.driveOp(state, { ...args, goal: args.goal.trim() }).catch((error: unknown) =>
+          error instanceof SessionToolError
+            ? { ok: false, op: 'drive', session_id: id, code: error.code, reason: error.message, ...error.extra }
+            : {
+              ok: false,
+              op: 'drive',
+              session_id: id,
+              code: 'internal_error',
+              reason: error instanceof Error ? error.message : String(error),
+            })
+        // open 的 `ok` 语义是"会话可用"：委托驾驶把引擎带死了（看门狗判死 / 子进程退出 /
+        // session_end）就没有可用会话，不能再报成功——否则调用方拿着一个死 session_id 继续走。
+        // 收尾与普通 open 失败同一条路（出册 + 杀残留进程组）。
+        if (state.dead) {
+          await this.discard(state)
+          const code = typeof drive['code'] === 'string' ? drive['code'] : (state.deadReason ?? 'child_exited')
+          return {
+            ...opened,
+            ok: false,
+            code,
+            reason: `the session opened, but the delegated drive ended the engine process (${code}); `
+              + 'the session is not usable — open a new one',
+            session_alive: false,
+            drive,
+          }
+        }
+        return { ...opened, drive }
+      }
+      return { ...opened, advisory: DRIVE_NEXT }
     } catch (error) {
-      this.sessions.delete(id)
-      await this.terminate(state)
+      await this.discard(state)
       if (error instanceof SessionToolError) throw error
       throw new SessionToolError('child_exited', error instanceof Error ? error.message : String(error), {
         stderr_tail: this.tail(state),
@@ -921,6 +1027,39 @@ export class SessionManager {
     state.watchdog.unref?.()
   }
 
+  /**
+   * 在途请求超绝对上限：引擎还在说话（进度行喂着看门狗）却始终不回这一条。
+   * 与静默判死同一收口（证据 → 杀树 → 在途请求回 `engine_unresponsive`），只是原因不同。
+   */
+  private async onRequestStuck(state: SessionState, waitedMs: number): Promise<void> {
+    if (state.dead) return
+    state.dead = true
+    state.deadReason = 'engine_unresponsive'
+    const evidence = path.join(this.evidenceRoot, state.id, 'session-stuck.json')
+    try {
+      fs.mkdirSync(path.dirname(evidence), { recursive: true })
+      fs.writeFileSync(evidence, JSON.stringify({
+        session_id: state.id, url: state.url, waited_ms: waitedMs,
+        pending_requests: state.pending.size, stderr_tail: this.tail(state),
+        at: new Date().toISOString(),
+      }, null, 2), 'utf8')
+    } catch { /* 证据落盘失败不掩埋故障本身 */ }
+    this.rejectAll(state, new SessionToolError(
+      'engine_unresponsive',
+      `a request waited ${waitedMs}ms without a reply while the engine kept the line open — the session was terminated`,
+      {
+        waited_ms: waitedMs, session_alive: false, evidence, stderr_tail: this.tail(state),
+        next: [
+          'the engine answered other traffic but never this request — open a new session',
+          'read the session evidence directory for the partial pilot trace',
+        ],
+      },
+    ))
+    state.readyWaiter?.reject(new SessionToolError('engine_unresponsive', 'the session was terminated while opening'))
+    state.readyWaiter = undefined
+    await this.terminate(state).catch(() => undefined)
+  }
+
   private async onEngineSilent(state: SessionState): Promise<void> {
     if (state.dead) return
     state.dead = true
@@ -981,7 +1120,7 @@ export class SessionManager {
       // 没有读超时：一次 op 一直等到引擎给出事实；引擎长时间不发任何行由看门狗判死。
       this.armWatchdog(state)
       const result = new Promise<Record<string, unknown>>((resolve, reject) => {
-        state.pending.set(id, { resolve, reject })
+        state.pending.set(id, { resolve, reject, since: Date.now() })
       })
       state.child.stdin?.write(`${line}\n`)
       const response = await result
@@ -995,6 +1134,15 @@ export class SessionManager {
   }
 
   /* ------------------------------------------------------------ 各 op */
+
+  /**
+   * 主驾默认提醒的唯一注入点：只在会话尚未 `drive` 过、且本次 op **成功**时追加一行
+   * `advisory`。失败回执已有自己的诊断行，不叠提醒；drive 回执本身不经过这里。
+   */
+  private withDriveNext(state: SessionState, result: SessionToolResult): SessionToolResult {
+    if (state.driveStarted || result['ok'] !== true) return result
+    return { ...result, advisory: DRIVE_NEXT }
+  }
 
   private async observe(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
     // P1-B：展示形态只影响桥的输出（rows 缺省 = 逐字节不变；tree 追加一份可读视图）。
@@ -1018,6 +1166,9 @@ export class SessionManager {
     if (response['ok'] !== true) return this.engineFailure(response, 'observe')
     const { elements, truncated } = projectElementViews(response['elements'], max)
     const counts = isObj(response['counts']) ? response['counts'] : undefined
+    const readiness = this.readinessEvidence(response['readiness'])
+    const environment = this.environmentEvidence(response['environment'])
+    const attention = this.attentionEvidence(response['attention'])
     const result: SessionToolResult = {
       ok: true,
       op: 'observe',
@@ -1032,8 +1183,11 @@ export class SessionManager {
       // AX 证据块（引擎缺省附带，与 inspect 同口径）：原样透传——桥不发明、不重算；
       // 缺键 = 该响应没给（dry/replay 合成形状或旧引擎）。
       ...(isObj(response['ax']) ? { ax: response['ax'] } : {}),
-      // 就绪事实（引擎只在 elements 为空时给）：有才出、缺省不带键——形状与之前逐字节一致。
-      ...(isObj(response['readiness']) ? { readiness: response['readiness'] } : {}),
+      // 就绪判档 / 内建读数 / 帧级传输失败：引擎给了才有（池非空、全原生、无帧失败 = 三个键都不出现，
+      // 形状与之前逐字节一致）。
+      ...(readiness === undefined ? {} : { readiness }),
+      ...(environment === undefined ? {} : { environment }),
+      ...(attention === undefined ? {} : { attention }),
     }
     // P1-B：缺省（不传 / "rows"）不加任何键——响应形状与之前逐字节一致。
     if (format !== 'tree') return result
@@ -1121,6 +1275,15 @@ export class SessionManager {
     // 越界/不可设置的 ok:false 由 engineFailure 的 code/reason 承担，绝不补成成功事实。
     // 只对 set_range 启用：其余 act op 的响应键集逐字节不变（不因引擎未来多字段而漂移）。
     const range = actOp === 'set_range' ? this.rangeDiagnostics(response) : {}
+    // 传输/就绪证据（引擎给了才有：健康动作三个键都不出现，成功/失败形状与之前逐字节一致）。
+    const readiness = this.readinessEvidence(response['readiness'])
+    const environment = this.environmentEvidence(response['environment'])
+    const attention = this.attentionEvidence(response['attention'])
+    const evidence = {
+      ...(readiness === undefined ? {} : { readiness }),
+      ...(environment === undefined ? {} : { environment }),
+      ...(attention === undefined ? {} : { attention }),
+    }
     if (response['ok'] !== true) {
       // B1：被遮挡/超时失败现场 + opt-in 失败截图路径（只在引擎给了才出现；不内联图片）。
       const actionability = this.actionabilityEvidence(response['actionability'])
@@ -1129,6 +1292,7 @@ export class SessionManager {
         ...ambiguity,
         ...scroll,
         ...range,
+        ...evidence,
         // 超时对账（引擎给才有）：`execution_state:"unknown"` = 点击可能已派发但无法证实——
         // 调用方不得据此重试破坏性动作。桥只透传这一个闭集值，不重算、不改 ok。
         ...(response['execution_state'] === 'unknown' ? { execution_state: 'unknown' as const } : {}),
@@ -1152,6 +1316,7 @@ export class SessionManager {
       url: response['url'] ?? state.url,
       ...scroll,
       ...range,
+      ...evidence,
       ...(after === undefined ? {} : { after }),
       ...ambiguity,
     }
@@ -1777,7 +1942,11 @@ export class SessionManager {
         { removed_param: 'timeout_ms' })
     }
     const response = await this.request(state, body)
-    return this.driveResult(state, 'drive', response)
+    const result = this.driveResult(state, 'drive', response)
+    // 首个**成功**驾驶回执即置位：停在交接/咨询/完成都算"已经交给主驾"，此后手工 op 不再带
+    // `next:`；引擎拒绝（handoff_open/drive_terminal/config_error）不置位。
+    if (response['ok'] === true) state.driveStarted = true
+    return result
   }
 
   /** drive_command：把兜底指令（resume/redirect/finish/abort 闭集）交给驾驶面；drive 时继续一轮。 */
@@ -2352,6 +2521,122 @@ export class SessionManager {
     return out.length === 0 ? undefined : out
   }
 
+  /**
+   * 就绪判档（`readiness`）的**有界透传**：引擎给才有（池非空 = 缺键）。
+   *
+   * 两种口径并存：`document_state`/`elements`/`verdict`（`loading|empty`）是**已发布的兼容
+   * 契约**，键与值域一字不动；`pool_verdict`（四档）+ `evidence` + `hint` 是新引擎的增量事实
+   * （旧引擎缺 key = 桥不补）。桥不重算判据：闭集外的值按缺键处理、`evidence` 只留登记的事实
+   * （`settle_sensor:"unavailable"` = 传感器读不到，此时 `settle_timed_out` **不表示页面在变**）、
+   * `hint` 截到契约上限。
+   */
+  private readinessEvidence(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const documentState = raw['document_state']
+    const verdict = raw['verdict']
+    if (!(BRIDGE_EVIDENCE_READINESS_DOCUMENTSTATES as readonly unknown[]).includes(documentState)) return undefined
+    if (!(BRIDGE_EVIDENCE_READINESS_VERDICTS as readonly unknown[]).includes(verdict)) return undefined
+    const out: Record<string, unknown> = {}
+    out['document_state'] = documentState
+    const elements = Number(raw['elements'])
+    if (Number.isFinite(elements)) out['elements'] = Math.max(0, Math.round(elements))
+    out['verdict'] = verdict
+    // 四档判档是新引擎的增量事实：旧引擎缺 key = 桥不补、也不因此丢掉整块兼容口径。
+    const poolVerdict = raw['pool_verdict']
+    if ((BRIDGE_EVIDENCE_READINESS_POOLVERDICTS as readonly unknown[]).includes(poolVerdict)) {
+      out['pool_verdict'] = poolVerdict
+    }
+    const evidence = this.readinessFacts(raw['evidence'])
+    if (evidence !== undefined) out['evidence'] = evidence
+    if (typeof raw['hint'] === 'string' && raw['hint'] !== '') {
+      out['hint'] = clip(raw['hint'], BRIDGE_EVIDENCE_READINESS_CAPS.hintMaxChars)
+    }
+    return out
+  }
+
+  /** `readiness.evidence` 的字段白名单（键名与引擎 `_poolReadiness` 的 evidence 一一对应）。 */
+  private readinessFacts(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const readyState = raw['ready_state']
+    if (!(BRIDGE_EVIDENCE_READINESS_DOCUMENTSTATES as readonly unknown[]).includes(readyState)) return undefined
+    const facts: Record<string, unknown> = { ready_state: readyState }
+    const settled = raw['settled']
+    facts['settled'] = typeof settled === 'boolean' ? settled : null
+    facts['settle_timed_out'] = raw['settle_timed_out'] === true
+    for (const key of ['pool_size', 'waited_ms', 'budget_ms'] as const) {
+      const n = Number(raw[key])
+      if (Number.isFinite(n)) facts[key] = Math.max(0, Math.round(n))
+    }
+    const sniff = raw['sniff']
+    if (isObj(sniff)) {
+      const row: Record<string, number> = {}
+      for (const key of ['admitted', 'focusable', 'aria', 'frames', 'body_text'] as const) {
+        const n = Number((sniff as Record<string, unknown>)[key])
+        if (Number.isFinite(n)) row[key] = Math.max(0, Math.round(n))
+      }
+      facts['sniff'] = row
+    }
+    const sensor = raw['settle_sensor']
+    if ((BRIDGE_EVIDENCE_READINESS_SETTLESENSORS as readonly unknown[]).includes(sensor)) facts['settle_sensor'] = sensor
+    return facts
+  }
+
+  /**
+   * 内建被换的现场读数（`environment`）的有界透传：只有引擎探测到被换时才出现（全部原生 =
+   * 缺键）；名字逐项截断、条数封顶。`source` 是原生来源档（snapshot/global/none）。
+   */
+  private environmentEvidence(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw) || raw['probed'] !== true) return undefined
+    const source = raw['source']
+    if (!(BRIDGE_EVIDENCE_ENVIRONMENT_SOURCES as readonly unknown[]).includes(source)) return undefined
+    const listed = Array.isArray(raw['builtins_clobbered']) ? raw['builtins_clobbered'] : []
+    const names = listed
+      .filter((name): name is string => typeof name === 'string' && name !== '')
+      .slice(0, BRIDGE_EVIDENCE_ENVIRONMENT_CAPS.clobberedMaxItems)
+      .map((name) => clip(name, BRIDGE_EVIDENCE_ENVIRONMENT_CAPS.clobberedNameMaxChars))
+    if (names.length === 0) return undefined
+    const out: Record<string, unknown> = {}
+    out['builtins_clobbered'] = names
+    out['probed'] = true
+    out['source'] = source
+    return out
+  }
+
+  /**
+   * 帧级传输失败事实（`attention`）的有界透传：主因 `kind` 按闭集过滤；逐帧行 ≤ 契约上限，
+   * `pass`/`error_name`/`message_head` 各自截断。无失败 = 缺键（健康路径逐字节不变）。
+   */
+  private attentionEvidence(raw: unknown): Record<string, unknown> | undefined {
+    if (!isObj(raw)) return undefined
+    const kind = raw['kind']
+    if (!(BRIDGE_EVIDENCE_ATTENTION_KINDS as readonly unknown[]).includes(kind)) return undefined
+    const listed = Array.isArray(raw['frame_failures']) ? raw['frame_failures'] : []
+    const rows: Array<Record<string, unknown>> = []
+    for (const item of listed) {
+      if (rows.length >= BRIDGE_EVIDENCE_ATTENTION_CAPS.frameFailuresMax) break
+      if (!isObj(item)) continue
+      const frame = Number(item['frame'])
+      if (!Number.isFinite(frame)) continue
+      const row: Record<string, unknown> = { frame: Math.max(0, Math.round(frame)) }
+      for (const key of ['pass', 'error_name'] as const) {
+        if (typeof item[key] === 'string' && item[key] !== '') {
+          row[key] = clip(item[key] as string, key === 'pass'
+            ? BRIDGE_EVIDENCE_ATTENTION_CAPS.passMaxChars : BRIDGE_EVIDENCE_ATTENTION_CAPS.errorNameMaxChars)
+        }
+      }
+      if (typeof item['kind'] === 'string') row['kind'] = clip(item['kind'], 40)
+      if (typeof item['message_head'] === 'string' && item['message_head'] !== '') {
+        row['message_head'] = clip(item['message_head'], BRIDGE_EVIDENCE_ATTENTION_CAPS.messageHeadMaxChars)
+      }
+      rows.push(row)
+    }
+    if (rows.length === 0) return undefined
+    const out: Record<string, unknown> = {}
+    out['kind'] = kind
+    out['frame_failures'] = rows
+    return out
+  }
+
   private engineFailure(response: Record<string, unknown>, op: string): SessionToolResult {
     const ambiguity = this.ambiguityEvidence(response['ambiguity'])
     // A4：落空判别证据（引擎有才有；act 的 target_not_found 路径）。其它 op 的失败不带它。
@@ -2365,9 +2650,11 @@ export class SessionManager {
       op,
       code: typeof response['code'] === 'string' ? response['code'] : 'engine_error',
       reason: typeof response['reason'] === 'string' ? clip(response['reason'], 1000) : '',
-      // C2：引擎的机器可读错误标记原样透传（extract/observe 的 `error:"bad_selector"`；
-      // 其它失败面不设置 ⇒ 键集与之前逐字节一致）。桥不重算/不补键。
-      ...(response['error'] === 'bad_selector' ? { error: 'bad_selector' as const } : {}),
+      // C2：引擎的机器可读错误标记原样透传（闭集见 BRIDGE_SESSION_ERROR_VALUES；传输失败两值
+      // 是「失败必须可见」的一部分——把 `page_builtins_clobbered` 洗成裸 code 会让调用方
+      // 把「页面把内建换了」误当成目标写错。其它失败面不设置 ⇒ 键集与之前逐字节一致）。桥不重算/不补键。
+      ...((BRIDGE_SESSION_ERROR_VALUES as readonly unknown[]).includes(response['error'])
+        ? { error: response['error'] as string } : {}),
       session_alive: true,
       ...(problems === undefined ? {} : { problems }),
       ...(ambiguity === undefined ? {} : { ambiguity }),

@@ -1,20 +1,18 @@
 /**
- * Plan runner — TS twin of the planner half of `layaapp/planner.py`.
+ * Plan runner — the engine half of a frozen plan (no planning inside the engine).
  *
  * `run_plan` executes a frozen plan subgoal by subgoal in ONE browser session;
  * `runSubgoalWithRetries` is the single implementation of `retries` (a retry is
  * the WHOLE subgoal: fresh navigation, re-evaluated `when`, re-scanned pool).
  *
- * 规划归 Agent（2026-11 前提）：引擎内没有 LLM 规划/重规划面——计划由人/Agent 给出
- * （TaskPlan JSON 或 app.mjs），本模块只执行冻结计划。原 `LLMPlanner`（System-2 起草）
- * 与裸读 `OPENAI_*` 的 `llmEscalator` 已移除；低置信恢复的 escalation 梯级走 provider 缝
+ * 规划归 Agent：引擎内没有 LLM 规划/重规划面——计划由人/Agent 给出（TaskPlan JSON
+ * 或 app.mjs），本模块只执行冻结计划；低置信恢复的 escalation 梯级走 provider 缝
  * （`src/model/provider-escalator.ts`，经 `DecisionProvider.askChoice` 闭集窄问）。
  *
- * PORT FIX (Python audit H1): the reference `run_plan` prints a replan exception
- * and then reads `amended`, which is unbound on the FIRST exception — the run
- * dies with UnboundLocalError, exactly in the case the try/except exists for.
- * Here the exception leaves `amended = null` and the loop continues blocked;
- * `test_run_plan_replan_exception_does_not_kill_the_run` pins it.
+ * PORT FIX: the Python reference `run_plan` printed a replan exception and then read
+ * `amended`, which is unbound on the FIRST exception — the run died with
+ * UnboundLocalError, exactly in the case the try/except exists for. Here the
+ * exception leaves `amended = null` and the loop continues with the subgoal blocked.
  */
 import { extractSlots } from "./extraction.ts";
 import { PlanningRules, TaskPlan, type Subgoal } from "./plan.ts";
@@ -33,11 +31,7 @@ export interface PlannerLike {
   replan(plan: TaskPlan, obstacle: Subgoal, rules?: PlanningRules | null): TaskPlan | Promise<TaskPlan>;
 }
 
-/**
- * The deliberative rung — MOVED (2026-11): escalation now goes through the provider
- * seam via `DecisionProvider.askChoice`; see `src/model/provider-escalator.ts`.
- * The old `llmEscalator` (raw `OPENAI_*` reads, hardcoded `/chat/completions`) is gone.
- */
+/** 升级梯级走 provider 缝（见 `src/model/provider-escalator.ts`）；本模块不持第二个 PLANNER。 */
 
 /* ------------------------------------------------------------------ runner */
 
@@ -93,6 +87,9 @@ export async function runOnce(
       // `{manual: true}` on the subgoal's signal: no DOM fact can confirm this step,
       // so the executor asks the human (the middleware carries `manualConfirmFn`).
       manualGoal: isManualSignal(sg.signal),
+      // P0-E 完成语义诚实：原始 done 声明进执行器（只读；false_done 的「否定式 done +
+      // 动作零前进」判定用它）。flow 面在 ctx-step 里同样传——两面对同一条计划给同一份证据。
+      doneSpec: sg.signal as never,
       verbose: mw._planVerbose ?? true,
       ...extra,
     });
@@ -260,9 +257,11 @@ export async function runPlan(
     const session = await run.session();
     while (todo.length) {
       const sg = todo.shift()!;
-      await paceBeforeUnit(paceClock, (w) =>
-        console.log(`  [pace] ${w}ms before subgoal ${JSON.stringify(String(sg.id ?? sg.desc))}`
-          + ` (min start-to-start gap ${paceClock.gapMs}ms)`));
+      // B1：间距行只属于 verbose（`--quiet` 下 stdout 不能每步冒一行）。
+      await paceBeforeUnit(paceClock, verbose
+        ? (w) => console.log(`  [pace] ${w}ms before subgoal ${JSON.stringify(String(sg.id ?? sg.desc))}`
+          + ` (min start-to-start gap ${paceClock.gapMs}ms)`)
+        : undefined);
       sg.status = "doing";
       plan.save();
       if (verbose) console.log(`  [subgoal] ${sg.desc}`);

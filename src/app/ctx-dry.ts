@@ -14,15 +14,15 @@ import { fileURLToPath } from "node:url";
 import { disallowedHost } from "../engine/executor.ts";
 import { REPO } from "../flow/flow.ts";
 import { validateSignalSpec } from "../engine/signals.ts";
-import { validateCommands } from "../engine/actions.ts";
 import { validateToolSignal } from "../browser/tool-signals.ts";
-import { createKit, type CommandDecl } from "./kit.ts";
+import { createKit } from "./kit.ts";
 import { pushEvent, type AppTrace } from "./trace.ts";
 import { getAppAdapter } from "./app-adapters.ts";
+import { validateDryStep, validateDryToolRun } from "./ctx-dry-validate.ts";
 import { defaultDates, defaultDatesSlotNames, loadSource, parseDatesValue, ValueError } from "../data/datasource.ts";
 import type { StateFingerprint, StepStateRecord } from "../engine/executor.ts";
 import { validateObserveOptions, type ObserveResult } from "../engine/observe.ts";
-import { declaredRunProblems, normalizeCommandIds, resolveCtxUrl, sameDeclaredPageHref, sameNavTarget, StopError, validateCollectRequest, validateExpandRequest, validateExtractOptions, validateScrollListRequest, validateSetRangeRequest, validateSwitchTabMatch, validateWaitForTargetArgs, waitTiming, resolveRunAdapter, type CollectResult, type Ctx, type CtxBudget, type ExpandResult, type ScrollListResult, type SetRangeResult, type SwitchTabResult, type TabInfo, type SourceObservationView, type StepRequest, type StepResult } from "./ctx.ts";
+import { declaredRunProblems, resolveCtxUrl, sameDeclaredPageHref, sameNavTarget, StopError, validateCollectRequest, validateExpandRequest, validateExtractOptions, validateScrollListRequest, validateSetRangeRequest, validateSwitchTabMatch, validateWaitForTargetArgs, waitTiming, resolveRunAdapter, type CollectResult, type Ctx, type CtxBudget, type ExpandResult, type ScrollListResult, type SetRangeResult, type SwitchTabResult, type TabInfo, type SourceObservationView, type StepRequest, type StepResult } from "./ctx.ts";
 import type { TraceCall } from "./trace.ts";
 import { pickRowMin, pickRowMax } from "./ctx-tool.ts";
 
@@ -106,6 +106,11 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     if (doneCalled) throw new StopError("config_error", `${label}: ctx.done() was already called; no actions after the end-state acceptance`);
   };
 
+  /** `ctx.run`/`ctx.dangerous` 的 done 后闸门标签（与真实面 runTool 的 `ctx.run` + desc 同一写法）。 */
+  const assertRunOpen = (desc: unknown): void => {
+    assertNotDone(`ctx.run` + (typeof desc === "string" && desc ? ` ${JSON.stringify(desc)}` : ""));
+  };
+
   /**
    * dry 的静态可判定项：**仓库内相对路径**必须存在（真跑 `goto` 会 ERR_FILE_NOT_FOUND）。
    * 带 scheme 的 URL（http/file 绝对路径/运行时产物）不做存在性检查——它们可能由前序步骤生成。
@@ -158,42 +163,8 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
       + ` ——导航必须经由页面元素（链接/按钮）完成；如确需直达请移除该 policy`);
   };
 
-  const validateStep = (where: string, req: StepRequest): string[] => {
-    const p: string[] = [];
-    if (req.done === undefined || req.done === null || !isObj(req.done) || !Object.keys(req.done).length) {
-      p.push(`${where}: done signal is required`);
-    } else {
-      p.push(...validateSignalSpec(req.done, where));
-    }
-    if (req.act !== undefined && req.act !== null) {
-      if (Array.isArray(req.act)) {
-        for (const c of req.act) {
-          if (!isObj(c) || typeof c.op !== "string") { p.push(`${where}: command needs {op, ...} (build with kit.command())`); continue; }
-        }
-        validateCommands(normalizeCommandIds(req.act as CommandDecl[]), where, p, deps.slotKeys);
-      } else if (!isObj(req.act) || (req.act.kind !== "hint" && req.act.kind !== "hints")) {
-        p.push(`${where}: act must be kit.hint()/kit.hints() or an array of kit.command(...)`);
-      } else if (req.act.kind === "hint") {
-        if (typeof req.act.hint !== "string" || !req.act.hint.trim()) p.push(`${where}: hint must be a non-empty string`);
-      } else if (!Array.isArray(req.act.hints) || !req.act.hints.length) {
-        p.push(`${where}: hints must be a non-empty list`);
-      }
-    }
-    if (req.when !== undefined && req.when !== null) p.push(...validateSignalSpec(req.when, `${where}.when`));
-    // F2：newTab 声明形状 dry 期就红（与真实面 assertAct 同文案）；dry 无浏览器，
-    // 标签行为（新标签出现/采用/去重）只能在真实运行验证。
-    if (req.newTab !== undefined && req.newTab !== null) {
-      if (typeof req.newTab !== "object" || Array.isArray(req.newTab)) {
-        p.push(`${where}: newTab must be an object like { urlContains: "p2" }`);
-      } else {
-        const uc = (req.newTab as Record<string, unknown>)["urlContains"];
-        if (uc !== undefined && (typeof uc !== "string" || !uc.trim())) {
-          p.push(`${where}: newTab.urlContains must be a non-empty string (case-insensitive URL substring used for tab adoption/dedup)`);
-        }
-      }
-    }
-    return p;
-  };
+  const validateStep = (where: string, req: StepRequest): string[] =>
+    validateDryStep(where, req, deps.slotKeys);
 
   /**
    * S1 dry 合成状态：没有页面观察，epoch=0、struct 固定 "dry"、flags 恒空——
@@ -354,6 +325,7 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
       return result;
     },
     step: async (desc, req) => {
+      assertNotDone(`ctx.step(${JSON.stringify(desc)})`);
       const p = validateStep(`ctx.step(${JSON.stringify(desc)})`, req);
       if (p.length) throw new StopError("config_error", problems(p).join("；"));
       const effectiveUrl = req.url ?? (currentUrl === "about:blank" ? undefined : currentUrl);
@@ -374,6 +346,7 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     scrollList: async (target, opts = {}) => {
       validatePrimitive("ctx.scrollList", typeof target === "string" ? target : undefined,
         () => validateScrollListRequest(target, opts));
+      assertNotDone("ctx.scrollList");
       checkBudget();
       budget.stepsUsed += 1;
       const result: ScrollListResult = { ok: true };
@@ -383,6 +356,7 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     expand: async (target, opts) => {
       validatePrimitive("ctx.expand", typeof target === "string" ? target : undefined,
         () => validateExpandRequest(target, opts));
+      assertNotDone("ctx.expand");
       checkBudget();
       budget.stepsUsed += 1;
       const result: ExpandResult = {
@@ -394,6 +368,7 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     setRange: async (target, value, opts = {}) => {
       validatePrimitive("ctx.setRange", typeof target === "string" ? target : undefined,
         () => validateSetRangeRequest(target, value, opts));
+      assertNotDone("ctx.setRange");
       checkBudget();
       budget.stepsUsed += 1;
       // S1：effect 读回的合成值（dry 不动作，但字段形状必须与真实面同构）。
@@ -410,6 +385,7 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     collect: async (req) => {
       const desc = isObj(req) && typeof req["row"] === "string" ? req["row"] : undefined;
       validatePrimitive("ctx.collect", desc, () => validateCollectRequest(req));
+      assertNotDone("ctx.collect");
       checkBudget();
       budget.stepsUsed += 1;
       const result: CollectResult = {
@@ -541,11 +517,12 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
     },
     run: (async (sourceOrStep: unknown, args?: string[], req?: unknown): Promise<StepResult> => {
       if (typeof sourceOrStep === "string") {
-        const p = validateToolRun(sourceOrStep, args ?? [], req as never, false);
+        const p = validateDryToolRun(sourceOrStep, args ?? [], req as never, false);
         if (p.length) throw new StopError("config_error", problems(p).join("；"));
         try { loadSource(sourceOrStep); } catch (e) {
           throw new StopError("config_error", `ctx.run(${JSON.stringify(sourceOrStep)}): ${e instanceof Error ? e.message : String(e)}`);
         }
+        assertRunOpen((req as { desc?: unknown } | undefined)?.desc);
         checkBudget();
         budget.stepsUsed += 1;
         pushEvent(trace, { call: "run", desc: (req as { desc?: string } | undefined)?.desc ?? sourceOrStep, ok: true, result: { source: sourceOrStep } });
@@ -579,14 +556,21 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
           throw new StopError("config_error", `ctx.run: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
+      // 与真实面同一份 desc 缺省（cli 委托 / 其它适配器），闸门文案逐字相同。
+      const declaredSource = typeof step["source"] === "string" ? step["source"] : "";
+      const declaredDesc = typeof step["desc"] === "string" && step["desc"]
+        ? step["desc"]
+        : adapter === "cli" ? `cli:${declaredSource || "declared"}` : `${adapter} step`;
+      assertRunOpen(declaredDesc);
       checkBudget();
       budget.stepsUsed += 1;
       pushEvent(trace, { call: "run", desc: String(step["desc"] ?? `${adapter} step`), ok: true, result: { adapter } });
       return { ok: true, evidence: { url: currentUrl, attempts: 1, elapsedMs: 0 } };
     }) as Ctx["run"],
     dangerous: async (req) => {
-      const p = validateToolRun(req?.source, req?.args, req as never, true);
+      const p = validateDryToolRun(req?.source, req?.args, req as never, true);
       if (p.length) throw new StopError("config_error", problems(p).join("；"));
+      assertRunOpen(req?.desc);
       checkBudget();
       budget.stepsUsed += 1;
       pushEvent(trace, { call: "dangerous", desc: req.desc, ok: true, result: { source: req.source } });
@@ -602,34 +586,4 @@ export function createDryCtx(deps: DryCtxDeps): Ctx {
       return;
     },
   };
-}
-
-/** 工具步的声明面校验（dry 也要查：未知信号算子 / 危险步缺干跑，都该在 check 里红）。 */
-function validateToolRun(
-  source: unknown, args: unknown, req: { done?: unknown; dryRunArgs?: unknown },
-  dangerous: boolean,
-): string[] {
-  const p: string[] = [];
-  if (typeof source !== "string" || !source.trim()) p.push("source must be a non-empty string");
-  if (args !== undefined && (!Array.isArray(args) || args.some((a) => typeof a !== "string"))) p.push("args must be a list of strings");
-  if (req === null || typeof req !== "object" || req.done === undefined || req.done === null) {
-    p.push("done signal is required");
-  } else if (typeof req.done !== "object" || Array.isArray(req.done)) {
-    p.push("done signal must be an object");
-  } else {
-    p.push(...validateToolSignal(req.done as never, "ctx.run"));
-  }
-  if (req !== null && typeof req === "object" && req.dryRunArgs !== undefined
-    && (!Array.isArray(req.dryRunArgs) || req.dryRunArgs.some((a) => typeof a !== "string"))) {
-    p.push("dryRunArgs must be a list of strings");
-  }
-  if (dangerous && (!Array.isArray(req?.dryRunArgs) || (req.dryRunArgs as unknown[]).length === 0)) {
-    p.push("ctx.dangerous requires dryRunArgs (a failed dry run must never apply)");
-  }
-  const retries = Number((req as { retries?: unknown })?.retries ?? 0);
-  if (retries > 0 && (req as { idempotent?: unknown })?.idempotent !== true) {
-    // 08-A3：与运行期 ctx.ts 的同款校验**逐字同文案**（含 ctx.run: 前缀）——双拦面只差外层命名空间。
-    p.push(`ctx.run: retries=${retries} needs idempotent: true (re-running a process can be irreversible)`);
-  }
-  return p;
 }

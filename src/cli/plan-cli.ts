@@ -105,11 +105,12 @@ export interface NewArgs {
 }
 
 export async function cmdNew(a: NewArgs, io: CliIO = defaultIO): Promise<TaskPlan> {
-  // 规划归 Agent（2026-11）：计划起草不再有 LLM 面（原 `new --llm` 已移除）。这里只
-  // 产出手工骨架，由人/Agent 用 `add` 逐条补齐——引擎只执行冻结计划；步级决策照旧走
-  // 统一决策源（docs/DECISION_SERVICE_CONFIG.md）。
+  // 规划归 Agent：计划起草没有 LLM 面。这里只产出手工骨架，由人/Agent 用 `add` 逐条补齐——
+  // 引擎只执行冻结计划；步级决策照旧走统一决策源（docs/DECISION_SERVICE_CONFIG.md）。
   const plan = new TaskPlan(a.goal, []);      // manual skeleton: fill with `add`
-  if (a.url) for (const s of plan.subgoals) if (!s.start_url) s.start_url = a.url;
+  // 骨架还没有步骤，入口页只能记在计划数据袋上（`plan add` 从这里继承 start_url；
+  // 与 `amber plan new --url` 同一落点）。
+  if (a.url) plan.slots.start_url = a.url;
   plan.path = a.file;
   plan.save();
   io.out(`saved to ${a.file}`);
@@ -350,8 +351,12 @@ export async function cmdRun(a: RunArgs, io: CliIO = defaultIO, deps: RunDeps = 
       ...(escalateFn ? { escalateFn } : {}),
     },
   })) as BrowserMiddleware;
-  const start = plan.subgoals.find((s) => s.start_url)?.start_url ?? null;
-  if (start === null) throw new Error("no subgoal has a start_url");
+  // 计划级入口页（`plan new --url` 写在数据袋里）是**所有**步骤的缺省入口：先看步骤自己的，
+  // 再看数据袋——只写在计划上的入口否则会让 run 直接说"没有 start_url"。
+  const bagUrl = plan.slots["start_url"];
+  const start = plan.subgoals.find((s) => s.start_url)?.start_url
+    ?? (typeof bagUrl === "string" && bagUrl.trim() !== "" ? bagUrl : null);
+  if (start === null) throw new Error("no subgoal has a start_url (and plan.slots.start_url is empty)");
   const sessionFactory = deps.sessionFactory
     ?? (a.headful ? async () => browserSession(false) : undefined);
   const rep = await runPlan(mw as never, plan, {
@@ -426,7 +431,20 @@ export async function main(argv: string[] = process.argv.slice(2), io: CliIO = d
     return 2;
   }
   const file = parsed.values.file ?? DEFAULT_FILE;
-  const max = Number(parsed.values.max ?? 8);
+  // `--max` 是计划规则的上限（整数 ≥1）。`Number("abc")` 得到 NaN 时，规则比较
+  // `subgoals.length > NaN` 恒为 false——一份超预算的计划会被判"OK"并照跑，所以在这里
+  // 走与索引同一条用法错误（exit 2，计划文件未改动）。
+  const maxRaw = parsed.values.max;
+  const max = maxRaw === undefined ? 8 : Number(maxRaw);
+  if (!Number.isInteger(max) || max < 1) {
+    io.out(`参数用法不对：--max 需要 ≥1 的整数（收到 '${String(maxRaw)}'）；计划文件未改动。`);
+    return 2;
+  }
+  const confirm = parsed.values.confirm;
+  if (confirm !== undefined && !["allow", "ask", "deny"].includes(confirm)) {
+    io.out(`参数用法不对：--confirm 只能是 allow / ask / deny（收到 '${confirm}'）；计划文件未改动。`);
+    return 2;
+  }
   const pos = parsed.positionals;
 
   // 索引必须是整数：`add x` 若 insert(NaN)，打错的参数**污染计划文件**比报错更糟。
@@ -478,7 +496,9 @@ export async function main(argv: string[] = process.argv.slice(2), io: CliIO = d
       }
       case "check": {
         const rulesOk = cmdCheck(file, max, io);
-        if (!rulesOk) return 1;
+        // 规则不过 = 计划本身不合法（用法/配置面），与 `amber plan check` 同一个退出码 2；
+        // 探针不过是"实况页此刻不通过"，仍记 1（未完成）。
+        if (!rulesOk) return 2;
         if (parsed.values.probe) return await probePlan(file, io) ? 0 : 1;
         return 0;
       }
@@ -486,6 +506,9 @@ export async function main(argv: string[] = process.argv.slice(2), io: CliIO = d
         cmdReset(file, io);
         return 0;
       case "run": {
+        // 计划规则不过 = 计划本身不合法（声明/配置面），与 `check` 同一个退出码 2——否则同一份
+        // 坏计划在 check 是 2、在 run 是 1，脚本没法用退出码区分"计划写错"与"这次没跑成"。
+        if (!cmdCheck(file, max, io)) return 2;
         const learn = Boolean(parsed.values["learn-hints"]);
         const outcome = await cmdRun({
           file, max, reset: Boolean(parsed.values.reset),

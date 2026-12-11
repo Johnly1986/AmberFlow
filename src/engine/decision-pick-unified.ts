@@ -1,4 +1,4 @@
-/**
+﻿/**
  * run 面选择段的**统一编排入口**（P3）：序列与对照臂一致——
  * 规则 → 窄问 → 停因/闸门（恢复阶梯）→ R2b → 族修复 → 组装结果。
  *
@@ -18,7 +18,7 @@ import { introducesNewIdentity } from "./elem-model.ts";
 import { HINT_CLOSED_SET_TEXT } from "./grammar-prompt.ts";
 import { affordanceRule, hintCandidates, navRule } from "./rules.ts";
 import type { BrowserMiddleware, ModelPickPhase } from "./executor.ts";
-import { askGoalOf, askPick, forbiddenOf, runRecoveryLadder } from "./decision-ask.ts";
+import { askGoalOf, askPick, carryKeptRef, forbiddenOf, runRecoveryLadder } from "./decision-ask.ts";
 
 import type { GateRecovery, PickAcc, RunPickCtx, RunPickHost } from "./decision-pick-types.ts";
 
@@ -53,7 +53,7 @@ export async function runDecisionPickUnified(host: RunPickHost, ctx: RunPickCtx)
   // PORT FIX: a model answer can name a ref that is no longer in THIS step's
   // pool (the screen changed between the scan and the pick, or the answer is nonsense).
   if (st.elems[st.ref] === undefined) {
-    stopOnUnknownRef(host, ctx, st);
+    stopOnUnknownRef(host, ctx, st.elems);
     return assemblePhase(st, mm, true);
   }
   // The confidence floor decays as failed elements are forbidden: a
@@ -176,8 +176,8 @@ export async function stopOnNoRef(host: RunPickHost, ctx: RunPickCtx, _st: PickA
 }
 
 /** 分支④：提名 ref 不在本步池里（页面在扫描与提问之间变了，或答复是胡话）。 */
-export function stopOnUnknownRef(host: RunPickHost, ctx: RunPickCtx, st: PickAcc): void {
-  const poolSize = Object.keys(st.elems).length;
+export function stopOnUnknownRef(host: RunPickHost, ctx: RunPickCtx, elems: ElemPool): void {
+  const poolSize = Object.keys(elems).length;
   if (ctx.curHint) {
     host.stop("hint_matched_nothing",
       `target_hint ${JSON.stringify(ctx.curHint)} matched nothing in a pool of ${poolSize} element(s) on step ${ctx.stepNo}`
@@ -307,6 +307,7 @@ export async function r2bReopen(host: RunPickHost, ctx: RunPickCtx, st: PickAcc,
   host.pruneForbids(wideR2b);
   const wideAskR2b = host.orderedPool(wideR2b);
   const [ref2, conf2] = await askPick(host, ctx, st, askGoalOf(ctx), wideAskR2b, forbiddenOf(ctx, wideAskR2b), ctx.noted);
+  const prev = st.elems;
   st.elems = wideR2b;
   if (ref2 !== null && conf2 >= floor) {
     st.ref = ref2;
@@ -317,6 +318,9 @@ export async function r2bReopen(host: RunPickHost, ctx: RunPickCtx, st: PickAcc,
     return;
   }
   ctx.windowChainFacts.push({ window: WIDER_ELEMENTS, miss: 1, resolved: false });
+  // 保留原提名 = 继续执行**原视图里那个元素**：ref 是位置键，换视图后必须按元素签名迁移
+  // （迁不过去就退回原视图），否则宽池里同一个键已经是另一个元素。
+  carryKeptRef(host, st, prev, false);
   if (ctx.verbose) {
     console.log(`  step ${ctx.stepNo}: R2b relevance widen -> keep original `
       + `(${ref2 === null ? "no pick" : `conf ${conf2.toFixed(2)}`} below floor)`);
@@ -327,8 +331,10 @@ export async function r2bReopen(host: RunPickHost, ctx: RunPickCtx, st: PickAcc,
     hitNote: (_n, ref3, conf3) => `-> ${ref3} conf=${conf3.toFixed(2)}`,
     missNote: (p) => `keep original (${p.ref === null ? "no pick" : `conf ${p.conf.toFixed(2)}`} below floor)` });
   if (rungR2b.grew) {
+    const beforeRung = st.elems;
     st.elems = rungR2b.pool;
     if (rungR2b.adopted && rungR2b.ref !== null) { st.ref = rungR2b.ref; st.conf = rungR2b.conf; st.method = `${mm}:reobserve`; }
+    else carryKeptRef(host, st, beforeRung, false);
   }
 }
 

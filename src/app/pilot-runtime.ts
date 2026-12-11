@@ -35,6 +35,7 @@ import type { Elem, ElemPool } from "../engine/elem-model.ts";
 import { suggestHints } from "../engine/rules.ts";
 import { pickRejection } from "../engine/executor-actionability.ts";
 import { DEFAULT_SETTLE, settle } from "../engine/settle.ts";
+import { transportPoolStopCode } from "../engine/transport-failures.ts";
 import {
   activeProviderInfo, applySpecToRuntime, resolveProviderSpec, } from "../model/decision-provider.ts";
 import { errMsg, isDeadPageError } from "./session-runtime-contract.ts";
@@ -215,6 +216,9 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     if (pageRouteOf(b.urlNow) === "on-route") this.lastOnRouteUrl = b.urlNow;
     const elems = await this.extractPoolForDrive(b.page);
     const poolSize = Object.keys(elems).length;
+    // 抽池 0 行 + 主帧抽池 pass 报内建被换：候选面本身坏了，点名/规则/投票都没有意义——零动作即停。
+    const poolStop = poolSize === 0 ? transportPoolStopCode(this.mw()._lastFrameFailures) : null;
+    if (poolStop === "page_builtins_clobbered") { b.stopCode = poolStop; return { stop: poolStop }; }
     // 候选级分类：一次遍历（纯函数，不重抽/不读 DOM）。所有选点权共用这一份结果——
     // 规则档的准入过滤、模型票的否决都读它，不各写一套词面。
     const classes = classifyPool(elems, b.urlNow);
@@ -301,10 +305,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     for (const r of out.forbiddenRefs) this.forbidden.add(r);
     return out.elems;
   }
-  /**
-   * resume 点名（Agent 兜底）：hint 唯一命中即执行，不花模型票；歧义（签名互异 >1）只停不选、
-   * 不静默回落；落空才回落规则档/模型路径。待注入值与点名**一次性消费**（不粘到更晚的点名）。
-   */
+  /** resume 点名（Agent 兜底）：hint 唯一命中即执行，不花模型票；歧义（签名互异 >1）只停不选、不静默回落；
+   *  落空才回落规则档/模型路径。待注入值与点名**一次性消费**（不粘到更晚的点名）。 */
   private async takeResumeHint(elems: ElemPool, page: AnyPage): Promise<{ kind: "none" } | { kind: "miss" }
     | { kind: "ambiguous" } | { kind: "picked"; ref: string }> {
     // 点名/待注入值都是一次性消费：先取走再判（本方法的唯一状态副作用）。
@@ -356,10 +358,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     b.action = { el, op, bind, need, drift, targetFull, target, urlBefore };
     return { result: "bound" };
   }
-  /**
-   * 把选中的元素滚入视口（离屏救援；一次动作只试一次）。只用 locator.evaluate 的
-   * `scrollIntoView`，不点、不耗步、不改池；滚动失败按"仍不可达"继续走拒绝路径。
-   */
+  /** 把选中的元素滚入视口（离屏救援；一次动作只试一次）。只用 locator.evaluate 的 `scrollIntoView`，
+   *  不点、不耗步、不改池；滚动失败按"仍不可达"继续走拒绝路径。 */
   private async scrollPickIntoView(page: AnyPage, el: Elem): Promise<boolean> {
     try {
       const loc = await this.mw()._locatorFor(page, el);
@@ -374,10 +374,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     }
   }
 
-  /**
-   * 状态 invoke：动作前拒绝 → 危险闸门 → 执行。动作类型来自 affordance 族（红线①，永不来自
-   * 模型文本）；危险闸门 default-deny（单源 DESTRUCTIVE_PATTERNS，actOnce 不经 run 的风险闸门）。
-   */
+  /** 状态 invoke：动作前拒绝 → 危险闸门 → 执行。动作类型来自 affordance 族（红线①，永不来自模型文本）；
+   *  危险闸门 default-deny（单源 DESTRUCTIVE_PATTERNS，actOnce 不经 run 的风险闸门）。 */
   private async invokeAction(b: DriveBoard): Promise<StateOutcome> {
     const pick = b.pick!;
     const { el, op, bind, need, drift, targetFull, target, urlBefore } = b.action!;
@@ -477,6 +475,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
         return { stop: "target_ambiguous" };
       }
       if (code === "needs_value") { if (need !== null) this.valueNeed = need; return { stop: "needs_value" }; }
+      // 传输层已判死（内建被换）：重选/重投都没有意义——立即停，不记 inert、不入禁选。
+      if (code === "page_builtins_clobbered") { b.stopCode = code; return { stop: code }; }
       if (step.ref !== null) this.forbidden.add(step.ref);
       return { result: "failed" };
     }

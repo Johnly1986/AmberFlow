@@ -27,6 +27,7 @@
  */
 import { sleep } from "../support/sleep.ts";
 import { SETTLE_QUIET_MS, SETTLE_TIMEOUT_MS } from "../support/tuning.ts";
+import { evaluateJson } from "./page-transport.ts";
 
 /** settle 可观察的最小页面面（Playwright page / frame 的 evaluate）。 */
 export interface SettlePage {
@@ -47,6 +48,11 @@ export interface SettleResult {
   waitedMs: number;
   /** true = 等到超时仍未静默（或页面 evaluate 失败）；调用方不应把它当异常。 */
   timedOut: boolean;
+  /**
+   * **仅传感器不可读时出现**（页面/传输层读不到 `__afQuiet`）：此时 `timedOut` 不携带
+   * 「页面确实在变」的事实——调用方不得据此重扫或判页面未就绪，其余情形键不出现。
+   */
+  sensor_unavailable?: true;
 }
 
 /** `meta.policy.settle` 的缺省档（方案 §2.5）。 */
@@ -109,7 +115,8 @@ interface QuietState {
 /** 读传感器（首次调用会安装）；页面不可读返回 null。永不抛。 */
 async function readQuiet(page: SettlePage): Promise<QuietState | null> {
   try {
-    const raw = await page.evaluate(QUIET_FN);
+    const sent = await evaluateJson(page, QUIET_FN);
+    const raw = sent.ok ? sent.value : null;
     if (typeof raw !== "object" || raw === null) return null;
     const rec = raw as Record<string, unknown>;
     const lastMutationTs = Number(rec["lastMutationTs"]);
@@ -131,7 +138,7 @@ export async function installSettle(page: SettlePage): Promise<boolean> {
  *
  * - 已静默（`now - lastMutationTs >= quietMs`）→ `{settled:true, waitedMs:0, timedOut:false}`；
  * - 脏 → ~50ms 轮询，直到静默或 `timeoutMs` 用完；超时 `{settled:false, ..., timedOut:true}`；
- * - 页面 evaluate 失败 → `{settled:false, timedOut:true}`（不抛、不阻断调用方）。
+ * - 页面 evaluate 失败 → `{settled:false, timedOut:true, sensor_unavailable:true}`（不抛、不阻断调用方）。
  *
  * `waitedMs` 用 Node 墙钟计（实际等待），静默判据用页面时钟（避免漂移）。
  */
@@ -140,7 +147,7 @@ export async function settle(page: SettlePage, opts: SettleOptions = {}): Promis
   const timeoutMs = Math.max(0, Math.min(30_000, Math.floor(opts.timeoutMs ?? DEFAULT_SETTLE.timeoutMs)));
   const started = Date.now();
   const first = await readQuiet(page);
-  if (first === null) return { settled: false, waitedMs: Date.now() - started, timedOut: true };
+  if (first === null) return { settled: false, waitedMs: Date.now() - started, timedOut: true, sensor_unavailable: true };
   if (first.now - first.lastMutationTs >= quietMs) {
     return { settled: true, waitedMs: 0, timedOut: false };
   }
@@ -149,7 +156,7 @@ export async function settle(page: SettlePage, opts: SettleOptions = {}): Promis
     if (elapsed >= timeoutMs) return { settled: false, waitedMs: elapsed, timedOut: true };
     await sleep(Math.min(POLL_MS, timeoutMs - elapsed));
     const next = await readQuiet(page);
-    if (next === null) return { settled: false, waitedMs: Date.now() - started, timedOut: true };
+    if (next === null) return { settled: false, waitedMs: Date.now() - started, timedOut: true, sensor_unavailable: true };
     if (next.now - next.lastMutationTs >= quietMs) {
       return { settled: true, waitedMs: Date.now() - started, timedOut: false };
     }

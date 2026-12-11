@@ -30,17 +30,21 @@ export interface CommandDecl {
   value?: ValueBinding;
   /**
    * A3：`scroll` 的**方向原语**（`ctx.command("scroll", sel, { to: "bottom" })`）。
-   * 缺省 = 旧语义（把目标滚入视口）。只有 scroll 认它；其它 op 带 to 在加载期红。
+   * 缺省 = 把目标滚入视口。只有 scroll 认它；其它 op 带 to 在加载期红。
    */
   to?: "bottom" | "top" | "page";
 }
 
-/** 值绑定四来源（与 `bindings.ts` 的 `ValueBinding` 同形）。 */
+/**
+ * 值绑定来源（与 `bindings.ts` 的 `ValueBinding` 同形）。**没有常量来源**：命令/计划面的
+ * 值只来自声明绑定，缺值时引擎返回 needs_value 而不是猜（`bindings.ts` 的 `isValueBinding`
+ * 只认 `from`，`{literal}` 永远过不了校验）。`dataset` 来源没有构造器，写对象字面量。
+ */
 export type ValueBinding =
-  | { literal: string }
   | { from: "slot"; key: string }
   | { from: "option"; key: string; match: "value" | "label" | "contains" }
-  | { from: "list"; by: string; order: "min" | "max" };
+  | { from: "list"; by: string; order: "min" | "max" }
+  | { from: "dataset"; key: string };
 
 /** 目标声明：单点名 / 有序多点名。 */
 export type TargetDecl = { kind: "hint"; hint: string } | { kind: "hints"; hints: string[] };
@@ -151,10 +155,8 @@ export interface Kit {
     id?: string,
   ): CommandDecl;
   value: {
-    literal(v: string): ValueBinding;
     slot(key: string): ValueBinding;
     option(key: string, match: "value" | "label" | "contains"): ValueBinding;
-    list(by: string, order: "min" | "max"): ValueBinding;
   };
 }
 
@@ -203,18 +205,33 @@ export function createKit(): Kit {
     not: (s) => ({ not: s }),
   };
   const valueKit: Kit["value"] = {
-    literal: (v) => ({ literal: v }),
     slot: (key) => ({ from: "slot", key }),
     option: (key, match) => ({ from: "option", key, match }),
-    list: (by, order) => ({ from: "list", by, order }),
   };
   // 层 3（错误自带修正指引）：值绑定没有 fromSlot 这类面——实测首用 Agent 会猜。
   // 未知属性访问当场报清楚可用面，而不是让 TypeError「is not a function」裸抛。
   const valueKitGuarded = new Proxy(valueKit, {
     get(t, prop: string) {
       if (prop in t) return (t as Record<string, unknown>)[prop];
+      if (prop === "literal") {
+        // 常量不是合法值来源：构造器不该存在（产出的 `{literal}` 永远过不了绑定校验，
+        // 报错却指向 `from`，把作者引向错的方向）。这里当场说清真正的写法。
+        throw new Error(
+          `kit.value.literal 不存在：命令/计划面的值只来自声明绑定（slot / option / dataset），常量不是合法值来源——`
+          + `把值放进 meta.slots（或 --slot）再用 kit.value.slot(key)；缺值时引擎返回 needs_value，不猜`,
+        );
+      }
+      if (prop === "list") {
+        // `{from:"list"}` 只用于**数据腿**（`list_extract` → `datasource.selectIndex`）：它按行集
+        // 排序取值，而命令面的 `validateCommands` 不接受 list 绑定（没有 allowList 的调用点）。
+        // 给出会永远过不了校验的构造器，等于教作者写一个必然 config_error 的命令。
+        throw new Error(
+          `kit.value.list 不存在：命令值不接受 list 绑定（它在声明期就会被 validateCommands 拒绝）。`
+          + `按行取值请用数据腿：ctx.source(...) 取行集后再 kit.value.slot(key) 绑定槽位`,
+        );
+      }
       throw new Error(
-        `kit.value.${String(prop)} 不存在。值绑定的可用面：kit.value.slot(key) / literal(v) / option(key, match) / list(by, order)，`
+        `kit.value.${String(prop)} 不存在。值绑定的可用面：kit.value.slot(key) / option(key, match)，`
         + `或直接写对象字面量 { from: "slot", key: "…" }（fill/select/drag/upload/clickAt 的值只认声明绑定，绝不猜）`,
       );
     },
@@ -266,7 +283,7 @@ export function createKit(): Kit {
       if (value !== undefined && (typeof value !== "object" || value === null || Array.isArray(value))) {
         throw new Error(
           `kit.command("${op}", …): 第三参值绑定必须是对象字面量，如 { from: "slot", key: "username" }`
-          + `（或 kit.value.slot("username") / kit.value.literal("…")）；收到的是 ${typeof value}`
+          + `（或 kit.value.slot("username")）；收到的是 ${typeof value}`
           + (typeof value === "function" ? "——没有 ctx.value.fromSlot 这类函数面" : ""),
         );
       }

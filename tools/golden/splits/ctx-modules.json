@@ -22,12 +22,7 @@
       "symbols": {
         "createCtxScroll": "e967e943661bc668cd85a689fd2a73c00ef2af0e2323adfd2d53d05144084347"
       }
-    },
-    "src/app/ctx-tools.ts": {
-      "symbols": {
-        "createCtxTools": "c0ab8241352a56e5eb12953544323a38379c178dc2931c8f74df9c160138f46e"
-      }
     }
   },
-  "note": "非纯搬移：删除未用绑定/参数（本轮 unused 清理）；符号移出纯搬移清单"
+  "note": "非纯搬移：删除未用绑定/参数（unused 清理）；createCtxTools 移出纯搬移清单——非 cli 适配器的 ctx.run 补上与 runTool 同一条 ctx.done() 后闸门（两形式同一语义）"
 }

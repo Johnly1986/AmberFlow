@@ -222,7 +222,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
 }
 
 /**
- * 交接块的**路线事实**投影（additive；`stop_code` 仍是 12 码闭集）。
+ * 交接块的**路线事实**投影（additive；`stop_code` 仍是 13 码闭集）。
  *
  * 有界：`stop_reason`/`route_kind` 是闭集小值，`wall` 只留 host+path（剥 query 后本来就不含参数），
  * `from_url` 与其它 URL 字段同口径裁剪。键缺省不补——旧形状逐字节不变。

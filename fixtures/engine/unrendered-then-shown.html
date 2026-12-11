@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>unrendered-then-shown — 主容器先 display:none，自引导后显示</title>
+<!--
+  非门禁夹具（tools/verify-clobbered-builtins.ts 的页 B）。
+  断言锚点:
+  - open 后立即抽池必须 0 行（证明夹具能复现「页面未渲染」）；
+  - 自引导结束后主容器显示，静默后抽池非空；
+  - 两者都不是传输层故障：页 B 的内建全程原生，夹具只检验「渲染时机」这一维。
+-->
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 24px; }
+  #login { display: none; }
+  .row { margin: 8px 0; }
+</style>
+</head>
+<body>
+<h1>加载中</h1>
+<main id="login">
+  <div class="row"><input id="in-user" type="text" aria-label="账号" value=""></div>
+  <div class="row"><input id="in-pass" type="password" aria-label="密码" value=""></div>
+  <div class="row"><button id="btn-login" type="button">登录</button></div>
+  <div class="row"><a id="link-forgot" href="/forgot">忘记密码</a></div>
+</main>
+<script>
+  (function bootstrap() {
+    var delay = Number(new URLSearchParams(location.search).get("delay") || "1200");
+    setTimeout(function () {
+      document.getElementById("login").style.display = "block";
+      document.documentElement.setAttribute("data-rendered", "1");
+    }, delay);
+  })();
+</script>
+</body>
+</html>

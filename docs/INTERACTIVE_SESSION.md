@@ -81,8 +81,8 @@ amber session --url https://books.toscrape.com/ --hint-memory on
 | type | 请求（额外字段） | 成功响应（额外字段） | 失败 code |
 |---|---|---|---|
 | `open` | `url`, `timeoutMs?` | `url, title?, hosts`；落地路径形状被站点改写时另有 `requested_url`/`landed_url`/`landed_path_shape_changed:true` + `reason`（`ok` 语义不变） | `host_not_allowed` / `unreachable` / `config_error`（含浏览器启动期环境错误：headed 但没有可用的 XServer/DISPLAY — 会话**不终结**，可改 headless 重试） |
-| `observe` | `max?`, `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没加载完」节；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `bad_selector` |
-| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；非 boolean = `config_error` 且动作前拒绝), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` |
+| `observe` | `max?`, `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没就绪/未渲染」节；真有帧级传输失败时另有 `attention{kind,frame_failures}`；出现传输失败事实且页面内建被换时另有 `environment`；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `error` 闭集：`bad_selector` / `transport_failed` / `page_builtins_clobbered`（主帧失败且 0 行 = `ok:false`，绝不洗成 `ok:true` 空池） |
+| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；非 boolean = `config_error` 且动作前拒绝), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` / `page_builtins_clobbered`（抽池阶段主帧内建被换，零动作）；失败且池为空时响应另带 `readiness`，抽池阶段真有帧失败时另带 `attention`（内建被换时加 `environment`） |
 | `read` | `what`(`text/value/count/attr`), `selector`, `attr?` | `what,selector,value`（读不到 = `null`）；`text`/`value` 另带命中数事实 `matched_count?`（count 读不到则缺键）与 `matched_zero?`（命中 0 时 `true`，用来区分"不存在"与"存在但值为空"）；桥面 `read` 同样投影这两个事实（有界化后原样到达 Agent） | `config_error` |
 | `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行属性（**闭集**，见「extract 的 fields 闭集与 `@self`」节）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS）, `maxItems?`, `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
 | `waitFor` | `signal`, `timeoutMs?`(缺省 15000), `pollMs?`(200) | `held,timeout_ms,elapsed_ms`；**超时且信号是单个 `css_*` 算子时**另有 `timeout_diagnostics`——见「waitFor 超时诊断：css 与 hint 不是一回事」节 | `config_error`（坏信号形状） |
@@ -494,24 +494,34 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
 这点很关键：`hint_candidates` 只装"已自证唯一命中、可直接照抄"的串，像 `tag[attr=value]`
 这种**能命中但永不入候选**的写法不在里面；用成员判定会把能用的 hint 判成"不是 hint"。
 
-### observe 的 readiness：空页 vs 还没加载完（P1-B2）
+### observe 的 readiness：空页 vs 还没就绪/未渲染（U3 判档）
 
-`observe` 在**候选为空**时会补一个 `readiness` 块，用来区分两种完全不同的处境——
-"页面确实没有可用元素"与"页面还没加载完"。没有它时两者都是 `ok:true + elements:[]`，
-自动化流程会据此后判定"没有可用元素"并停手。
+`observe` 在**候选为空**时会补一个 `readiness` 块，用来区分"页面确实没有可用元素"与"页面还没加载完
+（或还没渲染）"。没有它时两者都是 `ok:true + elements:[]`，自动化流程会据此后判定"没有可用元素"，
+直接停手。
 
 ```json
 {"id":2,"type":"observe","ok":true,"counts":{"elements":0,"admitted":0,"omitted":0},
  "elements":[],"readiness":{"document_state":"loading","elements":0,"verdict":"loading",
- "hint":"页面仍在加载（document.readyState=loading）：重试 observe，或用 waitFor 等到目标出现"}}
+ "pool_verdict":"not_ready",
+ "evidence":{"ready_state":"loading","settled":null,"settle_timed_out":false,"pool_size":0,
+             "waited_ms":0,"budget_ms":0,"sniff":{"admitted":0,"focusable":0,"aria":0,"frames":1,"body_text":0}},
+ "hint":"页面仍在加载（readyState=loading）：重试 observe，或用 waitFor 等到目标出现"}}
 ```
 
-- **只在 `ok:true` 且候选为空时出现**；元素非空时**不带这个键**（连一次页面读取都不付，
-  响应形状与改动前逐字节一致）。
-- `document_state` ∈ `loading | interactive | complete | unknown`（`unknown` = 读不到，
-  例如替身页面没有 `evaluate`、或读取超时——**不抛**，按 `loading` 处理）。
-- `verdict` 只有两档：`complete` ⇒ `empty`（已就绪、确实没有候选）；其余 ⇒ `loading`。
-- **它是事实不是门**：`readiness` 不影响 `ok`、不阻断、不判完成；`loading` 时该重试就重试。
+- 两种口径**并存**：`document_state`/`elements`/`verdict`（`loading | empty`）是**已发布的兼容口径**
+  （`complete` ⇒ `empty`，其余 ⇒ `loading`），键与值域不变；`pool_verdict` ∈
+  `navigating | not_ready | ready_empty | ready` 是引擎 `_poolReadiness`（U3 判档表）的四档判档，
+  配 `evidence`（同一份判据的观测事实）与 `hint`（下一步建议）。会话面**只读**：不改 `ok`、不阻断、
+  不判完成。
+- `evidence.settled` 为 `null` = 本面**没有 settle 证据**（observe 不跑 settle），绝不按"已静默"处理；
+  `evidence.settle_sensor:"unavailable"` = settle 传感器读不到页面突变，此时 `settle_timed_out`
+  **不**表示"页面在变"。
+- **只在 `ok:true` 且候选为空时出现**；元素非空时**不带这个键**（连一次页面读取都不付，响应形状与
+  改动前逐字节一致）。`act` 面同键：失败且池为空时出现（判据同源，settle 结论来自本次抽池前那次）。
+- 整块 ≤600 字符：超限先丢 `hint`、再丢 `evidence`，旧三键恒在。
+- 传输层的两个失败码（`transport_failed` / `page_builtins_clobbered`）与 `attention` /
+  `environment` 证据块见 [AGENT_INTERFACE §3](AGENT_INTERFACE.md) 的「传输/就绪证据」节。
 
 ### extract 的 fields 闭集与 `@self`（P0-B）
 

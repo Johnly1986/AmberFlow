@@ -30,6 +30,7 @@ import path from "node:path";
 
 import { readLegacyString, readOptionalString } from "../support/env.ts";
 import { MODELS_DIR } from "../support/paths.ts";
+import { onnxModelPath } from "./model-paths.ts";
 import {
   QTYPES, buildSequence, clampTemperature, confidenceFromProbs, pyJsonDumps,
   renderOptions, serializeState, softmaxWithTemperature, tempBucket,
@@ -49,13 +50,13 @@ const HF_REPO_DIR = "models--convaiinnovations--laya";
 
 /**
  * Where the ONNX graph lives unless `opts.onnxPath` says otherwise
- * (`LAYAA_ONNX_MODEL` / `LAYA_ONNX_MODEL` env).
+ * (`LAYAA_ONNX_MODEL` / `LAYA_ONNX_MODEL` env)。
  *
  * 默认落点是**项目目录 `models/`**（`src/support/paths.ts` 的 `MODELS_DIR`）：模型产物
  * 统一在这一处——`npm run model:fetch` 往这儿写，运行期从这儿读，不再一半在 `/tmp`、
- * 一半在 HF 缓存里。
+ * 一半在 HF 缓存里。路径优先级与产物探测同源（`model-paths.onnxModelPath`）。
  */
-export const DEFAULT_ONNX_PATH = path.join(MODELS_DIR, "laya_dec.onnx");
+export { DEFAULT_ONNX_PATH } from "./model-paths.ts";
 
 /** Python's `DEFAULT_SHORTLIST_K` is 20; the executor's pick ladder asks for 8. */
 export const DEFAULT_SHORTLIST_K = 8;
@@ -75,11 +76,12 @@ function hfHubRoots(): string[] {
  *
  * The snapshot hash is NOT hard-coded: every snapshot that actually ships a
  * `tokenizer/tokenizer.json` is a candidate, newest first (ties broken by path,
- * so the choice is deterministic). `LAYAA_TOKENIZER_DIR` overrides the search.
+ * so the choice is deterministic). `LAYA_TOKENIZER_DIR` overrides the search
+ * (`LAYAA_TOKENIZER_DIR` is the legacy name; the canonical one wins when both are set).
  * Returns null when the checkpoint was never downloaded.
  */
 export function findDefaultTokenizerDir(): string | null {
-  const override = readLegacyString("LAYAA_TOKENIZER_DIR") ?? readOptionalString("LAYA_TOKENIZER_DIR");
+  const override = readOptionalString("LAYA_TOKENIZER_DIR") ?? readLegacyString("LAYAA_TOKENIZER_DIR");
   if (override && fs.existsSync(path.join(override, "tokenizer.json"))) return override;
 
   // 项目目录 `models/tokenizer/`：`npm run model:fetch` 的默认落点（与图同处一地），
@@ -700,14 +702,7 @@ function rankLabels(
  * (the executor's `stateText` compresses by keyword overlap, not embeddings).
  */
 export function createLayaOnnxRuntime(opts: CreateLayaOnnxRuntimeOptions = {}): LayaRuntime {
-  const onnxPath = opts.onnxPath
-    // Precedence must match the single-source detector `model-artifacts.onnxModelPath`:
-    // `LAYA_ONNX_MODEL` is canonical, `LAYAA_ONNX_MODEL` is the legacy typo kept for
-    // compatibility. The two orders disagreed once — doctor checked `LAYA_*` while this
-    // runtime loaded `LAYAA_*` first, so an env setting both (or only the typo name) made
-    // "artifacts complete" mean different files in two places. Keep them identical.
-    ?? readOptionalString("LAYA_ONNX_MODEL") ?? readLegacyString("LAYAA_ONNX_MODEL")
-    ?? DEFAULT_ONNX_PATH;
+  const onnxPath = opts.onnxPath ?? onnxModelPath(process.env);
   const tokenizerDir = opts.tokenizerDir ?? findDefaultTokenizerDir();
 
   return {

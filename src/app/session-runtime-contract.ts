@@ -297,6 +297,16 @@ export function errMsg(e: unknown): string {
   return m.split("\n")[0]!.slice(0, 400);
 }
 
+/**
+ * 有界栈头（`internal_error` 的诊断面）：消息行 + 前 3 帧，≤400 字符。
+ * 只回答「崩在哪」，不改既有 `reason` 文案；没有栈 = undefined（键不出现）。
+ */
+export function errStackHead(e: unknown, max = 400): string | undefined {
+  const stack = e instanceof Error && typeof e.stack === "string" ? e.stack : "";
+  if (stack === "") return undefined;
+  return stack.split("\n").slice(0, 4).join("\n").slice(0, max);
+}
+
 /** 浏览器/页面已不可复用（唯一的会话级升级判据；其余失败都只是单行失败）。 */
 /**
  * 会话当前页**已经关掉**时的判别（`null` = 还活着）。

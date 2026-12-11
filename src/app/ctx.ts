@@ -21,6 +21,7 @@ import "./app-adapters.ts";
 
 import { createKit } from "./kit.ts";
 import { pushEvent } from "./trace.ts";
+import { scrubSecrets } from "./redaction.ts";
 /** L2 运行期 ctx 的类型面与 StopError —— 拆到 ctx-types.ts（F1）。 */
 import {
   StopError,
@@ -94,7 +95,8 @@ export function createCtx(deps: CtxDeps): Ctx {
     budget,
     log: (msg, data) => {
       pushEvent(trace, { call: "log", desc: msg, ...(data === undefined ? {} : { result: data }) });
-      if (deps.verbose) console.log(`  [flow] ${msg}`);
+      // stdout 也是输出面：脚本把敏感槽位值拼进 log 文案时，这里与 result/trace 一样掩码。
+      if (deps.verbose) console.log(`  [flow] ${scrubSecrets(msg, deps.secretValues ?? [])}`);
     },
     fail: (code, reason) => {
       throw new StopError(typeof code === "string" && code.trim() ? code : "flow_failed", reason ?? "");

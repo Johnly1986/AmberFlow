@@ -10,9 +10,10 @@
  *   - **声明半（加载期）**：`COMMAND_OPS` 是引擎能力面（代码，不是词表配置）；应用配置
  *     里的 `commands` 引用它 + 参数槽 + 该步完成信号。`validateCommands` 对着能力面校验：
  *     未知 op / 重复 id / 缺或多参数 ⇒ 加载期红（与 `sources/*.json` 同一模式）。
- *   - **实例化半（运行期）**：`instantiateSpace` 是**纯函数**——声明 × 当次元素池 ×
- *     forbidden ⇒ "此刻真实可选的命令闭集"。解析不到的候选出局；全部出局 ⇒ 调用方得到
- *     结构化的 `space-empty` 事实，**绝不退回"全量观察"**（同 hint 纪律：未命中不赌）。
+ *   - **实例化半（运行期）**：在 `executor-phases-a.runDeclaredTargets` 里把声明 × 当次元素池
+ *     × forbidden 收成"此刻真实可选的命令闭集"（走池/hint 的**唯一**解析链，含声明策略
+ *     选项）。解析不到的候选出局；全部出局 ⇒ 调用方得到结构化的 `space_empty` 事实，
+ *     **绝不退回"全量观察"**（同 hint 纪律：未命中不赌）。
  *
  * 红线落点：
  *   - 红线②（不发明取值）：`fill`/`select`/`drag`/`upload`/`clickAt` 的参数只有**声明绑定**——
@@ -21,16 +22,14 @@
  *     只接数据腿）。缺值/未命中/档内歧义一律 `needs_value`（如实，不猜），模型永不参与选值；
  *     形状与解析都在 `bindings.ts` 一处（P3）。
  *   - hint 语法（§8.3）：命令的 `target` 用的就是 `rules.hintMatchImpl` 那**一套**语法，
- *     不新开第三种句柄语法。
+ *     不新开第三种句柄语法；解析发生在 `executor-phases-a.runDeclaredTargets`（本模块只做声明校验）。
  *   - 红线③（完成只认该面证据）：命令走完 ≠ 完成；子目标的 `signal` 仍是唯一真相。
  */
-import { hintMatch } from "./rules.ts";
 import {
   isValueBinding, resolveBinding, validateBinding, type BindingDiagnostics,
   type OptionCandidate, type ValueBinding,
 } from "./bindings.ts";
 import type { DatasetReader } from "./dataset.ts";
-import type { ElemPool } from "./extraction.ts";
 
 /** 引擎能力面的动词表（代码）。新增一个面/原语是新 provider，不是在配置里造词。 */
 export const COMMAND_OPS = ["click", "check", "fill", "select", "scroll", "drag", "hover", "skip", "upload", "clickAt"] as const;
@@ -63,25 +62,7 @@ export interface CommandDecl {
   to?: "bottom" | "top" | "page";
 }
 
-/** 实例化出的一条可选项：声明 + 当次池里的落点。 */
-export interface SpaceCommand {
-  decl: CommandDecl;
-  ref: string;
-  /** 池下标，供调用方回查元素。 */
-  index: number;
-}
-
-/** `instantiateSpace` 的结果：live 保持声明顺序；missing 记录**为什么**出局。 */
-export interface InstantiatedSpace {
-  live: SpaceCommand[];
-  /** 未解析（目标不在池里）的命令 id，按声明顺序。 */
-  unresolved: string[];
-  /** 解析得到、但对应元素已被禁（inert/试过）的命令 id。 */
-  forbidden: string[];
-}
-
-/**
- * 声明半校验（加载期）：未知 op、重复 id、缺/多的 `target`/`value`、非 `slot` 的参数来源，
+/** 声明半校验（加载期）：未知 op、重复 id、缺/多的 `target`/`value`、非 `slot` 的参数来源，
  * 全部产 problem 字符串（与 `PlanningRules.problems` 同款口径：错误是数据，由调用方汇总）。
  * `slotKeys` 给了就顺带校"参数键必须是声明过的槽位"（应用包层传 merged slots 的键）。
  */
@@ -144,38 +125,6 @@ export function validateCommands(
       problems.push(`${at}: op '${op}' takes no value (only fill/select/drag/upload/clickAt bind parameters)`);
     }
   });
-}
-
-/**
- * 实例化半（运行期，纯函数）：把命令声明逐条对**当次元素池**解析。
- *
- * - `hintMatch` 命中且元素不在 `forbidden` ⇒ 进 `live`（保持声明顺序——走向由声明与
- *   页面证据决定，不由评分决定）；
- * - 命中但被禁 ⇒ `forbidden` 名单（这个候选本轮出局）；
- * - 没命中 ⇒ `unresolved` 名单（"声明与页面不符"，由调用方决定是否先做过 evicted 回捞
- *   再重新实例化——`hint_lookup` 那条既有纪律）。
- */
-export function instantiateSpace(
-  commands: readonly CommandDecl[],
-  elems: ElemPool,
-  forbidden: ReadonlySet<string> = new Set(),
-): InstantiatedSpace {
-  const live: SpaceCommand[] = [];
-  const unresolved: string[] = [];
-  const forbiddenOut: string[] = [];
-  const entries = Object.entries(elems);
-  const indexOf = new Map(entries.map(([ref], i) => [ref, i] as const));
-  for (const decl of commands) {
-    if (decl.op === "skip") {
-      live.push({ decl, ref: "", index: -1 });      // skip 永远可选：执行即推进，不动页面
-      continue;
-    }
-    const ref = decl.target ? hintMatch(decl.target, elems) : null;
-    if (ref === null) { unresolved.push(decl.id); continue; }
-    if (forbidden.has(ref)) { forbiddenOut.push(decl.id); continue; }
-    live.push({ decl, ref, index: indexOf.get(ref) ?? -1 });
-  }
-  return { live, unresolved, forbidden: forbiddenOut };
 }
 
 /**

@@ -363,7 +363,7 @@ if (stopTableSection === "") {
     problems.push("doc: §10 停因表未解析出任何 code——表格形状变了，停因表断言已空转");
   }
 }
-const DELETED_API_NAMES = ["drive_step"] as const;
+const DELETED_API_NAMES = ["drive_step", "kit.value.literal", "kit.value.list", "{literal:"] as const;
 {
   const docsDir = path.join(REPO, "docs");
   const walkDocs = (dir: string): string[] =>

@@ -22,6 +22,8 @@
 | `pool-dedup/long-list-64.html` | 池容量 | 61 控件全在首屏网格：64 帽全入池、item-50 可达（40 帧下被挤出窗口）。 |
 | `pool-dedup/hit-descendant.html` | hit-test 语义 | 容器候选中心点被自己的绝对定位子元素盖住：`center_hit` 断言后代命中（executor 三处 hit-test 对此放行，绝不判 covered）。 |
 | `hydrate-delay.html` | 懒渲染稳定读 | `?delay=ms` 参数化（缺省 1000）：水合在稳定窗口内 → 缺省 extract settled:true 且行内有值；`?delay=3000` → opt-out 读到骨架态（空值 + blank_rows>0 + settled 缺席）；`?delay=0` 静态页 settled:true（双门首轮即稳）。 |
+| `clobbered-builtins.html` | 页面内建污染传输层 | 引导末尾把 `window.Map` 换成与设备同形的 shim（`function Map(){this.container={}}` + `put/get/keySet/size/remove/getMsg`，无 `set/get/has/delete/forEach`）：未加固求值仍报 `refs.set`；加固后（原生快照 + JSON 字符串传输）池/observe/poolSniff/candidateMeta/windowAudit/settle 都能拿到数据。变体 `?iframe=off` 再把 `document.createElement` 打断（页内 iframe 原生恢复失败）⇒ `page_builtins_clobbered` 零动作。唯一消费方 = `tools/verify-clobbered-builtins.ts`。 |
+| `unrendered-then-shown.html` | 页面内建污染传输层（对照） | 主容器 `#login` 起始 `display:none`，自引导（`?delay=ms`，缺省 1200）后显示：open 后立即抽池 = 0 行，渲染后非空——证明「未渲染」与「传输层拿不到数据」是两件事。唯一消费方 = `tools/verify-clobbered-builtins.ts`。 |
 
 ## 通用验收纪律
 

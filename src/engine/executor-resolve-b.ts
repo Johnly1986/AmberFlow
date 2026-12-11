@@ -16,6 +16,7 @@ import { elemFrameStamp, frameGateExcludes, frameScopeMatchesFrame } from "./fra
 import { parseHint } from "./hint.ts";
 import { anchorChainMatch } from "./rules.ts";
 import { admitSelectorWithJsFor } from "./surface.ts";
+import { transportFailureReason, transportPoolStopCode } from "./transport-failures.ts";
 import { matchAxNames, stampAxProbe, snapshotAxForResolve, type AxPageLike } from "./ax.ts";
 import type { BrowserMiddleware } from "./executor.ts";
 
@@ -54,7 +55,8 @@ export async function _resolveOne(mw: BrowserMiddleware, page: AnyPage, target: 
       resolvedVia?: "live-dom-id-fallback" | "rehydrate-rescan" | "ax-fallback" | "nested-fold";
     }
     | {
-      error: string; poolSize: number; stopCode?: "target_ambiguous"; ambiguity?: AmbiguityView;
+      error: string; poolSize: number;
+      stopCode?: "target_ambiguous" | "page_builtins_clobbered" | "config_error"; ambiguity?: AmbiguityView;
       /** A4：仅 `wantDiagnostics` 且落空（target_not_found）时出现。 */
       diagnostics?: ActMissDiagnostics;
     }
@@ -68,6 +70,14 @@ export async function _resolveOne(mw: BrowserMiddleware, page: AnyPage, target: 
     const poolSize = Object.keys(elems).length;
     if (typeof target !== "string" || !target.trim()) {
       return { error: "target must be a non-empty hint string (path_id / bare label / [data-test=…])", poolSize };
+    }
+    // 抽池阶段传输层失败 + 池 0 行：结构化停因（零动作），不落 target_not_found，也不抛
+    // internal_error。内建被换 ⇒ page_builtins_clobbered；其余可归因失败 ⇒ config_error。
+    if (poolSize === 0) {
+      const transportStop = transportPoolStopCode(mw._lastFrameFailures);
+      if (transportStop !== null) {
+        return { error: transportFailureReason(mw._lastFrameFailures, "act 抽池"), poolSize, stopCode: transportStop };
+      }
     }
     const refs = resolveCommandRef(mw, target, elems, op, null);
     if (onAmbiguous === "fail") {
@@ -132,7 +142,7 @@ export async function _resolveOne(mw: BrowserMiddleware, page: AnyPage, target: 
       // 中间态。等一小段有界时间重抽池、用**同一 hint**（纯 hintMatch 语义，不重走决策面）
       // 重解析一次：命中 = resolved_via:"rehydrate-rescan"；重扫后歧义照旧结构化（同一谓词，
       // 不绕过零动作承诺）；仍未命中 = 落到既有诊断（rescan 事实 additive）。
-      if (settleRes !== null && settleRes.timedOut === true) {
+      if (settleRes !== null && settleRes.timedOut === true && settleRes.sensor_unavailable !== true) {
         const rescan = await _rehydrateRescanOnce(mw, page, target, op, onAmbiguous);
         if ("ok" in rescan) {
           return { ...rescan.ok, fallback: false, resolvedVia: "rehydrate-rescan" as const };
@@ -200,7 +210,7 @@ export async function _resolveOne(mw: BrowserMiddleware, page: AnyPage, target: 
           target, pool: elems, op, hintOpts: _hintOpts(mw, ), rejected: fallback.scan.rejected,
           poolCap: mw.actPoolCap,   // E1-a：观测面回显（不改池构成）
           // F72-①：settle 未静默（渲染可疑）与 F72-② 重扫事实（additive；静默正常时键不出现）。
-          ...(settleRes !== null && settleRes.timedOut === true
+          ...(settleRes !== null && settleRes.timedOut === true && settleRes.sensor_unavailable !== true
             ? { settleTimedOut: { waitedMs: settleRes.waitedMs } } : {}),
           ...(rescanFact === undefined ? {} : { rescan: rescanFact }),
         }),
@@ -216,7 +226,7 @@ export async function _resolveOne(mw: BrowserMiddleware, page: AnyPage, target: 
       const frameNote = frameHintFailureEvidence(page, mw._frameHosts, [target], elems);
       // F72-①：页面未静默时把"渲染可能未完成"写进 reason（让调用方第一时间知道"该等"而不是
       // 绕路换目标）；F72-②：重扫跑过且仍未命中时如实记重扫事实。两者都只在诊断面出现。
-      const renderNote = settleRes !== null && settleRes.timedOut === true
+      const renderNote = settleRes !== null && settleRes.timedOut === true && settleRes.sensor_unavailable !== true
         ? `；页面在 ${Math.max(0, Math.round(settleRes.waitedMs))}ms 内未静默（可能仍在水合/渲染）——`
           + `目标缺失可能因渲染未完成，建议 wait_for/ctx.waitForTarget 锚定后重试而非换目标`
         : "";
