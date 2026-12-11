@@ -228,7 +228,7 @@ amber apps remove <id> [--yes] [--force]
 | `amberflow_apps` | `amber apps list --json` | 列出可运行应用 |
 | `amberflow_app_show` | `amber apps show --json --code` | 路径、元数据、当前源码、版本锚点 |
 | `amberflow_app_check` | `amber apps check --json` | 加载 + dry 调用序列校验 |
-| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`act` 缺省歧义零动作；`open{goal}` = 打开即起驾驶（**主驾优先**的产品默认路径，回执带 `drive` 子块）；`drive` 系列在**同一 page** 上跑 pilot 驾驶；`drive` 可带 `policy`（只能收紧，`completion.attest` 开终点 consult；caller 不能授 waiver/handoff）（`pilot:true`/`attached:true`，见下） |
+| `amberflow_session` | `amber session` | 跨工具调用保持页面状态的交互式试错会话（`open/goto/observe/explore/act/read/extract/signal/wait_for/snapshot/tab/drive/drive_command/drive_status/drive_close/close/list`）；不判完成、不写 run 结果；`explore` = 一次只读结构测量（零动作、零模型票）；`act` 缺省歧义零动作；`open{goal}` = 打开即起驾驶（**主驾优先**的产品默认路径，回执带 `drive` 子块）；`drive` 系列在**同一 page** 上跑 pilot 驾驶；`drive` 可带 `policy`（只能收紧，`completion.attest` 开终点 consult；caller 不能授 waiver/handoff）（`pilot:true`/`attached:true`，见下） |
 | `amberflow_app_create` | `amber apps new … --json` | 生成 flow 骨架 |
 | `amberflow_run` | `app-runner`（与 `amber run` 同一运行器） | 运行；**桥用部署配置**决策三件套；`max_steps` 是执行预算，`timeout_sec` 是本次墙钟上限；决策通道故障时结果带恢复指引 |
 | `amberflow_learn` | `tools/learn.ts --json --yes`（`npm run learn` 同入口） | 一次录制 → 归纳信号 → 生成 `app.mjs` flow（回放门通过才落盘） |
@@ -578,6 +578,28 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   如实跳过——导出的骨架不含导航步，作者按现场手写 `ctx.open`/`ctx.arrive`）。换日期/换列表页
   从此不用关开会话改 URL（高频开关撞站点风控的动因由此消除）。
 
+`amberflow_session` 的 `explore` op（页面结构未知时的只读测量）：
+
+- `{"op":"explore","session_id":"s-…","goal?":"…"}`：**一次调用 = 一次只读测量**——不动作、不导航、
+  不滚动（`act_op:"scroll"` 是另一回事，探索段一次也不滚），不调模型（**零模型票**），不耗步/动作
+  预算，不写 `--record`，不落证据文件，**不置 `driveStarted`**（所以未驾驶前它和 `observe` 一样带
+  `next:` 提醒），**不产生交接/consult**（账号墙只报 `page_route:"account-wall"` + `wall`，drive 可
+  走 consult 或声明 `--allow-login-wall`）；已有未决交接时照常可用且**不退休它**。
+- 回执：`url` / `page_route`（`on-route`|`account-wall`）/ `wall?{host,path}` /
+  `pool{size,visible_interactive,out_of_window_total,dedup_dropped}` / `candidates[≤12]`（池序；
+  `ref` 只是对账锚、**不是动作地址**，可执行的只有 `hints`——每条都经同一个 `hintMatch` 在本轮
+  **同一池**上自证唯一）/ `candidates_total` / `truncated`（截断必须自报）/ `suggested`（`{ref,hints,
+  via:"rule"}` 或 `null`：零票规则档**会**选谁的预测，规则落空就是 `null`，不编）/ `frames_excluded?` /
+  `final_signal_held?`（只在当前段声明了 `final_signal` 时出现；只是"此刻是否成立"的事实，不设停因
+  码、不裁决完成）/ `repeat` + `digest`（去重判据 = 同 face + 同有序池签名 + 同可见计数，**不是**
+  同一 URL：SPA 内 URL 不变而内容换代照常算变化）/ `next[≤3]`（拼装建议；`final_signal_held:true`
+  时写"用 `drive_command{cmd:"finish",signal}` 或 `*_run` 验收"）。
+- 失败复用既有码：`host_not_allowed` / `unreachable` / `config_error` / `browser_dead`；**池为 0 不是
+  失败**（`ok:true` + `pool.size:0`，帧级传输失败另带 `attention`）。没有"完成"概念：回执没有
+  `stop_code`、`verified`、`steps`、`events`。
+- 典型用法：`open` → `explore{goal}`（看清池/路线/建议入口）→ `drive{goal}`（同一页；
+  `suggested.hints` 可当 `drive_command{cmd:"resume",hint}` 的点名，或直接 `act`）。
+
 `amberflow_session` 的 `drive` 系列 op（pilot 在会话现场驾驶；不新增工具）：
 
 - 定位：`amber session` 子进程是**唯一 host**（一个 browser/page）；`drive` 在该 page 上跑 pilot
@@ -585,7 +607,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   交接处返回 → Agent 用 `act/observe` 人工补一步 → `drive_command{cmd:"resume",hint?/value?/target?/skip?}`
   继续。`drive` 内部的抽池/取证**不替代**会话的 `observe`/`read`/`extract`：三者语义与缺省不变，
   需要完整元素明细或自定义字段时继续用它们。不新开浏览器、不重新导航；跨工具调用由 session 子进程保状态。这是 **agent 侧唯一走查入口**；原 `amberflow_pilot` one-shot 工具已移除（独立会话无登录态，易撞登录墙）。
-- **主驾优先（产品默认路径）**：会话尚未首次 `drive` 前，`open`/`goto`/`observe`/`act` 的**成功**回执各带一行 `advisory`（`next: op:"drive" …`，同一个字符串，桥侧状态位 `driveStarted` 置位即消失）。首个成功 `drive`（完成/交接/咨询都算）置位。例外的可命名条件只有三条：交接已开（`handoff`/`handoff_open` 指向 `observe`/`act`）、决策源不可用（`amberflow_status` 的 decision / ask probe）、以及 `read`/`extract` 取数（始终可用）。**已知下一步也要先 `drive`**：点名入口是交接后的 `drive_command{cmd:"resume",hint}`，不是 `act`；桥不拒绝手工 `act`（默认 ≠ 禁止），但未驾驶前它会带提醒。
+- **主驾优先（产品默认路径）**：会话尚未首次 `drive` 前，`open`/`goto`/`observe`/`explore`/`act` 的**成功**回执各带一行 `advisory`（`next: op:"drive" …`，同一个字符串，桥侧状态位 `driveStarted` 置位即消失）。首个成功 `drive`（完成/交接/咨询都算）置位。例外的可命名条件只有三条：交接已开（`handoff`/`handoff_open` 指向 `observe`/`act`）、决策源不可用（`amberflow_status` 的 decision / ask probe）、以及 `read`/`extract` 取数（始终可用）。**页面结构未知先 `explore`**：一次只读测量拿到候选行、自证 hint、路线类与确定性建议入口，再 `drive` 同一页。**已知下一步也要先 `drive`**：点名入口是交接后的 `drive_command{cmd:"resume",hint}`，不是 `act`；桥不拒绝手工 `act`（默认 ≠ 禁止），但未驾驶前它会带提醒。
 - `{"op":"open","url":"…","goal":"…"}`：**入场委托**——打开成功后，桥立即在同一会话跑一轮 `drive{goal}`；回执 = open 字段 + `drive` 子块（`drive` 失败不把 open 判失败：会话已可用，驾驶失败结构化落在子块；**例外**：委托驾驶把引擎带死（看门狗/子进程退出/`session_end`）时会话已不可用，open 报 `ok:false` + `session_alive:false`，`drive` 子块仍带停因）。同一请求里的其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮；`open.goal` 空串 = `config_error`（在 spawn 之前拒绝）。
 - `{"op":"drive","session_id":"s-…","goal":"…","max_steps?":1..200,"final_signal?":{…},
   "conf_floor?":0..1,"expect_url?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
