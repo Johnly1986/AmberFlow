@@ -8,7 +8,7 @@
  */
 
 /** 桥工具 op 闭集（桥序；工具 schema enum 与 op 校验共用）。 */
-export const BRIDGE_SESSION_OPS = ["open", "goto", "observe", "act", "read", "extract", "signal", "wait_for", "snapshot", "tab", "drive", "drive_command", "drive_status", "drive_close", "close", "list"] as const;
+export const BRIDGE_SESSION_OPS = ["open", "goto", "observe", "explore", "act", "read", "extract", "signal", "wait_for", "snapshot", "tab", "drive", "drive_command", "drive_status", "drive_close", "close", "list"] as const;
 
 /** 桥工具 op。 */
 export type BridgeSessionOp = (typeof BRIDGE_SESSION_OPS)[number];
@@ -18,6 +18,7 @@ export const BRIDGE_OP_ENGINE_TYPE = {
   open: "open",
   goto: "goto",
   observe: "observe",
+  explore: "explore",
   act: "act",
   read: "read",
   extract: "extract",
@@ -322,4 +323,33 @@ export const BRIDGE_EVIDENCE_ATTENTION_CAPS = {
   passMaxChars: 32,
   errorNameMaxChars: 64,
   messageHeadMaxChars: 120,
+} as const;
+
+/** explore 证据块白名单（引擎给了才出现）。 */
+export const BRIDGE_EVIDENCE_EXPLORE_FIELDS = ["url", "page_route", "wall", "pool", "candidates", "candidates_total", "truncated", "suggested", "frames_excluded", "final_signal_held", "repeat", "digest", "next", "attention"] as const;
+
+/** explore 证据块 pageRoutes 的闭集。 */
+export const BRIDGE_EVIDENCE_EXPLORE_PAGEROUTES = ["on-route", "account-wall"] as const;
+
+/** explore 证据块 routeClasses 的闭集。 */
+export const BRIDGE_EVIDENCE_EXPLORE_ROUTECLASSES = ["on-route", "off-site", "account-wall", "unknown"] as const;
+
+/** explore 证据块的字段 cap（白名单见 BRIDGE_EVIDENCE_EXPLORE_FIELDS）。 */
+export const BRIDGE_EVIDENCE_EXPLORE_CAPS = {
+  urlMaxChars: 300,
+  candidatesMaxItems: 12,
+  refMaxChars: 24,
+  tagMaxChars: 16,
+  labelMaxChars: 40,
+  roleMaxChars: 20,
+  hrefMaxChars: 160,
+  hintsPerCandidate: 2,
+  hintMaxChars: 200,
+  digestMaxChars: 16,
+  nextMaxItems: 3,
+  nextMaxChars: 300,
+  wallHostMaxChars: 120,
+  wallPathMaxChars: 200,
+  framesExcludedMaxItems: 6,
+  frameExcludedOriginMaxChars: 120,
 } as const;

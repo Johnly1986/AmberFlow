@@ -33,12 +33,16 @@ import { sessionReadiness } from "./session-readiness.ts";
 import { environmentEvidence, newEnvironmentProbeCache, transportFacts, type EnvironmentProbeCache } from "./session-environment.ts";
 // F76/P3：tab 请求处理体（校验/匹配/切页）在独立模块（主文件只减不增）。
 import { doTabRequest, type TabOpDeps } from "./session-ops-extra.ts";
+// `explore` 只读测量（行投影/去重/建议在独立模块；主文件只加接线）。
+import { exploreRequest } from "./session-explore.ts";
 // 会话内托管 pilot 驾驶：附着式 driver（状态机/响应投影在独立模块，主文件只加接线）。
 import { SessionPilotDriver, withRecord } from "./session-driver.ts";
 // pilot 驾驶动作 → 会话 `--record` 平铺动作行（导出器只认一种格式；映射单源在 pilot-record）。
 import { recordRowFromPilotLine } from "./pilot-record.ts";
 import type { PilotRecordLine } from "./pilot-contract.ts";
 import { buildMiddleware } from "./middleware-factory.ts";
+import { poolForDriveOf } from "./pilot-pool.ts";
+import { PilotLedger } from "./pilot-ledger.ts";
 import { amberflowHome, ensureDir } from "../support/amberflow-home.ts";
 import { sleepMs } from "../support/sleep.ts"; import { NAVIGATION_GOTO_TIMEOUT_MS } from "../support/tuning.ts";
 import { parseRunDefaults } from "../support/run-defaults.ts";
@@ -53,7 +57,7 @@ import { takeHintMatchOthers } from "../engine/rules.ts";
 import { DEFAULT_SETTLE } from "../engine/settle.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormalization } from "../engine/host-envelope.ts";
 
-import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions } from "./session-runtime-evidence.ts";
+import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions, sessionTitleOf, settleDisabled } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
 import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, errStackHead, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
@@ -102,6 +106,8 @@ export class SessionRuntime {
   private readonly envProbe: EnvironmentProbeCache = newEnvironmentProbeCache();
   /** 惰性单驾驶员：驾驶请求才构造；同一会话复用同一个 pilot（driveClose 后不再复用）。 */
   private driver: SessionPilotDriver | null = null;
+  /** 探索段的池签名去重锚（判据见 `session-explore` 的 `digestOf`：同 face + 同有序签名 + 同可见计数）。 */
+  private lastExploreDigest: string | null = null;
   private headfulDisplay: HeadfulDisplayHandle | null = null;
 
   constructor(opts: SessionOptions, sink: SessionSink, runId?: string) {
@@ -195,21 +201,6 @@ export class SessionRuntime {
 
   private async page(): Promise<AnyPage> {
     return (await this.ensureSession()).page;
-  }
-
-  /** 标题读取有界（2s）：卡死页面不能拖住一行响应（与 observe 的 title 同口径）。 */
-  private async titleOf(): Promise<string | undefined> {
-    try {
-      const p = await this.page();
-      const raw = await Promise.race([
-        Promise.resolve().then(() => p.title()),
-        new Promise<string>((r) => setTimeout(() => r(""), 2000)),
-      ]);
-      const s = String(raw ?? "").trim();
-      return s === "" ? undefined : s;
-    } catch {
-      return undefined;
-    }
   }
 
   /* ---------------------------------------------------------------- 输出面 */
@@ -372,6 +363,7 @@ export class SessionRuntime {
       case "open": return this.doOpen(req);
       case "goto": return this.doGoto(req);
       case "observe": return this.doObserve(req);
+      case "explore": return this.exploreOp(req);
       case "act": return actPostProblem(req) ?? this.doAct(req);
       case "read": return doRead(this.ctx(), req);
       case "extract": return this.doExtract(req);
@@ -447,7 +439,7 @@ export class SessionRuntime {
       const landing = landedNavigationFacts(String(url), landed);
       const landingFacts = landing.reason === "" ? landing.facts : { ...landing.facts, reason: landing.reason };
       this.urls.push(landed);
-      const title = await this.titleOf();
+      const title = await sessionTitleOf(() => this.page());
       this.log(`${op} ${landed}${title === undefined ? "" : ` — ${title}`}`);
       // Phase 2：入口页是导出骨架的 `meta.site.pages.entry` 来源（open 也是轨迹的一部分）。
       this.recordEvent({
@@ -555,6 +547,17 @@ export class SessionRuntime {
     // 内建被换的现场读数：只在本次响应已带传输失败事实时探测一次（健康路径零求值、零新键）。
     Object.assign(extra, await environmentEvidence(page, this.envProbe, result.attention !== undefined || result.error !== undefined));
     return { ...result, ...extra };
+  }
+
+  /** `explore`：一次只读测量（能力闭集见 `session-explore` 的 `ExploreDeps`）；池口径与 drive 首轮同源，池签名回写去重锚。 */
+  private async exploreOp(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const out = await exploreRequest(req, {
+      page: () => this.page(), hosts: this.hosts,
+      pool: async () => ({ elems: (await poolForDriveOf({ mw: this.mw(), page: await this.page(), hosts: this.hosts, ledger: new PilotLedger() })).elems }),
+      frameFailures: () => this.mw()._lastFrameFailures, previousDigest: this.lastExploreDigest, finalSignal: this.driver?.declaredFinalSignal ?? null,
+    });
+    this.lastExploreDigest = typeof out["digest"] === "string" ? out["digest"] : null;
+    return out;
   }
 
   private async doAct(req: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -784,7 +787,7 @@ export class SessionRuntime {
       return { ok: false, code: "config_error", reason: `extract.waitSettled must be a boolean (got ${JSON.stringify(req["waitSettled"])})` };
     }
     this.extractStats.total = 0;
-    const settle = await extractSettleEvidence(this.settleDisabled(), req["waitSettled"] as boolean | undefined,
+    const settle = await extractSettleEvidence(settleDisabled(this.opts), req["waitSettled"] as boolean | undefined,
       () => this.page(), this.hosts, String(rows));
     // inline 形态：与 meta.site.listExtract 的声明走同一个 `ctx.extract` → `readRows` 实现
     //（MVP 只接 inline；named 需要 app pack，见 design §7）。
@@ -830,11 +833,6 @@ export class SessionRuntime {
         ? { offset, total, has_more: offset + count < total }
         : {}),
     };
-  }
-
-  /** E5：`meta.policy.settle === "off"`（会话构造时已知）= 跳过滚动稳定判定。 */
-  private settleDisabled(): boolean {
-    return this.opts.settle === "off";
   }
 
   private async doSnapshot(req: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -31,8 +31,8 @@ export const PILOT_ABSTAIN_REASON_MAX_CHARS = 21;
  * 桥请求线使用其中除 `mark` 外的条目；`mark` 见 {@link SESSION_INTERNAL_OPS}。
  */
 export const SESSION_ENGINE_REQUEST_TYPES = [
-  "open", "goto", "observe", "act", "read", "extract", "waitFor", "signal", "snapshot", "mark", "tab",
-  "drive", "driveCommand", "driveStatus", "driveClose", "close",
+  "open", "goto", "observe", "explore", "act", "read", "extract", "waitFor", "signal", "snapshot", "mark",
+  "tab", "drive", "driveCommand", "driveStatus", "driveClose", "close",
 ] as const;
 
 /** 引擎支持、桥工具面不暴露的协议内部 op（`mark` = 人工标记写轨迹）。 */
@@ -44,7 +44,7 @@ export const SESSION_INTERNAL_OPS = ["mark"] as const;
  * 其中 `list` 只在桥本地枚举会话、不进引擎请求线（见 {@link SESSION_BRIDGE_ONLY_OPS}）。
  */
 export const SESSION_BRIDGE_OPS = [
-  "open", "goto", "observe", "act", "read", "extract", "signal", "wait_for", "snapshot", "tab",
+  "open", "goto", "observe", "explore", "act", "read", "extract", "signal", "wait_for", "snapshot", "tab",
   "drive", "drive_command", "drive_status", "drive_close", "close", "list",
 ] as const;
 
@@ -251,9 +251,9 @@ export const SESSION_HANDOFF_CAP_TABLE = [
 ] as const;
 
 /**
- * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的十一个投影：滚动 / 范围 / 歧义
+ * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的十二个投影：滚动 / 范围 / 歧义
  * 诊断 / 落空判别 / 宽扫 / 驾驶 started / pilot_end 摘要 / act 后置回读 / 就绪判档 /
- * 环境读数 / 帧级传输失败）。每块的 `fields`
+ * 环境读数 / 帧级传输失败 / explore 只读测量）。每块的 `fields`
  * 是白名单（引擎给了才出现，桥不补键），数值项是各块字段的上限。
  *
  * 每个块的 `fields` 与桥投影方法发的键**双向**相等（`tools/session-contract-gen.ts` 按
@@ -399,6 +399,32 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     errorNameMaxChars: 64,
     messageHeadMaxChars: 120,
     note: "帧级传输失败事实（observe/act 面共用；无帧失败 = 缺键）：kind 是主因闭集，frame_failures 逐帧点名失败种类与有界上下文",
+  },
+  explore: {
+    bridgeKey: "explore",
+    fields: ["url", "page_route", "wall", "pool", "candidates", "candidates_total", "truncated",
+      "suggested", "frames_excluded", "final_signal_held", "repeat", "digest", "next", "attention"],
+    /** 页面级路线闭集（`pilot-route.pageRouteOf`；离开任务域的其它形态归 hosts 信封）。 */
+    pageRoutes: ["on-route", "account-wall"],
+    /** 候选级路线闭集（`pilot-route.ROUTE_CLASSES`；`unknown` = 没有可判的链接面）。 */
+    routeClasses: ["on-route", "off-site", "account-wall", "unknown"],
+    urlMaxChars: 300,
+    candidatesMaxItems: 12,
+    refMaxChars: 24,
+    tagMaxChars: 16,
+    labelMaxChars: 40,
+    roleMaxChars: 20,
+    hrefMaxChars: 160,
+    hintsPerCandidate: 2,
+    hintMaxChars: 200,
+    digestMaxChars: 16,
+    nextMaxItems: 3,
+    nextMaxChars: 300,
+    wallHostMaxChars: 120,
+    wallPathMaxChars: 200,
+    framesExcludedMaxItems: 6,
+    frameExcludedOriginMaxChars: 120,
+    note: "只读结构测量（零动作、零模型票、零预算）：候选行按池序 ≤12 且自报 candidates_total/truncated；hints 只来自 suggestHints 并逐条经同一 hintMatch 在本轮同一池上自证唯一（**唯一可执行地址**），ref 只是与池/suggested 对账的锚（address:false）；suggested 是零票规则档的预测（via:\"rule\"；规则落空 = null，不编）；account-wall 时 wall 给 {host,path}；frames_excluded 是被 envelopes 排除的子 frame；attention 是帧级传输失败块（池空不是失败）；final_signal_held 只报声明信号此刻是否成立，不设码、不裁决完成；repeat/digest 的去重判据是「同 face + 同有序池签名 + 同可见计数」，不是同一 URL",
   },
 } as const;
 

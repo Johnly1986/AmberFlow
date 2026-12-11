@@ -109,6 +109,8 @@ export class SessionPilotDriver {
   private previous: { stop_code: PilotStopCode | null; handoff: Record<string, unknown> | null } | null = null;
   private closed = false;
   private lastStatusName = "idle";
+  /** 当前段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明）。 */
+  private segmentFinalSignal: Record<string, unknown> | null = null;
 
   constructor(deps: SessionPilotDeps) {
     this.deps = deps;
@@ -120,6 +122,14 @@ export class SessionPilotDriver {
   /** 会话面 join key（三面响应都带）。 */
   get sessionId(): string {
     return this.deps.runId;
+  }
+
+  /**
+   * 当前段声明的结束态信号（只读回显面）：`explore` 用它回答"声明的信号此刻成不成立"这个
+   * 事实，不据此裁决完成、不触发驾驶、不改变任何段状态。
+   */
+  get declaredFinalSignal(): Record<string, unknown> | null {
+    return this.segmentFinalSignal;
   }
 
   /** 运行终态：**只有** driveClose（closed）与 browser_dead 终结整个会话驾驶面。 */
@@ -278,6 +288,8 @@ export class SessionPilotDriver {
       const url = urlOf(page) || "about:blank";
       const sink = new CaptureSink(this.deps.emitProgress);
       this.sink = sink;
+      // 段的声明信号随段一起换代：新段声明什么就记什么（复用活跃段时走上面的 early return，不重置）。
+      this.segmentFinalSignal = isObj(req["final_signal"]) ? req["final_signal"] as Record<string, unknown> : null;
       const opts: PilotOptions = {
         url,
         goal: String(req["goal"]).trim(),

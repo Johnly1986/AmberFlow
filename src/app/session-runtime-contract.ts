@@ -90,14 +90,32 @@ export interface SessionScrollOut {
  * 终结驾驶（**不关宿主浏览器**——会话仍是会话）。驾驶语义本身在 `SessionPilotDriver`。
  */
 export const SESSION_REQUEST_TYPES = [
-  "open", "goto", "observe", "act", "read", "extract", "waitFor", "signal", "snapshot", "mark", "tab",
-  "drive", "driveCommand", "driveStatus", "driveClose", "close",
+  "open", "goto", "observe", "explore", "act", "read", "extract", "waitFor", "signal", "snapshot", "mark",
+  "tab", "drive", "driveCommand", "driveStatus", "driveClose", "close",
 ] as const;
 
 /** 缺省 idle 超时（两次请求之间的静默上限）。 */
 export const SESSION_DEFAULT_IDLE_TIMEOUT_MS = SESSION_IDLE_TIMEOUT_MS;
 /** 单行请求上限。 */
 export const SESSION_DEFAULT_MAX_REQUEST_BYTES = 1_048_576;
+
+/**
+ * `explore` 请求的形状校验（返回 null = 合法；否则给人读的 config_error 文案）。
+ *
+ * 协议面**只有一个可选输入**：`goal` 给零票规则档一个可用于预测的题面（缺省 = 不预测）。
+ * 其它参数一律拒绝——`explore` 是一次只读测量，"多几个旋钮"就等于把动作面从后门放回来；
+ * 拒绝发生在 `deps.page()` 之前，所以坏参数连浏览器都不启动。
+ */
+export function exploreProblem(req: Record<string, unknown>): string | null {
+  if (req["goal"] !== undefined && req["goal"] !== null && !nonEmpty(req["goal"])) {
+    return "explore.goal must be a non-empty string when present";
+  }
+  for (const key of Object.keys(req)) {
+    if (key === "type" || key === "id" || key === "goal") continue;
+    return `explore takes only an optional goal (got ${JSON.stringify(key)})`;
+  }
+  return null;
+}
 
 /* ---------------------- task-38：导航 flap 检测与有界自愈 ---------------------- */
 

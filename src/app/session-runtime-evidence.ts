@@ -22,7 +22,7 @@ import { parseHint, type HintShapeProblem } from "../engine/hint.ts";
 import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { HintMemoryLike } from "../model/hint-memory.ts";
 import type { Ctx } from "./ctx.ts";
-import { errMsg, intIn, nonEmpty, type SessionActOp } from "./session-runtime-contract.ts";
+import { errMsg, intIn, nonEmpty, type SessionActOp, type SessionOptions } from "./session-runtime-contract.ts";
 
 /**
  * 弱档旁路命中事实 → act 响应的歧义/撞词字段（只读回显，不改解析与执行）。
@@ -218,6 +218,24 @@ async function regionTextOf(page: (() => Promise<PageLike>) | undefined): Promis
       new Promise<string>((resolve) => setTimeout(() => resolve(""), REGION_TEXT_READ_MS)),
     ])).trim();
     return text === "" ? undefined : clipText(text, AFTER_CAPS.regionTextMaxChars);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 会话页标题的有界读取（2s）：卡死页面不能拖住一行响应（与 observe 的 title 同口径）。
+ * 读不到/超时 = undefined（键不出现，绝不补一个假标题）。
+ */
+export async function sessionTitleOf(page: () => Promise<AnyPage>): Promise<string | undefined> {
+  try {
+    const p = await page();
+    const raw = await Promise.race([
+      Promise.resolve().then(() => p.title()),
+      new Promise<string>((r) => setTimeout(() => r(""), 2000)),
+    ]);
+    const s = String(raw ?? "").trim();
+    return s === "" ? undefined : s;
   } catch {
     return undefined;
   }
@@ -536,6 +554,14 @@ export type ExtractSettleEvidence = {
   settle_reason?: "read_failed";
   scroll_settled?: boolean;
 };
+
+/**
+ * `meta.policy.settle === "off"`（会话构造时已知）= 跳过稳定判定。纯委托：会话运行时的
+ * explore 接线要净零行数，判定本身留在会话选项的语义层。
+ */
+export function settleDisabled(opts: SessionOptions): boolean {
+  return opts.settle === "off";
+}
 
 export async function extractSettleEvidence(
   settleOff: boolean, waitSettled: boolean | undefined,
