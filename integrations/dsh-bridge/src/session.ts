@@ -417,9 +417,8 @@ export function sessionGoneMessage(id: string, deadReason?: string): string {
  * 决策源不可用时仍是正确路径；页面结构未知时 `explore` 先做一次只读测量（零动作、零模型票）。
  */
 const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product default — the engine steps inside one call. '
-  + 'Page structure unknown? `op:"explore"` returns rows + self-certified hints + a suggested entry, read-only, '
-  + 'zero model calls. `observe`/`act` are the handoff fallback (or when the decision source is unavailable); '
-  + '`read`/`extract` stay available either way.'
+  + 'Structure unknown? `op:"explore"` first (read-only, zero model calls). '
+  + '`observe`/`act` after a handoff or when the decision source is down; `read`/`extract` anytime.'
 
 export class SessionManager {
   private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs' | 'pendingMaxMs'>> & SessionManagerOptions

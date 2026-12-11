@@ -244,7 +244,7 @@ amber apps remove <id> [--yes] [--force]
 **不再提供** `amberflow_plan`、`amberflow_app_set_step`、`amberflow_app_set_invariant`、
 `amberflow_app_remove_step`。Agent 用文件系统读取/编辑 `app.mjs`；桥不写任意代码。
 
-工具描述约定（条数与长度预算由 `npm run prompt-hit` 的 bridge_desc 组观测，本文不抄数字）：目标先行——首句 ≤120 字符说明「何时用 + 做什么」；总长目标 ≤600 字符（硬上限 800）；`*_<name>` 参数前缀约定只在 `amberflow_app_check` 描述里声明一次，其它工具不重复；`amber <cmd>` 必须存在于 registry；不写站点/业务专名。
+工具描述约定（条数与长度预算由 `npm run prompt-hit` 的 bridge_desc 组观测，本文不抄数字）：目标先行——首句 ≤120 字符说明「何时用 + 做什么」；总长目标 ≤600 字符（硬上限 800）；`*_<name>` 参数前缀约定只在 `amberflow_app_check` 描述里声明一次，其它工具不重复；`amber <cmd>` 必须存在于 registry；不写站点/业务专名。**唯一例外是 `amberflow_session` 的 `op` 描述**：它承载主接口四件套的 Purpose / Usage / Example，是唯一需要超过 600 才说得清的一段，硬上限仍是 800。
 
 `amberflow_run` 参数：
 
@@ -748,6 +748,51 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   共用 page 但不共享 middleware/账本；`drive` 产物恒 `pilot:true`/`attached:true`，不冒充 run 结论。
 - 单驾驶员：同一 session 同一时刻只有一个驾驶面；`drive` 停在 handoff 后 `act/observe` 可用
   （人工切换），`drive` 进行中 session 请求天然串行。
+
+**`amberflow_session` 工具描述的分工与移出的实现细节**
+
+模型面（工具描述 + `op` 描述 + 参数描述）一律英文，只留用途 / 用法 / 关键约束 / 可照抄示例：工具描述是
+主驾优先的定调 + 红线句（`*_run` 是完成真相，`drive` 不裁决完成）；`op` 描述是主接口
+`open`/`drive`/`explore`/`drive_command` 各一块 `Purpose` / `Usage` / `Example`，`read`/`extract`（取数，随时
+可用）与副驾驶兜底（`observe`/`act`/`snapshot`/`tab`/`goto`/`signal`/`wait_for`/`close`/`list`，
+仅在 drive 交接后或决策源不可用时）压在最后。下面是从参数描述移出的实现细节——权威表述在这里，
+工具面不再重复；本节未展开的见 §3 各小节（歧义 A2 / 后置回读 / 落空判别 / 滚动语义 / 分页与落盘 /
+懒渲染稳定读 / `fields` 闭集 / 树视图 / `tab` / idle TTL / `target_resolution` / `drive` 系列）。
+
+- **`open{goal}`** = 打开成功后立即在同一会话跑一轮 `drive{goal}`，回执 = open 字段 + `drive` 子块
+  （驾驶失败不把 open 判失败；见「`drive` 系列 op」的入场委托条）。
+- **`headful`**：有头窗口在引擎主机上由 auto-Xvfb 提供（主机无 `DISPLAY` 时自动起）；用在站点对
+  无头浏览器隐藏内容的场景（登录墙、受限视图、交互检查）。
+- **`window`**：`maximized` 保留浏览器外框、`fullscreen` 铺满屏幕；需要可见窗口（`headful` 或部署
+  配置），无头会话传入会被拒。
+- **`record`**：动作轨迹 JSONL 写在会话证据目录下；`close` 回执返回记录路径，供
+  `amber session export` 使用。
+- **`hosts`**：导航信封；重定向与跨站落地都算在信封内，缺省 = `url` 的 host。
+- **`act_op:"set_range"`**：范围/滑杆控件走引擎的 fill→keyboard→pointer 策略（与 `ctx.setRange`
+  同一原语）；越界请求被拒为 `code:"value_out_of_range"` 且**零交互**，绝不钳制到边界。`value` 给
+  `{value: <number>}` 或 `{percent: 0..100}` 二选一（`percent` 是区间比例，恒在值域内）。
+- **`target`**：hint 是六形状闭集（属性名只认 `test`→data-test / `type` / `aria-label` 等池字段，
+  见 §3.2 与 `docs/APP_SCRIPT_AUTHORING.md` 的语法闭集条），**不是任意 CSS**——容器/后代选择器
+  （如 `#outer input`）能解析但永不命中（`target_not_found`）。`drive_command resume` 的 `target` =
+  字符串 `value` 的显式槽键（缺省 = 报 `needs_value` 的目标键，再兜底 `resumed`；优先用交接
+  `needs_value` 证据里的键）。
+- **`selector`**（CSS 查询面，**不是** hint）：`act scroll` 的滚动容器、`read` 的元素、`extract` 的
+  行、`observe` 的观察集——`observe` 传 `selector` 会**替换**准入面，要区域内的控件就写后代选择器
+  （如 `#region button, #region a`）。
+- **`what`（read）**：`text` = innerText、`value` = inputValue、`count` = 匹配数、`attr` = 属性值
+  （配 `attr` 参数给属性名；`what:"attr"` 缺 `attr` = `config_error`）。
+- **`screenshot`**：`snapshot` 写一张视口截图；`act` 只在动作失败时写
+  `<evidence_dir>/act-<n>-failure.png`；两者都只回路径。
+- **`timeout_ms`**：只有 `wait_for` 接受（poll window = 调用方要求等信号多久）；其余 op 一直等到有
+  结果或真引擎故障——调用方自带的传输期限会变成隐藏预算，所以其它 op 传入即 `config_error`。
+- **`final_signal`（drive）**：信号必须**动作之后**才成立；开跑前已成立的信号会让这一轮 0 步结束、
+  不点击。
+- **`goal`**：`open.goal` 空串 = `config_error`（spawn 之前拒绝）；`drive` 省略 goal = 复用当前段
+  （未决交接 → `handoff_open`，段终态 → `drive_terminal`）；`explore` 省略 = 不做规则档预测。
+- **`cmd:"continue"`**：是否追加预算继续走查是宿主/Agent 的决定——引擎只陈事实与通道、绝不阻塞等
+  人类答复；Agent 应先征询人是否继续（累计上限 400，见「`drive` 系列 op」）。
+- **`hint`（`drive_command resume`）**：点名更准的目标；唯一命中时确定性执行，零模型票。
+- **`skip`（`drive_command resume`）**：把上一次选中的目标加入禁选集，不点名替代直接继续。
 
 ### 3.1 决策通道：桥 vs CLI（A5）
 

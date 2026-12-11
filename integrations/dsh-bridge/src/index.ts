@@ -1112,83 +1112,74 @@ export function apply(ctx: Context, config: Config): void {
   ctx.tools.register(defineTool({
     name: `${toolPrefix}_session`,
     description:
-      'Drive first — the product default. After `open`, call `drive` with a one-line goal: the engine '
+      'Drive first — the product default: after `open`, call `drive` with a one-line goal. The engine '
         + 'runs the whole step loop (pick → act → verify) inside your single call, so one round-trip and '
-        + 'one bounded receipt cover a segment instead of one per step. Page structure unknown? Call '
-        + '`explore` first: one read-only call, zero actions, zero model calls — it returns actionable rows '
-        + 'with self-certified `hint_candidates`, route class (on-route / account-wall / off-site), pool size '
-        + 'and what the window truncated, and a deterministic suggested entry; then `drive` on the same page. '
-        + '`observe`/`act` stay the handoff fallback (or when the decision source is down); `read`/`extract` '
-        + 'fetch data anytime. `*_run` is completion truth; drive never judges it.',
+        + 'one bounded receipt cover a segment instead of one per step. Page structure unknown? `explore` '
+        + 'first (read-only, zero model calls), then `drive` on the same page. `observe`/`act` are the '
+        + 'handoff fallback (or when the decision source is down); `read`/`extract` fetch data anytime. '
+        + '`*_run` is completion truth; drive never judges it.',
     parameters: {
       op: {
         type: 'string', required: true,
         enum: BRIDGE_SESSION_OPS,
-        description: 'open creates the session — with `goal` it opens and immediately starts `drive` '
-          + '(the result carries a `drive` block); otherwise the next call is `drive` with a one-line '
-          + 'goal (product default). `explore` is a read-only structural measurement (zero actions, zero '
-          + 'model calls) when the page structure is unknown; `drive_command` steers a stopped drive; '
-          + '`observe`/`act` are the handoff fallback; `read`/`extract` fetch data anytime; `goto`/`tab`/'
-          + '`signal`/`wait_for`/`snapshot`/`close`/`list` as named.',
+        // 主接口（open/drive/explore/drive_command）各占一块 Purpose/Usage/Example；副驾驶兜底压在最后
+        // 一块——模型读 op 描述是为了选路，主次不分就会把兜底当成与主接口同级的常规路径。
+        description: 'open — Purpose: open the page\n'
+          + '  Usage: goal = engine drives; no goal = you step\n'
+          + '  Example: {"op":"open","url":"https://example.com/","goal":"open menu"}\n'
+          + '  {"op":"open","url":"https://example.com/"}\n'
+          + 'drive — Purpose: engine reaches a state\n'
+          + '  Usage: one-line goal; final_signal optional (held = verified)\n'
+          + '  Example: {"op":"drive","session_id":"s-1","goal":"open filter"}\n'
+          + 'explore — Purpose: measure an unknown page; 0 actions, 0 model calls\n'
+          + '  Usage: goal optional (adds a suggested entry)\n'
+          + '  Example: {"op":"explore","session_id":"s-1","goal":"find filter"}\n'
+          + 'drive_command — Purpose: steer a stopped drive\n'
+          + '  Usage: cmd=resume|continue|redirect|finish|abort|answer\n'
+          + 'read/extract — data anytime\n'
+          + 'observe/act/snapshot/tab/goto/signal/wait_for/close/list — fallback only: after handoff or decision source down.',
       },
       session_id: { type: 'string', description: 'Session id returned by `open`; required for every op except `open` and `list`.' },
       url: {
         type: 'string',
-        description: 'open/goto: entry page (http(s) only; checkout-relative paths are rejected). '
-          + 'drive_command `redirect`/`finish` may also carry a URL.',
+        description: 'open/goto: entry page (http(s) only; relative paths are rejected); redirect/finish may carry it too.',
       },
       hosts: {
         type: 'array', items: { type: 'string' },
-        description: 'open: navigation envelope — list every host the goal may touch (redirects and '
-          + 'cross-site landings count); defaults to the URL host.',
+        description: 'open: navigation envelope — every host the goal may touch (redirects, cross-site landings); default = the url host.',
       },
       headful: {
         type: 'boolean',
-        description: 'open: headful window — use it when a site hides content from headless '
-          + 'browsers (login walls, limited views, interactive checks); the browser then has a real '
-          + 'window (auto-Xvfb when the host has no DISPLAY).',
+        description: 'open: headed window — for sites that hide content from headless (login walls, limited views); auto-Xvfb without DISPLAY.',
       },
       window: {
         type: 'string', enum: BRIDGE_WINDOW_MODES,
-        description: 'open: window size for a headed session: `maximized` keeps browser chrome, `fullscreen` covers '
-          + 'the screen. Needs a visible window (headful or deployment config); a headless session rejects '
-          + 'it.',
+        description: 'open: headed window size — maximized keeps browser chrome, fullscreen covers it; needs a visible window.',
       },
       record: {
         type: 'boolean',
-        description: 'open: record the action trajectory JSONL under the session evidence dir. `close` returns the '
-          + 'record path for `amber session export`; set `false` to disable.',
+        description: 'open: record the action trajectory JSONL; close returns its path for `amber session export`; false disables.',
       },
       act_op: {
         type: 'string', enum: BRIDGE_ACT_OPS,
-        description: 'act: single action to perform. `set_range` sets a range/slider control via the engine\'s '
-          + 'fill→keyboard→pointer strategies (the same primitive as `ctx.setRange`); an out-of-range request is '
-          + 'refused with `code:"value_out_of_range"` and zero interaction instead of being clamped.',
+        description: 'act: action; set_range for sliders (out-of-range refused)',
       },
-      target: { type: 'string', description: 'act: target hint string (hint grammar: `#id`, `tag[attr=value]`, `tag[attr~substr]`, '
-        + '`tag~token`, role word, bare word); drive_command `resume`: explicit value-slot key for a string `value` '
-        + '(defaults to the key of the target that reported `needs_value`, else `resumed` — prefer the key from '
-        + 'the handoff `needs_value` evidence).' },
+      target: {
+        type: 'string',
+        description: 'act: target hint — 6-shape closed set (`#id` | `tag[attr=value]` | `tag[attr~substr]` | `tag~token` | role word | bare word), '
+          + 'not CSS; drive_command resume: slot key for a string value (default = the needs_value key).',
+      },
       on_ambiguous: {
         type: 'string', enum: BRIDGE_AMBIGUITY_MODES,
-        description: 'act: what to do when several distinct candidates match the hint. `fail` executes nothing and '
-          + 'returns `code:"target_ambiguous"` with a bounded ambiguity block; `act` clicks the first '
-          + 'actionable candidate (legacy behavior, use only to reproduce an old flow). Prefer narrowing the '
-          + 'hint over guessing.',
+        description: 'act: fail (default, zero action) | act (first candidate)',
       },
       rehydrate_rescan: {
         type: 'boolean',
-        description: 'act: opt-in bounded rescan for hydration races. When the first resolve misses and the page never '
-          + 'settled, wait 2 s, re-extract and re-resolve the same hint at most once, with no model vote. '
-          + 'Reports `resolved_via:"rehydrate-rescan"` on hit; otherwise keeps the original stop code. Prefer '
-          + '`wait_for` anchoring when authoring.',
+        description: 'act: one 2s rescan when the first resolve misses',
       },
       post: {
         type: 'boolean',
-        description: 'act: opt-in post-action readback inside `after` (default false = the legacy `after` shape '
-          + 'unchanged). True adds `settled` (click/check only), `region_text` (main frame, ≤450 chars) and up to '
-          + '5 `admitted` rows `{label, hint}` (hint is copyable; `ref` never is), and caps `title` at 200 chars. '
-          + 'A non-boolean value is `config_error` before the action runs.',
+        description: 'act: add region text + candidate rows to the receipt',
       },
       value: {
         oneOf: [
@@ -1202,60 +1193,42 @@ export function apply(ctx: Context, config: Config): void {
             properties: { percent: { type: 'number', required: true } },
           },
         ],
-        description: 'act `fill`/`select`: the value to type or select; act `set_range`: `{value: <number>}` or '
-          + '`{percent: 0..100}` (exactly one — out-of-range absolute values are refused by the engine with '
-          + '`value_out_of_range`, never clamped); drive_command `resume`: the value the driver should type. '
-          + 'Explicit only, never invented.',
+        description: 'act fill/select + drive_command resume value; set_range {value}|{percent}; never invented',
       },
       to: {
         type: 'string', enum: BRIDGE_SCROLL_TARGETS,
-        description: 'act `scroll`: scroll the target\'s scrollable container to `bottom` or `top`, or use `page` for '
-          + 'the document. Omit `to` and `by` to scroll the target into the viewport instead.',
+        description: 'act scroll: bottom|top|page; omit to/by = into view',
       },
       by: {
         type: 'integer',
-        description: 'act `scroll`: pixel delta for the container; preferred when both `to` and `by` are given. Must '
-          + 'be finite and non-zero.',
+        description: 'act scroll: pixel delta (beats to); finite, non-zero',
       },
       selector: {
         type: 'string',
-        description: 'act scroll: CSS container to scroll — same meaning as `rows` (not a hint). read/observe/extract: '
-          + 'CSS selector. read = element to read; extract = row selector; observe = the observation set itself (it '
-          + 'REPLACES the admission surface, so for controls inside a region write a descendant selector such as '
-          + '`#region button, #region a`). Not a hint: hints are the 6-shape closed set, selectors are the CSS query '
-          + 'surface.',
+        description: 'CSS for scroll / read / observe / extract (not a hint)',
       },
       what: {
         type: 'string', enum: BRIDGE_READ_WHATS,
-        description: 'read: what to read: `text` (innerText), `value` (inputValue), `count` (match count) or `attr` '
-          + '(attribute value).',
+        description: 'read: text | value | count | attr',
       },
-      attr: { type: 'string', description: 'read with `what:"attr"`: attribute name.' },
+      attr: { type: 'string', description: 'read what=attr: attribute name.' },
       rows: { type: 'string', description: 'extract: row CSS selector.' },
       fields: {
         type: 'object', additionalProperties: true,
-        description: 'extract: field map `{name: css | row text | @attr}`. `@` is a closed set: real HTML attributes + '
-          + 'pseudo-attr `@self` (visible text of the row element, same as `.`); unknown names such as `@innerText` are '
-          + 'refused with `config_error`. Session face only: inline `ctx.extract` keeps its own `@attr` semantics.',
+        description: 'extract: {name: css | row text | @attr}; @ closed set',
       },
-      max_items: { type: 'integer', description: 'extract: rows per page; `count` is the rows returned on this page, not the total.' },
+      max_items: { type: 'integer', description: 'extract: rows per page; count is this page, not total' },
       offset: {
         type: 'integer',
-        description: 'extract: 0-based row offset for the next page; advance by the returned `count` and stop when '
-          + '`has_more` is false. Out of range returns `config_error`.',
+        description: 'extract: next page offset (0-based); advance by count',
       },
       save: {
         type: 'boolean',
-        description: 'extract: persist the full result to an evidence file. Pages through the result in the bridge '
-          + '(hard cap 2000 rows / 4MB) and writes `<evidence_dir>/extract-<n>.json`; the result then carries '
-          + '`file`/`saved`/`bytes` and, when capped, `truncated`/`save_limit`.',
+        description: 'extract: page through + save (cap 2000 rows / 4MB)',
       },
       wait_settled: {
         type: 'boolean',
-        description: 'extract: dual-metric stability gate (row count AND blank count, default ON). Omit = default '
-          + '(the result always carries `settled`; lazy-hydrated pages wait up to a bounded window and report '
-          + '`settled:false` honestly when it is still filling). `false` = opt out (skip the gate; no `settled` '
-          + 'key; same row-count settle as before). `true` = redundant compatibility.',
+        description: 'extract: wait for stable row + blank counts (default on)',
       },
       signal: {
         type: 'object', additionalProperties: true,
@@ -1266,132 +1239,100 @@ export function apply(ctx: Context, config: Config): void {
       },
       timeout_ms: {
         type: 'integer',
-        description: 'wait_for only: the poll window in milliseconds (how long the caller asked to wait for the '
-          + 'signal). Only `wait_for` accepts it: every other op waits until it has a result or a real engine '
-          + 'failure, and a caller-supplied transport deadline would be a hidden budget.',
+        description: 'wait_for only: poll window (ms); other ops = config_error',
       },
-      max: { type: 'integer', description: 'observe: maximum rows (ElementView cap, identical to the CLI `amber inspect --json`).' },
+      max: { type: 'integer', description: 'observe: max rows (ElementView cap).' },
       include_hidden: { type: 'boolean', description: 'observe: include invisible elements.' },
       include_structure: {
         type: 'boolean',
-        description: 'observe: include diagnostic-only `structure_path` evidence. It is unstable and not a hint; never '
-          + 'copy it into a target.',
+        description: 'observe: add structure_path evidence (never a hint)',
       },
       format: {
         type: 'string', enum: ['rows', 'tree'],
-        description: 'observe: `rows` (default — the structured rows, response unchanged) or `tree` (adds a YAML-style '
-          + 'indented tree text: grouped by frame, one block per element with tag/label/text/label_source/'
-          + 'hint_candidates and explicit `actable`/`why`). `tree` is presentation only — the `elements` JSON stays '
-          + 'authoritative; `tree_chars`/`tree_bytes` report the full text size and the text itself is bounded.',
+        description: 'observe: rows (default) | tree',
       },
-      screenshot: { type: 'boolean', description: 'snapshot: also write a viewport screenshot. `act`: write a failure screenshot only when the '
-        + 'action fails; only paths are returned.' },
+      screenshot: { type: 'boolean', description: 'snapshot: screenshot; act: failure only; paths only' },
       tab_action: {
         type: 'string', enum: BRIDGE_TAB_ACTIONS,
-        description: 'tab: `list` enumerates context pages without switching: active index plus TabInfo rows. `switch` '
-          + 'moves the session to the one tab matching `match` and refreshes the idle TTL.',
+        description: 'tab: list (no switch) | switch (the one match)',
       },
       match: {
         type: 'object', additionalProperties: true,
-        description: 'tab `switch`: match by `{index}`, `{urlContains}` or `{titleContains}`; keys AND-narrow and at '
-          + 'least one is required. Missing, empty, 0 or more than 1 matches return `config_error`; a tab '
-          + 'outside the declared hosts envelope returns `host_not_allowed` and is not activated.',
+        description: 'tab switch: {index|urlContains|titleContains}, AND, 1 hit',
       },
       goal: {
         type: 'string',
-        description: 'open: optional one-line goal — opens the session and immediately starts `drive` '
-          + '(the result carries a `drive` block). drive: one-line goal — what to accomplish on the '
-          + 'current page; omit it to reuse the active segment, or to get `handoff_open` (open handoff, '
-          + 'no goal) / `drive_terminal` (finished segment, no goal). explore: optional one-line goal — '
-          + 'the deterministic rule entry is predicted against it (omit = no prediction).',
+        description: 'open: with it, open + drive at once. drive: one-line goal (omit = reuse the segment, else '
+          + 'handoff_open / drive_terminal). explore: optional (adds a suggested entry).',
       },
       final_signal: {
         type: 'object', additionalProperties: true,
-        description: 'drive: optional completion signal (same language as run done). It must become true '
-          + 'only after the action — a signal already true at start ends the drive with 0 steps, no click.',
+        description: 'drive: optional completion signal (run done language); it must hold only after the action — '
+          + 'already true at start = 0 steps, no click.',
       },
       intent: {
         type: 'object', additionalProperties: true,
-        description: 'drive: declared intent constraints (W-INTENT-1a). Engine evaluates typed probes and '
-          + 'reports enforced/violated/undecidable; it never relaxes or acts on the result.',
+        description: 'drive: declared intent constraints; the engine reports enforced/violated/undecidable, never relaxes.',
       },
       row_facts: {
         type: 'object', additionalProperties: true,
-        description: 'drive: optional declarative L1 candidate-fact spec `{row?, fields:[{key, pick}]}` with a closed '
-          + 'pick vocabulary (time | currency | number | keyword | regex); business field names live here, not in the '
-          + 'engine. Omit = no facts at all (requests byte-identical). Invalid spec is config_error before the browser.',
+        description: 'drive: L1 candidate facts {row?, fields:[{key, pick}]}, pick in time|currency|number|keyword|regex; omit = none.',
       },
       policy: {
         type: 'object', additionalProperties: true,
-        description: 'drive: optional caller policy (only tightens; completion.attest enables the endpoint consult; '
-          + 'callers cannot grant waivers/handoff). Invalid policy is config_error before pilot construction.',
+        description: 'drive: caller policy, tighten only; completion.attest opens the endpoint consult; no self-granted waiver.',
       },
       max_steps: {
         type: 'integer',
-        description: `drive: driving-step budget ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} `
-          + '(default: engine default, 32). A budget stop is not terminal — extend it with '
-          + '`drive_command{cmd:"continue"}` instead of starting a new session.',
+        description: `drive: step budget ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} (default 32); `
+          + 'a budget stop is not terminal — continue with drive_command{cmd:"continue"}, not a new session.',
       },
       conf_floor: {
         type: 'number',
-        description: `drive: confidence floor in [${BRIDGE_DRIVE_LIMITS.confFloorMin},${BRIDGE_DRIVE_LIMITS.confFloorMax}] `
-          + '(default: engine/provider floor).',
+        description: `drive: confidence floor [${BRIDGE_DRIVE_LIMITS.confFloorMin},${BRIDGE_DRIVE_LIMITS.confFloorMax}] (default: engine/provider floor).`,
       },
       expect_url: {
         type: 'string',
-        description: 'drive: expected URL substring; when the current URL does not contain it the driver stops with '
-          + '`off_task_page` (deterministic, no model call).',
+        description: 'drive: expected URL substring; stops with off_task_page when the current URL lacks it (no model call).',
       },
       driver: {
         type: 'string', enum: BRIDGE_DRIVE_DRIVERS,
-        description: 'drive: decision driver — `model` votes each step (default) or `agent` waits for a '
-          + '`drive_command` `resume{hint}` per step (zero model calls).',
+        description: 'drive: model (default, one vote per step) | agent (waits for resume{hint} per step, 0 model calls).',
       },
       slots: {
         type: 'object', additionalProperties: true,
-        description: 'drive: slot values `{name: "value"}`; values only come from the caller (never invented).',
+        description: 'drive: slot values {name: "value"}; from the caller only, never invented.',
       },
       cmd: {
         type: 'string', enum: BRIDGE_DRIVE_COMMANDS,
-        description: 'drive_command: fallback instruction (closed set). `resume` continues after a handoff '
-          + '(hint/value/target/skip), `continue` extends the step budget and resumes the SAME pilot state '
-          + '(pass `extend_steps`, default 32, total ceiling 400) — use it only after asking the user whether to '
-          + 'keep going, `redirect` changes the goal/URL, `finish` closes with a signal check '
-          + '(pass the signal in `signal`; a pre-declared final_signal also works), '
-          + '`abort` ends the walkthrough, `answer` answers an open consult (approve|reject). '
-          + 'A budget stop is NOT terminal: the reply carries `can_continue:true` + `budget{...}`; resume/redirect '
-          + 'there are refused with `budget_exhausted`. Only a really ended driver refuses with `drive_terminal`.',
+        description: 'drive_command: resume | continue (add budget, same segment) | redirect (new goal/url) | '
+          + 'finish (signal check) | abort | answer (approve|reject a consult).',
       },
       extend_steps: {
         type: 'integer',
-        description: 'drive_command `continue`: steps to add (1..200; default 32, total ceiling 400). Rejected rather '
-          + 'than clamped when out of range.',
+        description: 'drive_command continue: steps to add 1..200 (default 32, ceiling 400); rejected, not clamped.',
       },
       hint: {
         type: 'string',
-        description: 'drive_command `resume`: name a sharper target (a unique hit runs deterministically, no model call).',
+        description: 'drive_command resume: a sharper target (unique hit = deterministic, no model call).',
       },
-      consult_id: { type: 'string', description: 'drive_command `answer`: id from the consult block.' },
-      answer: { type: 'string', enum: ['approve', 'reject'], description: 'drive_command `answer`: approve|reject the open consult.' },
-      reason: { type: 'string', description: 'drive_command `answer`: optional human-readable reason.' },
+      consult_id: { type: 'string', description: 'drive_command answer: id from the consult block.' },
+      answer: { type: 'string', enum: ['approve', 'reject'], description: 'drive_command answer: approve | reject.' },
+      reason: { type: 'string', description: 'drive_command answer: optional reason.' },
       skip: {
         type: 'boolean',
-        description: 'drive_command `resume`: add the last picked target to the skip set and continue without naming '
-          + 'a replacement.',
+        description: 'drive_command resume: skip the last picked target, continue without a replacement.',
       },
       note: { type: 'string', description: 'drive_command: short note recorded with the instruction (e.g. why finishing).' },
       idle_timeout_ms: {
         type: 'integer',
-        description: 'open: per-session idle TTL in milliseconds. Omit for the deployment default; `0` means '
-          + `unlimited. Values 1..${BRIDGE_SESSION_IDLE.minExplicitMs - 1} are rejected with \`config_error\`; `
-          + 'other ops passing it also return `config_error`. `op:"list"` rows echo the effective value.',
+        description: `open only: idle TTL in ms; omit = deployment default, 0 = unlimited; non-integer, `
+          + `1..${BRIDGE_SESSION_IDLE.minExplicitMs - 1} or other ops = config_error.`,
       },
       target_resolution: {
         type: 'string', enum: ['off', 'declared'],
-        description: 'open: declared-DOM resolution. `declared` (engine default) lets a target resolve inside the DOM '
-          + 'after the pool misses — this is what makes class-only controls (no id/data-test/aria-label) addressable, '
-          + 'scoped by `within:#<container>` using the `anchor_ids` of an observe row. `off` disables that fallback. '
-          + 'Omit to keep the engine default without changing the spawn argv.',
+        description: 'open: declared (default — a pool miss still resolves the same hint shapes in the DOM, '
+          + 'which makes class-only controls addressable) | off',
       },
     },
     output: {
