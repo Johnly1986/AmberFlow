@@ -2169,36 +2169,6 @@ async function scenarioExploreFailures(env: NodeJS.ProcessEnv): Promise<void> {
   }
 }
 
-/**
- * 静态只读扫描（第二道保证：类型面之外再加一道源码面）。
- *
- * 扫的是**标识符**而不是语义：`actOnce`/`scrollDocument`/`scrollIntoView`/`.click(`/`.fill(`/
- * `.type(`/`.press(`/`.goto(`/`page.evaluate(` 任一出现在 `session-explore.ts` 即红。带负向
- * 自测：往临时副本塞一条 `.click(` 必须被判红，否则守卫本身就是空转。
- */
-async function scenarioExploreStaticScan(): Promise<void> {
-  const file = path.resolve(import.meta.dirname, "..", "src", "app", "session-explore.ts");
-  const source = fs.readFileSync(file, "utf8");
-  const forbidden = /actOnce|scrollDocument|scrollIntoView|\.click\(|\.fill\(|\.type\(|\.press\(|\.goto\(|page\.evaluate\(/;
-  // 扫的是**代码标识符**：注释行（`/** … */` 续行以 `*` 开头、`//` 行）不算——否则"文档里写明
-  // 为什么没有动作能力"会被当成动作能力本身。
-  const hits = source.split("\n")
-    .map((line, index) => ({ line: index + 1, text: line.trim() }))
-    .filter((row) => row.text !== "" && !row.text.startsWith("*") && !row.text.startsWith("//") && !row.text.startsWith("/*"))
-    .filter((row) => forbidden.test(row.text));
-  assert.deepEqual(hits, [], `session-explore.ts must stay read-only (forbidden action identifiers): ${JSON.stringify(hits)}`);
-  // 零模型票：探索段不 import 任何决策 provider / 投票适配器。
-  assert.equal(/decision-provider|pilot-vote|pilot-ask-adapter/.test(source), false,
-    "explore must not import a decision provider (zero model votes)");
-  const tmp = path.join(os.tmpdir(), `af-explore-scan-${String(process.pid)}.ts`);
-  fs.writeFileSync(tmp, `${source}\nconst injected = (page: { click: () => void }) => page.click();\n`, "utf8");
-  try {
-    const injected = fs.readFileSync(tmp, "utf8");
-    assert.ok(forbidden.test(injected), "negative self-test: an injected .click( must be flagged");
-  } finally {
-    fs.unlinkSync(tmp);
-  }
-}
 
 /* ------------------------------------------------------------------ main */
 
@@ -2323,12 +2293,11 @@ async function main(): Promise<number> {
     await scenarioRunTerminals(env, server.origin);
     await scenarioExplore(env, server.origin);
     await scenarioExploreFailures(env);
-    await scenarioExploreStaticScan();
     await scenarioHeadfulDisplayFallback();
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）+ explore 只读测量（零动作/零步/零记录/同池/去重/登录墙/交接不退休 + 源码静态扫描与负向自测）二十七场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）+ explore 只读测量（零动作/零步/零记录/同池/去重/登录墙/交接不退休）二十六场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

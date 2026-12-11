@@ -5,25 +5,31 @@
  * （`session-driver-projection` 把 `step_request.candidates` 压成 `candidate_count`），把候选塞进
  * drive 回执等于撕掉那条不变量。`observe`/`act` 本来就允许回候选，explore 落在同一面。
  *
- * 三道结构性保证（本模块存在的理由，都是机器可检的，不是话术）：
- *   ① **窄端口**：`ExploreDeps` 只有只读能力（页面 / 信封 / 池 / 帧失败 / 声明信号 / 上次签名），
- *      动作、导航、滚动在类型面上根本不存在；`tools/verify-session-drive.ts` 另做一份标识符
- *      静态扫描（命中 `actOnce`/`.click(`/`page.evaluate(` 等即红，带负向自测）；
- *   ② **一次调用一次测量、零动作**：本模块一次也不滚动（`scroll` 在会话契约里是 act op，
- *      "零个 act op"才是可机检的只读）；长列表"还有多少没进池"由 `windowAudit` 的一次只读
- *      evaluate 回答；
- *   ③ **没有"完成"概念**：不设 stop_code、不碰 steps/actions/预算、不写 `--record`、不落证据
- *      文件、不置 `driveStarted`、不打开 consult/handoff。失败复用既有码
- *      （host_not_allowed / unreachable / config_error / browser_dead），池为 0 是
- *      `ok:true` + `pool.size:0`（不是失败）。
+ * **这里不声称"类型面拦得住动作"**：`AnyPage` 自带 `[k: string]: any` 与显式的 `goto`/`evaluate`/
+ * `locator`（`src/engine/executor-types.ts`），所以在 `ExploreDeps.page()` 上写 `.click()` 照样能
+ * typecheck；把 `page()` 换成更窄的 facade 也只能在 helper 边界用 cast 抹平，那是自欺。真正的
+ * 三道保证是下面这三条，都能被机器检查：
+ *   ① **调用链审计**：本模块不 import 动作原语/act 机具/决策 provider 的**值**（`AnyPage` 只是
+ *      type import，运行期零能力）；页面句柄只交给只读 helper（`urlOf`/`envelopeStopOf`/
+ *      `windowAudit`/`frameExclusionsOf`/`finalSignalHeldImpl`），自身不调 `mw.*`、不 act/goto、
+ *      不 evaluate、不滚动；
+ *   ② **门禁网关**：`tools/explore-readonly-check.ts`（在 `npm run check` 链上）扫本文件（含同层
+ *      helper）的动作原语标识符、`as any`/`as unknown as` 转义与动作/决策面的值 import，命中即红；
+ *      每次运行都带负向自测（注入 `.click(` / `as any` / 动作模块 import 必须红）。类型面拦不住的
+ *      东西由它兜；
+ *   ③ **契约面**：一次调用 = 一次测量——不设 stop_code、不碰 steps/actions/预算、不写 `--record`、
+ *      不落证据文件、不置 `driveStarted`、不打开 consult/handoff；一次也不滚动（`scroll` 在会话
+ *      契约里是 act op，"零个 act op"才是可机检的只读；长列表"还有多少没进池"由 `windowAudit`
+ *      的一次只读 evaluate 回答）。失败复用既有码（host_not_allowed / unreachable / config_error /
+ *      browser_dead），池为 0 是 `ok:true` + `pool.size:0`（不是失败）。
  *
- * 零模型票：本模块不 import 任何决策 provider——"模型只投票不生成"这条红线根本没被触到。
+ * 零模型票：不 import 决策 provider / 投票适配器——"模型只投票不生成"这条红线根本没被触到。
  *
  * 行投影**不复用** `element-view.ts`：explore 的行来自池（与 act/hintMatch/suggested 同一 ref
  * 空间），而 element-view 吃的是 observe 面行（另一 ref 空间）——混用会让 `suggested.ref`
  * 对不上号。界的单源是 `SESSION_EVIDENCE_CAP_TABLE.explore`，本模块不另造数值。
  */
-import { esig, urlOf, windowAudit, type ElemPool, type PageLike } from "../engine/extraction.ts";
+import { esig, urlOf, windowAudit, type ElemPool } from "../engine/extraction.ts";
 import type { Elem } from "../engine/elem-model.ts";
 import type { AnyPage } from "../engine/executor.ts";
 import { suggestHints } from "../engine/rules.ts";
@@ -39,10 +45,11 @@ import { exploreProblem } from "./session-runtime-contract.ts";
 import { sha256 } from "./trace.ts";
 
 /**
- * 探索段的注入面（**只读能力闭集**）。
+ * 探索段的注入面：本模块需要的全部只读输入（没有 `mw`，也没有任何动作/导航/滚动方法）。
  *
- * 这里没有 `actOnce`/`click`/`goto`/`scroll` 一类方法，也没有 `mw`——不是因为"约定不调用"，
- * 而是因为类型面上拿不到：任何给本模块加动作能力的改动都会先改这张接口，从而在评审里现形。
+ * 为什么接口上不写"类型面拿不到动作"：`AnyPage` 带索引签名与显式动作方法，`page()` 的静态
+ * 类型拦不住 `.click()`；边界由文件头的 ①②（调用链 + 门禁网关）兑现，而不是由这张接口兑现。
+ * `page()` 的用途只有一个：作为句柄喂给只读 helper。
  */
 export interface ExploreDeps {
   /** 会话当前页（惰性创建：没碰过浏览器就不启动它）。 */
@@ -149,9 +156,10 @@ function wallOf(face: string): { host: string; path: string } {
 }
 
 /**
- * 池签名（去重锚）：`face + 有序池签名 + 可见交互计数`——**不是** URL 相等。
- * SPA 内 URL 不变而内容换代是常态，只比 URL 会把真实变化误判成重复；反过来，同 face 同池同
- * 可见计数就意味着"下一轮 drive 面对的是同一份事实"，此时重复的动作建议只会烧预算。
+ * 池签名（去重锚）：`face + 有序池签名 + 可见交互计数`——**不是** URL 相等，也**不是**整页内容
+ * 相等。事实边界：只改非交互文本（标题、正文文案）时池签名不变 ⇒ 仍然 `repeat:true`；交互元素
+ * 换代（增删/标签/href/签名）或可见交互计数变化才翻新。`repeat` 只回答"与本会话**上一次成功的**
+ * explore 相比"：新会话没有可比基线、失败后重探（签名被清空）恒 `false`。
  */
 function digestOf(
   url: string, entries: ReadonlyArray<readonly [string, Elem]>, visibleInteractive: number,
@@ -216,7 +224,7 @@ export async function exploreRequest(
   const { elems } = await deps.pool();
   const entries = Object.entries(elems);
   const size = entries.length;
-  const audit = await windowAudit(page as unknown as PageLike, size, 10);
+  const audit = await windowAudit(page, size, 10);
   const classes = classifyPool(elems, url);
   const rows = entries.slice(0, CAPS.candidatesMaxItems)
     .map(([ref, el]) => candidateRow(ref, el, elems, classes, url));
