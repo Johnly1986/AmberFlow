@@ -4,6 +4,61 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — explore 只读结构测量（会话面）
+
+> 页面结构未知时，Agent 不必先 `observe`/`act` 一次次摸：一次 `explore` 调用就是一次**只读**
+> 结构测量，回候选行（带自证 hint）、路线类、池读数与确定性建议入口，然后直接 `drive` 同一页。
+> 放成独立 op 而不是 `drive` 的参数，是因为 drive 的回执面被既有 lane 钉成永不携带候选行
+> （`step_request.candidates` 只投影成 `candidate_count`）；`observe`/`act` 本就允许回候选，
+> explore 落在同一面。
+
+### Added — 引擎 / 桥 / 文档
+
+- **`explore`**（`open/goto/observe/explore/act/…`，引擎请求 type 与桥 op 闭集各 +1）：不动作、
+  不导航、**一次也不滚动**、零模型票、零步/动作预算、不写 `--record`、不落证据文件、不置
+  `driveStarted`、不产生交接/consult；已有未决交接时照常可用且不退休它。`scroll` 在会话契约里是
+  act op，"零个 act op"才是可机检的只读；长列表"还有多少没进池"由 `windowAudit` 的一次只读
+  evaluate 回答。
+- 回执：`url/page_route/pool/candidates[≤12]/candidates_total/truncated/suggested/repeat/digest/
+  next[≤3]` + 四个按情形缺省的键（`wall`/`frames_excluded`/`final_signal_held`/`attention`，
+  权威标注 = `SESSION_EVIDENCE_CAP_TABLE.explore.optional`）。`ref` 只是对账锚，可执行的只有
+  `hints`——每条来自 `suggestHints` 并逐条经同一 `hintMatch` 在本轮**同一池**上自证唯一。
+  `suggested` 是"若此时从新段起点出发，零票规则档会选谁"的预测（空 `PilotLedger`）。
+- 池口径与 drive 首轮同源（`pilot-pool.poolForDriveOf`）：lane 断言同一夹具上
+  `explore.pool.size == drive 首轮 pool_size`。`repeat` 的判据 = 同 face + 同有序池签名 + 同可见
+  交互计数，且只与本会话**上一次成功的** explore 比较（新会话/失败后重探 = false）；只改非交互
+  文本时仍可能 `repeat:true`——文档按实际判据写，不承诺"整页内容变化"。
+- 失败复用既有码（`host_not_allowed`/`unreachable`/`config_error`/`browser_dead`），**不新增停因
+  码**；池为 0 不是失败（`ok:true` + `pool.size:0`，帧级传输失败另带 `attention`）。
+- **新门禁 `explore-readonly:check`（进 `npm run check`，毫秒级）**：`AnyPage` 带
+  `[k: string]: any` 与显式动作方法，所以 `ExploreDeps.page()` 的动作调用**能通过 typecheck**——
+  类型面不是能力边界。门禁扫 `session-explore.ts` 的动作原语标识符、`as any`/`as unknown as`
+  转义与动作/决策面的**值** import，注释先剥离（解释"为什么没有动作能力"的注释不会自己扫红）；
+  每次运行都做负向自测（注入 `.click(` / `as any` / 动作模块 import 必须判红）。文件头的保证
+  表述据此改成事实：调用链审计 + 门禁网关 + 契约面，不再声称"类型面拿不到"。
+- 桥面：`exploreEvidence` 有界投影（候选行/池读数/建议/帧排除/attention 全按契约表裁剪），
+  `DRIVE_NEXT` 与工具描述点名 `explore`，文本面渲染候选 `hints`、路线类、帧排除与声明信号事实；
+  `explore` 的**多余参数两面都拒绝**（桥在发请求前 `config_error`，与引擎 `explore_param` 同
+  口径——静默忽略会把"我传了这个参数"变成假事实）。
+- `amber session --help` 协议行补 `explore`；`headful` 参数描述补回使用动机（站点对 headless
+  隐藏内容 / 登录墙 / 受限视图时用有头窗口）。
+
+### 已知问题（非本批引入）
+
+- **`verify:walk-r1` 的 A4 在基线上同样红**：`A4 运行期页面死亡仍应归 browser_dead（拿到 null；
+  chromium 命中 2 个）`。已在干净 worktree 的基线 `9faa55f` 复现同一失败
+  （`git diff 9faa55f..HEAD -- tools/verify-walk-r1.ts` 为空）。归因：该 lane 按 `ps` 扫**整机**
+  所有带 `--remote-debugging-pipe` 的 chromium 并 SIGKILL，共享机上只要还有另一个浏览器在跑，
+  就会命中额外的进程（实测 `chromium 命中 2 个`）而拿不到预期的 `browser_dead`。**别与其它
+  chromium 重活并发跑**；本批不修，修复应让 lane 只杀自己会话的进程组。
+- `verify:lanes` 因此在该 lane 停下；其余 lane 逐条单跑均为绿。
+
+### 变更留痕
+
+- `tools/verify-session-drive.ts` 的 headful 场景把"X socket 立即存在"改成**2 秒内有界轮询**：
+  `headful-display` 的就绪判据是 lock 里的 PID，socket 由 Xvfb 随后创建，高负载下两者之间有一个
+  可观测的时间窗（实测偶发）。只放宽测试等待，不改产品行为。
+
 ## [Unreleased] — 页面内建污染修复（传输层加固 / 失败可见 / 会话就绪判档 / 桥透传）
 
 > 现象：真实设备页面在引导脚本末尾把 `window.Map` 换成只有 `put/get/keySet` 的 shim，Playwright

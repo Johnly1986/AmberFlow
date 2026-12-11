@@ -21,6 +21,10 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { SessionManager, handleSessionTool } from '../src/session.ts'
 import { renderSessionResult } from '../src/index.ts'
+import {
+  BRIDGE_EVIDENCE_EXPLORE_FIELDS,
+  BRIDGE_EVIDENCE_EXPLORE_OPTIONAL,
+} from '../src/session-contract.generated.ts'
 import type { BridgeOptions } from '../src/bridge.ts'
 import type { SessionToolArgs } from '../src/session.ts'
 
@@ -514,6 +518,16 @@ test('explore：只读测量回执有界、自报截断，且不置 driveStarted
   await withHarness({
     routes: [
       {
+        // 只给必选键：任何 optional 键都不出现（键集断言必须先读表，见 BRIDGE_EVIDENCE_EXPLORE_OPTIONAL）。
+        type: 'explore', lineIncludes: 'minimal',
+        respond: {
+          ok: true, url: 'http://fixture.local/m', page_route: 'on-route',
+          pool: { size: 1, visible_interactive: 1, out_of_window_total: 0, dedup_dropped: 0 },
+          candidates: [{ ref: 'e0', tag: 'button', label: 'Only', route_class: 'on-route', hints: ['Only'] }],
+          candidates_total: 1, truncated: false, suggested: null, repeat: false, digest: 'aaaabbbbccccdddd', next: ['x'],
+        },
+      },
+      {
         type: 'explore',
         respond: {
           ok: true, url: 'http://fixture.local/page', page_route: 'on-route',
@@ -586,6 +600,15 @@ test('explore：只读测量回执有界、自报截断，且不置 driveStarted
     assert.ok(String(r.advisory).includes('explore'), 'the prompt names explore as the unknown-structure path')
     const observed = await h.call({ op: 'observe' })
     assert.ok(String(observed.advisory).includes('drive'), 'explore did not set driveStarted (observe still prompts)')
+    // 键集口径：必选键恒在、optional 键按情形缺省——断言先读契约表，不猜。
+    const minimal = await h.call({ op: 'explore', goal: 'minimal' })
+    const optionalKeys = new Set<string>(BRIDGE_EVIDENCE_EXPLORE_OPTIONAL as readonly string[])
+    const requiredKeys = (BRIDGE_EVIDENCE_EXPLORE_FIELDS as readonly string[])
+      .filter((key) => !optionalKeys.has(key)).sort()
+    const emitted = Object.keys(minimal)
+      .filter((key) => !['ok', 'op', 'session_id', 'advisory'].includes(key)).sort()
+    assert.deepEqual(emitted, requiredKeys, 'a minimal measurement emits exactly the non-optional keys')
+    for (const key of optionalKeys) assert.equal(key in minimal, false, `optional key ${key} must be absent by default`)
     // 文本面是模型唯一能看见的部分：hints 必须出现，候选行数有界。
     const text = renderSessionResult(r)
     assert.ok(text.includes('hint:'), 'the text face shows the copyable hints')
@@ -622,6 +645,12 @@ test('explore：账号墙只报路线事实，失败复用既有码', async () =
     assert.equal(r.suggested, null, 'no deterministic entry = an explicit null, never an invented pick')
     assert.equal('stop_code' in r, false, 'a wall is a route fact, not a stop code')
     assert.equal('consult' in r, false, 'explore never opens a consult')
+    // 多余参数：引擎层是 config_error，桥层同样在发请求前拒绝（不静默忽略）。
+    const rejected = await h.call({ op: 'explore', goal: 'x', max: 5 })
+    assert.equal(rejected.ok, false, 'explore rejects extra parameters')
+    assert.equal(rejected.code, 'config_error')
+    assert.ok(String(rejected.reason).includes('max'), 'the refusal names the rejected parameter')
+    assert.equal((await h.call({ op: 'explore' })).ok, true, 'the refusal consumes no engine request')
     const text = renderSessionResult(r)
     assert.ok(text.includes('account wall'), 'the text face explains the wall route')
   })

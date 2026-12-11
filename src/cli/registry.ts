@@ -322,7 +322,7 @@ amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <app
       "--allow-unresolved         归纳不出 done 时仍写 draft（缺省失败，避免 TODO 骨架静默流进落地率）",
       "--final-signal <JSON>      走查声明的终局信号，映射成 meta.invariants[0]；缺省 = draft",
       "--states-dir <目录>        --induce 的快照目录（缺省 <record 所在目录>/states）",
-      "协议：stdin 每行 {\"type\":\"open|drive|driveCommand|observe|act|read|extract|waitFor|signal|snapshot|mark|close\",...}；stdout 每行一个 JSON 响应",
+      "协议：stdin 每行 {\"type\":\"open|drive|driveCommand|observe|explore|act|read|extract|waitFor|signal|snapshot|mark|close\",...}；stdout 每行一个 JSON 响应",
     ],
     related: ["inspect", "apps", "run"],
   },

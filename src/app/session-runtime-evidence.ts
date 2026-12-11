@@ -555,10 +555,7 @@ export type ExtractSettleEvidence = {
   scroll_settled?: boolean;
 };
 
-/**
- * `meta.policy.settle === "off"`（会话构造时已知）= 跳过稳定判定。纯委托：会话运行时的
- * explore 接线要净零行数，判定本身留在会话选项的语义层。
- */
+/** `meta.policy.settle === "off"`（会话构造时已知）= 跳过稳定判定；判定口径留在会话选项的语义层。 */
 export function settleDisabled(opts: SessionOptions): boolean {
   return opts.settle === "off";
 }

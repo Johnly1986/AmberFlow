@@ -328,6 +328,9 @@ export const BRIDGE_EVIDENCE_ATTENTION_CAPS = {
 /** explore 证据块白名单（引擎给了才出现）。 */
 export const BRIDGE_EVIDENCE_EXPLORE_FIELDS = ["url", "page_route", "wall", "pool", "candidates", "candidates_total", "truncated", "suggested", "frames_excluded", "final_signal_held", "repeat", "digest", "next", "attention"] as const;
 
+/** explore 证据块 optional 的闭集。 */
+export const BRIDGE_EVIDENCE_EXPLORE_OPTIONAL = ["wall", "frames_excluded", "final_signal_held", "attention"] as const;
+
 /** explore 证据块 pageRoutes 的闭集。 */
 export const BRIDGE_EVIDENCE_EXPLORE_PAGEROUTES = ["on-route", "account-wall"] as const;
 

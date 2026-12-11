@@ -1218,6 +1218,13 @@ export class SessionManager {
     if (args.goal !== undefined && (typeof args.goal !== 'string' || args.goal.trim() === '')) {
       throw new SessionToolError('config_error', 'explore.goal must be a non-empty string when present')
     }
+    // 只读测量只有一个可选输入：其余参数在**引擎之前**拒绝（与引擎 `exploreProblem` 同一口径，
+    // 两面都拒绝而不是桥静默忽略——静默忽略会把"我传了 max"变成一个假事实）。
+    for (const key of Object.keys(args)) {
+      if (key === 'op' || key === 'session_id' || key === 'goal') continue
+      if ((args as Record<string, unknown>)[key] === undefined) continue
+      throw new SessionToolError('config_error', `explore takes only an optional goal (got ${JSON.stringify(key)})`)
+    }
     const response = await this.request(state, {
       type: BRIDGE_OP_ENGINE_TYPE.explore,
       ...(nonEmpty(args.goal) ? { goal: args.goal } : {}),

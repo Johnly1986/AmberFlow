@@ -585,15 +585,25 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   预算，不写 `--record`，不落证据文件，**不置 `driveStarted`**（所以未驾驶前它和 `observe` 一样带
   `next:` 提醒），**不产生交接/consult**（账号墙只报 `page_route:"account-wall"` + `wall`，drive 可
   走 consult 或声明 `--allow-login-wall`）；已有未决交接时照常可用且**不退休它**。
-- 回执：`url` / `page_route`（`on-route`|`account-wall`）/ `wall?{host,path}` /
-  `pool{size,visible_interactive,out_of_window_total,dedup_dropped}` / `candidates[≤12]`（池序；
-  `ref` 只是对账锚、**不是动作地址**，可执行的只有 `hints`——每条都经同一个 `hintMatch` 在本轮
-  **同一池**上自证唯一）/ `candidates_total` / `truncated`（截断必须自报）/ `suggested`（`{ref,hints,
-  via:"rule"}` 或 `null`：零票规则档**会**选谁的预测，规则落空就是 `null`，不编）/ `frames_excluded?` /
-  `final_signal_held?`（只在当前段声明了 `final_signal` 时出现；只是"此刻是否成立"的事实，不设停因
-  码、不裁决完成）/ `repeat` + `digest`（去重判据 = 同 face + 同有序池签名 + 同可见计数，**不是**
-  同一 URL：SPA 内 URL 不变而内容换代照常算变化）/ `next[≤3]`（拼装建议；`final_signal_held:true`
-  时写"用 `drive_command{cmd:"finish",signal}` 或 `*_run` 验收"）。
+- 参数只有可选的 `goal`（零票规则档预测的题面）；**其它参数两面都拒绝**（引擎 `config_error`，
+  桥同样在发请求前拒绝——静默忽略会把"我传了这个参数"变成一个假事实）。
+- 回执：`url` / `page_route`（`on-route`|`account-wall`）/ `pool{size,visible_interactive,
+  out_of_window_total,dedup_dropped}`（`dedup_dropped` 是审计的**有界条数**：审计最多列 40 行，
+  所以它表达"至少 N"，不是总数）/ `candidates[≤12]`（池序；`ref` 只是对账锚、**不是动作地址**，
+  可执行的只有 `hints`——每条都经同一个 `hintMatch` 在本轮**同一池**上自证唯一）/
+  `candidates_total` / `truncated`（截断必须自报）/ `suggested`（`{ref,hints,via:"rule"}` 或 `null`：
+  **若此时从新段起点出发**，零票规则档会选谁的预测；规则落空就是 `null`，不编）/ `repeat` +
+  `digest` / `next[≤3]`（拼装建议；`final_signal_held:true` 时写"用
+  `drive_command{cmd:"finish",signal}` 或 `*_run` 验收"）。
+- **`repeat`/`digest` 的实际判据**：`digest = face + 有序池签名 + visible_interactive`，`repeat` =
+  本次 digest 与本会话**上一次成功的** explore 相同。所以：只改非交互文本（标题/正文文案）**不会**
+  翻新签名，仍可能 `repeat:true`；新会话没有历史、**失败后重探**（签名被清空）恒 `false`；交互元素
+  换代（增删/标签/href/签名）或可见交互计数变化才翻新。它不是"同一 URL"的判据，也不是"整页内容
+  变了没有"的判据。
+- **可选键（按情形缺省，不是字段丢了）**：`wall`（仅 `account-wall`）、`frames_excluded`（仅确有被
+  envelopes 排除的子 frame）、`final_signal_held`（仅当前驾驶段声明了 `final_signal`；只是"此刻
+  是否成立"的事实，不设停因码、不裁决完成）、`attention`（仅确有帧级传输失败）。其余键恒在。
+  契约表的权威出处是 `SESSION_EVIDENCE_CAP_TABLE.explore.optional`（等键集断言先读它）。
 - 失败复用既有码：`host_not_allowed` / `unreachable` / `config_error` / `browser_dead`；**池为 0 不是
   失败**（`ok:true` + `pool.size:0`，帧级传输失败另带 `attention`）。没有"完成"概念：回执没有
   `stop_code`、`verified`、`steps`、`events`。

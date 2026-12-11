@@ -1144,7 +1144,9 @@ export function apply(ctx: Context, config: Config): void {
       },
       headful: {
         type: 'boolean',
-        description: 'open: headful window (auto-Xvfb when the host has no DISPLAY).',
+        description: 'open: headful window — use it when a site hides content from headless '
+          + 'browsers (login walls, limited views, interactive checks); the browser then has a real '
+          + 'window (auto-Xvfb when the host has no DISPLAY).',
       },
       window: {
         type: 'string', enum: BRIDGE_WINDOW_MODES,
@@ -1660,6 +1662,8 @@ export function renderSessionResult(value: Record<string, unknown>): string {
           + (hints.length === 0 ? '  (no self-certified hint — not directly addressable)' : `  hint: ${hints.join(' | ')}`)
       }).join('')
       const wall = typeof value.wall === 'object' && value.wall !== null ? value.wall as Record<string, unknown> : undefined
+      const frames = (Array.isArray(value.frames_excluded) ? value.frames_excluded : [])
+        .filter((frame): frame is Record<string, unknown> => typeof frame === 'object' && frame !== null)
       const suggested = typeof value.suggested === 'object' && value.suggested !== null
         ? value.suggested as Record<string, unknown> : undefined
       const suggestedHints = suggested !== undefined && Array.isArray(suggested.hints)
@@ -1670,8 +1674,10 @@ export function renderSessionResult(value: Record<string, unknown>): string {
           : `\nwall: ${String(wall.host ?? '')}${String(wall.path ?? '')} — account wall: drive may ask through consult,`
             + ' or declare allow_login_wall; explore never acts')
         + `\npool: ${String(pool.size ?? '?')} row(s), ${String(pool.visible_interactive ?? '?')} visible interactive,`
-        + ` ${String(pool.out_of_window_total ?? '?')} out of window, ${String(pool.dedup_dropped ?? '?')} deduped`
+        + ` ${String(pool.out_of_window_total ?? '?')} out of window, `
+        + `${String(pool.dedup_dropped ?? '?')}+ deduped (the audit reports at most 40)`
         + (more > 0 ? ` (+${String(more)} not shown)` : '')
+        + (frames.length === 0 ? '' : `\nframes excluded: ${frames.map((frame) => `${String(frame.origin)}#${String(frame.index)}`).join(', ')}`)
         + lines
         + (suggested === undefined
           ? '\nsuggested: none (the deterministic rule entry predicted nothing)'

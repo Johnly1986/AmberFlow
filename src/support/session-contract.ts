@@ -404,6 +404,13 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     bridgeKey: "explore",
     fields: ["url", "page_route", "wall", "pool", "candidates", "candidates_total", "truncated",
       "suggested", "frames_excluded", "final_signal_held", "repeat", "digest", "next", "attention"],
+    /**
+     * `fields` 中**只在对应情形出现**的键（其余键恒在）。缺省语义：`wall` 只在
+     * `page_route:"account-wall"` 时出现；`frames_excluded` 只在确有被 envelopes 排除的子 frame 时
+     * 出现；`final_signal_held` 只在当前驾驶段声明了 `final_signal` 时出现；`attention` 只在确有
+     * 帧级传输失败时出现。等键集断言必须先读这张表，否则会把"设计上的缺省"误判成"字段丢了"。
+     */
+    optional: ["wall", "frames_excluded", "final_signal_held", "attention"],
     /** 页面级路线闭集（`pilot-route.pageRouteOf`；离开任务域的其它形态归 hosts 信封）。 */
     pageRoutes: ["on-route", "account-wall"],
     /** 候选级路线闭集（`pilot-route.ROUTE_CLASSES`；`unknown` = 没有可判的链接面）。 */
@@ -424,7 +431,7 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     wallPathMaxChars: 200,
     framesExcludedMaxItems: 6,
     frameExcludedOriginMaxChars: 120,
-    note: "只读结构测量（零动作、零模型票、零预算）：候选行按池序 ≤12 且自报 candidates_total/truncated；hints 只来自 suggestHints 并逐条经同一 hintMatch 在本轮同一池上自证唯一（**唯一可执行地址**），ref 只是与池/suggested 对账的锚（address:false）；suggested 是零票规则档的预测（via:\"rule\"；规则落空 = null，不编）；account-wall 时 wall 给 {host,path}；frames_excluded 是被 envelopes 排除的子 frame；attention 是帧级传输失败块（池空不是失败）；final_signal_held 只报声明信号此刻是否成立，不设码、不裁决完成；repeat/digest 的去重判据是「同 face + 同有序池签名 + 同可见计数」，不是同一 URL",
+    note: "只读结构测量（零动作、零模型票、零预算）：候选行按池序 ≤12 且自报 candidates_total/truncated；hints 只来自 suggestHints 并逐条经同一 hintMatch 在本轮同一池上自证唯一（**唯一可执行地址**），ref 只是与池/suggested 对账的锚（address:false）；suggested 是零票规则档的预测（via:\"rule\"；规则落空 = null，不编；预测口径 = 空账本的\"新段起点\"）；account-wall 时 wall 给 {host,path}；frames_excluded 是被 envelopes 排除的子 frame；attention 是帧级传输失败块（池空不是失败）；final_signal_held 只报声明信号此刻是否成立，不设码、不裁决完成；repeat/digest 的去重判据是「同 face + 同有序池签名 + 同可见计数」——不是同一 URL，也不是整页内容；repeat 只与**本会话上一次成功的 explore** 相比（新会话/失败后重探 = false）；`optional` 列出的键按情形缺省，其余恒在",
   },
 } as const;
 
