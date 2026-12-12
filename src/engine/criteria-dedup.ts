@@ -34,6 +34,20 @@ export function isVotable(e: Elem): boolean {
 }
 
 /**
+ * 可投票**分级**：2 = 原生控件（`ACTIONABLE_TAGS`），1 = 显式 ARIA 角色，0 = 文本行。
+ * 去重的替换判据是**严格分级**（高者胜），所以：只要组里有原生行，赢家恒为最早出现的原生行；
+ * 无原生行的组由 role 行胜出（而不是先到先得的文本行）。
+ *
+ * 为什么必须有这一级：role 行与文本行同键时，若让文本先到先得，role 行被删、文本行随后又被
+ * `keepActionableOnly` 裁掉——两行一起从题面消失（语料 15 行：`div[role=switch]` 9 +
+ * `g-menu-item[role=menuitem]` 6）。
+ */
+export function votableRank(e: Elem): 0 | 1 | 2 {
+  if (ACTIONABLE_TAGS.has(String(e.tag ?? ""))) return 2;
+  return isVotable(e) ? 1 : 0;
+}
+
+/**
  * 只留可投票行：文本节点（span/div）在池里是**行内容**，不是可投票目标——模型一票只能给
  * 能点的东西。实测一页 109 行里 73 行是文本节点（62 span + 11 div），却吃掉 65.7% 的概率质量，
  * 导致 top1 落到「粤菜馆」这类不可点的标签上。
@@ -62,7 +76,7 @@ export function dedupeCriteria(
     const cur = chosen.get(key);
     if (cur === undefined) { chosen.set(key, ref); continue; }
     const curEl = elems[cur];
-    if (curEl !== undefined && !ACTIONABLE_TAGS.has(curEl.tag) && ACTIONABLE_TAGS.has(e.tag)) chosen.set(key, ref);
+    if (curEl !== undefined && votableRank(e) > votableRank(curEl)) chosen.set(key, ref);
   }
   const kept = new Set(chosen.values());
   for (const ref of Object.keys(crit)) {
