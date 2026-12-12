@@ -542,10 +542,10 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       finalSignal: this.opts.finalSignal ?? null, arrivalSuspected: this.arrivalSuspected,
       // 路线事实：动作前否决 vs 已撞墙/漂移，解锁方向相反（见 pilot-contract.unblockHintsFor）。
       stopReason: this.stopReason, routeFromUrl: this.routeFromUrl, wallFace: this.wallFace,
-      stuckHints: this.stuckHints,
+      stuckHints: this.stuckHints, observeWait: this.observeWaitFact,
     });
     this.missedHint = null; this.modelAbstain = null; this.lastVoteSignal = null; this.arrivalSuspected = false;
-    this.stuckHints = [];
+    this.stuckHints = []; this.observeWaitFact = null;
     if (r.abstain) this.abstainCount += 1;
     if (r.precondition) this.preconditionCount += 1;
     this.handoffOpen = r.handoff;
@@ -587,6 +587,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     this.attestConsult = null; this.attestApproved = false; this.attestRejected = false;
     this.pendingConsult = null; this.pendingRescue = null; this.consultTarget = null;
     this.consultApproved = null; this.consultRef = null;
+    // 观察等待是"每 leg 至多一次"的：改道换语境只清 leg 标记，run 级累计（observeMsUsed）不清。
+    this.observeWaitUsed = false;
   }
   /** 起飞：解析决策源 → 开入口页 → 驾驶直到停因/预算/信号。 */
   async start(): Promise<void> {

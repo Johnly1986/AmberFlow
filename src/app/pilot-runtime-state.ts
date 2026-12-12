@@ -30,6 +30,7 @@ import type { EnvelopeStop } from "./pilot-evidence.ts";
 import type { AppliedSpec } from "../model/decision-provider.ts";
 import type { PilotIntentResult } from "./pilot-intent.ts";
 import { lastActionNote } from "./pilot-step-note.ts";
+import type { ObserveWaitFact } from "./pilot-observe.ts";
 
 /** 驾驶日志/交接的输出面（CLI 注入 stdout JSONL；测试可替换）。 */
 export interface PilotSink {
@@ -130,6 +131,12 @@ export abstract class PilotRuntimeState {
   finished = false; stopCode: PilotStopCode | null = null;
   proof: PilotProof = "none";
   degraded: PilotDegraded | null = null;
+  /** 观察等待在本 run 已用毫秒（跨 leg 累计；改道不清）。 */
+  observeMsUsed = 0;
+  /** 本 leg 是否已触发过一次观察等待（每 leg 至多一次；改道只清它，不清 run 累计）。 */
+  observeWaitUsed = false;
+  /** 最近一次观察等待的事实（交接证据面读它；交接后清空）。 */
+  observeWaitFact: ObserveWaitFact | null = null;
   respond(obj: Record<string, unknown>): void {
     this.sink.respond(obj);
   }

@@ -12,6 +12,7 @@ import { checkSignal } from "../engine/signals.ts";
 import { defaultDates, defaultDatesSlotNames, loadSource, parseDatesValue, runSource, ValueError } from "../data/datasource.ts";
 import { pushEvent } from "./trace.ts";
 import { sleepMs } from "../support/sleep.ts";
+import { pollUntil } from "../support/poll.ts";
 import { StopError } from "./ctx-types.ts";
 import type { CollectStopReason, CollectCoverage, CollectResult, SourceObservationView, Ctx } from "./ctx-types.ts";
 import { isObj, validateCollectRequest, validateExtractOptions, validateWaitForTargetArgs, waitTiming } from "./ctx-validate.ts";
@@ -337,18 +338,14 @@ export function createCtxRead(rt: CtxRuntime): Pick<Ctx, "observe" | "read" | "h
       const started = Date.now();
       const deadline = started + timeoutMs;
       const p = await page();
-      let held = false;
-      // 轮询语义：至少检查一次；最后一次 sleep 裁到 deadline，不让“下一次会越界”提前退出。
-      while (true) {
-        try {
-          if (await checkSignal(p as never, sig as never, { hosts })) { held = true; break; }
-        } catch (e) {
-          throw new StopError("config_error", `ctx.waitFor: ${e instanceof Error ? e.message : String(e)}`);
-        }
-        const now = Date.now();
-        if (now >= deadline) break;
-        await new Promise((r) => setTimeout(r, Math.max(1, Math.min(pollMs, deadline - now))));
-      }
+      // 轮询语义单源 = `support/poll`（至少检查一次；最后一次 sleep 裁到 deadline）。
+      const held = await pollUntil({
+        deadline, pollMs,
+        check: async () => {
+          try { return await checkSignal(p as never, sig as never, { hosts }); }
+          catch (e) { throw new StopError("config_error", `ctx.waitFor: ${e instanceof Error ? e.message : String(e)}`); }
+        },
+      });
       if (held) pageState.update(p as PageLike, "settled");
       pushEvent(trace, {
         call: "waitFor", ok: held,
@@ -364,20 +361,19 @@ export function createCtxRead(rt: CtxRuntime): Pick<Ctx, "observe" | "read" | "h
       const started = Date.now();
       const deadline = started + timeoutMs;
       let count = 0;
-      let found = false;
-      // 轮询语义与 ctx.waitFor 同款：至少查一次；最后一次 sleep 裁到 deadline。
-      while (true) {
-        const p = await page();
-        const elems = await extractElements(p as never, true, 120, { ...(hosts ? { hosts } : {}) });
-        const cand = hintCandidates(hint, elems, {
-          ...(deps.attrValueMatch === undefined ? {} : { attrValueMatch: deps.attrValueMatch }),
-        });
-        count = cand === null ? 0 : cand.refs.length;
-        if (count > 0) { found = true; break; }
-        const now = Date.now();
-        if (now >= deadline) break;
-        await new Promise((r) => setTimeout(r, Math.max(1, Math.min(pollMs, deadline - now))));
-      }
+      // 轮询语义与 ctx.waitFor 同一实现（`support/poll`）：至少查一次、最后一次 sleep 裁到 deadline。
+      const found = await pollUntil({
+        deadline, pollMs,
+        check: async () => {
+          const p = await page();
+          const elems = await extractElements(p as never, true, 120, { ...(hosts ? { hosts } : {}) });
+          const cand = hintCandidates(hint, elems, {
+            ...(deps.attrValueMatch === undefined ? {} : { attrValueMatch: deps.attrValueMatch }),
+          });
+          count = cand === null ? 0 : cand.refs.length;
+          return count > 0;
+        },
+      });
       if (found) pageState.update(await page() as PageLike, "settled");
       pushEvent(trace, {
         call: "waitForTarget", desc: hint, ok: found,

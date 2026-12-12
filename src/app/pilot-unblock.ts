@@ -6,6 +6,7 @@
  */
 import { PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING } from "./pilot-contract.ts";
 import type { PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
+import type { ObserveWaitFact } from "./pilot-observe.ts";
 
 /** 解锁建议的可选现场事实（确定性生成用；不是模型建议，也不进 hint 解析面）。 */
 export interface PilotUnblockContext {
@@ -28,6 +29,11 @@ export interface PilotUnblockContext {
    * 的第一条建议不再是"点名更精确的目标/换更具体的总目标"——目标很可能已经达成。
    */
   modelAbstained?: boolean;
+  /**
+   * 观察等待事实（抽池时目标在 DOM 但不可见）：`low_confidence` 的第一条建议指向
+   * 动画/iframe/换入口，而不是调题面——题面改不出一个被 CSS 藏住的目标。
+   */
+  observeWait?: ObserveWaitFact | null;
 }
 
 /** 停因 → 基础解锁建议闭集（确定性生成；按停因查表，不是模型建议）。 */
@@ -46,6 +52,17 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
           "已到站但未声明完成信号：声明 --final-signal（如 {\"url_contains\":\"/maps\"}）后 finish 验信号才会 pass；"
             + "否则 exit 3（停因=已到站，不是失败）",
           "起会话时预声明 final_signal（expect_arrival 只决定何时停，不判完成）",
+        ];
+      }
+      // 抽池时目标在 DOM 但不可见、等待窗口已走完：先查页面呈现（动画/iframe/换入口）。
+      // 入口顺序在弃权分支之前：等待过就没等到，方向不能再推回"调题面/换说法"。
+      if (ctx?.observeWait != null) {
+        const waited = String(ctx.observeWait.waited_ms);
+        return [
+          ctx.observeWait.found
+            ? `已等 ${waited} ms、隐藏目标已可见但模型仍弃权：先核对是否已达成（声明 final_signal 后 finish），再查入口`
+            : `已等 ${waited} ms、探测到隐藏目标仍未可见：查动画/iframe/换入口（目标可能在未声明的 iframe 内），不要调题面`,
+          "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；否则 observe 核对池里缺的入口",
         ];
       }
       // 弃权 = 模型看过候选仍说"都不推进"：目标可能已达成（实测目标页 URL 已是 /maps），

@@ -22,6 +22,7 @@ import type { FrameExclusion, PilotHandoff, PilotPolicyRefused, PilotResumeActio
 import { PilotLedger } from "./pilot-ledger.ts";
 import type { DrivingStep } from "./pilot-tree.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
+import type { ObserveWaitFact } from "./pilot-observe.ts";
 
 export interface HandoffContext {
   stop: PilotStopCode;
@@ -56,6 +57,8 @@ export interface HandoffContext {
   wallFace?: string | null;
   /** 歧义恢复素材（自证唯一 hint 串；只来自 target_ambiguous）。 */
   stuckHints?: string[];
+  /** 观察等待事实（抽池时目标不可见；只照原样进证据/摘要/解锁方向，不参与裁决）。 */
+  observeWait?: ObserveWaitFact | null;
 }
 
 export interface HandoffResult {
@@ -192,12 +195,13 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         stop: a.stop, step: a.stepCount, url, observation: observation ?? null,
         precondition, loopTrip: a.ledger.loopTrip,
         routeKind, blockedBefore, arrivalSuspected: a.arrivalSuspected === true,
-        modelAbstained, abstainScores,
+        modelAbstained, abstainScores, observeWait: a.observeWait ?? null,
       }),
       evidence: handoffWhyEvidence({
         inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence: a.ledger.evidence(),
         framesExcluded: a.excludedFrames, expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint,
         stopFacts: facts, internalError: a.stop === "stuck_inert" ? a.lastError : null,
+        observeWait: a.observeWait ?? null,
       }),
     },
     what_would_unblock: unblockHintsFor(a.stop, {
@@ -207,6 +211,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
       ...(blockedBefore ? { blockedBeforeAction: true } : {}),
       ...(a.arrivalSuspected === true ? { arrivalSuspected: true } : {}),
       ...(modelAbstained ? { modelAbstained: true } : {}),
+      ...(a.observeWait == null ? {} : { observeWait: a.observeWait }),
       ...(a.finalSignal === null ? {} : { finalSignalDeclared: true }),
     }),
     evidence_refs: page === null ? {} : await a.evidenceRefs(page),

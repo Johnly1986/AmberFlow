@@ -95,7 +95,23 @@ export const SESSION_IDLE_TIMEOUT_MS = 300_000;
 export const CLI_COMMAND_DEFAULT_TIMEOUT_MS = 30_000;
 
 /**
- * 门禁视图：本模块收口的 14 个概念 → 值（供 `tools/maintain/constants.ts` 派生 token，
+ * 抽池时目标**在 DOM 但不可见**的观察等待窗口（毫秒）：只在模型显式弃权且
+ * 「隐藏目标命中、可见侧无命中」时付一次，等待上限就是它（绝无界等待）。
+ * 取值依据：走查实测的 3–4.6s 出现窗 + 一次轮询周期的余量。
+ */
+export const PILOT_OBSERVE_WAIT_MS = 7_000;
+
+/** 观察等待的轮询间隔（毫秒）：与 `waitForTarget` 的缺省节奏同档。 */
+export const PILOT_OBSERVE_POLL_MS = 500;
+
+/**
+ * 观察等待的 **run 级**总预算（毫秒）：跨 leg 累计（`PilotRuntimeState.observeMsUsed`），
+ * 用完后新的 abstain 直接走今天的路径。每 leg 至多一次等待，run 级预算才是有界性的兜底。
+ */
+export const PILOT_OBSERVE_BUDGET_MS = 14_000;
+
+/**
+ * 门禁视图：本模块收口的概念 → 值（供 `tools/maintain/constants.ts` 派生 token，
  * 不复制字面量）。新增/调整常量时同步本表，门禁与单源保持同一步。
  */
 export const TUNING_VALUES = {
@@ -115,6 +131,9 @@ export const TUNING_VALUES = {
   TOOL_STDERR_TAIL_CAP_CHARS,
   SESSION_IDLE_TIMEOUT_MS,
   CLI_COMMAND_DEFAULT_TIMEOUT_MS,
+  PILOT_OBSERVE_WAIT_MS,
+  PILOT_OBSERVE_POLL_MS,
+  PILOT_OBSERVE_BUDGET_MS,
 } as const;
 
 export type TuningConcept = keyof typeof TUNING_VALUES;

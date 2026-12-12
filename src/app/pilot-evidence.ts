@@ -26,6 +26,7 @@ import type {
   FrameExclusion, HandoffValueNeed, LowConfidenceKind, ModelAbstainFacts, ObservationFacts, PilotHandoff, PilotHandoffStopFacts,
   PilotHandoffTopPick, PilotStopCode, WeakPick,
 } from "./pilot-contract.ts";
+import type { ObserveWaitFact } from "./pilot-observe.ts";
 
 /** DOM 快照落盘上限（超长截断并注明总长，避免长页把证据目录写爆）。 */
 const DOM_SNAPSHOT_CAP_BYTES = 2_000_000;
@@ -75,6 +76,8 @@ export function handoffWhyEvidence(a: {
   stopFacts?: PilotHandoffStopFacts;
   /** 未预期异常原文（仅 `stuck_inert`；从日志提升为交接证据）。 */
   internalError?: string | null;
+  /** 观察等待事实（抽池时目标不可见；只进证据块，不进顶层/桥 cap 表）。 */
+  observeWait?: ObserveWaitFact | null;
 }): Record<string, unknown> {
   const facts = a.stopFacts ?? {};
   return {
@@ -93,6 +96,8 @@ export function handoffWhyEvidence(a: {
     ...(facts.nav_error === undefined ? {} : { nav_error: facts.nav_error }),
     // 模型显式弃权：与"引擎没拿到选择"分开——只有这条能回答"模型看着 N 个候选说不行"。
     ...(facts.model_abstain === undefined ? {} : { model_abstain: facts.model_abstain }),
+    // 观察等待：只在真等过时出现（未触发/窗口用完的路径形状不变）。
+    ...(a.observeWait === null || a.observeWait === undefined ? {} : { observe_wait: a.observeWait }),
     // 观测体检：`low_confidence` 是三种完全不同的处境共用的一个码，靠这两键分开。
     ...(facts.observation === undefined
       ? {}
@@ -311,6 +316,17 @@ function abstainDirectionOf(a: {
 }
 
 /**
+ * 观察等待的方向句：回答"下一步查什么"——目标曾在 DOM 但不可见、等到窗口结束仍没出现，
+ * 方向是动画/iframe/换入口，**不是**调题面（题面再改也不会让隐藏目标出现）。等待后已
+ * 可见而模型仍弃权时，方向回到"先核对是否已达成"。
+ */
+function observeWaitDirectionOf(f: ObserveWaitFact): string {
+  return f.found
+    ? `：已等 ${String(f.waited_ms)} ms、隐藏目标已可见但模型仍弃权——先核对是否已达成，再查入口（不是调题面）`
+    : `：已等 ${String(f.waited_ms)} ms、探测到隐藏目标仍未可见——查动画/iframe/换入口，不要调题面`;
+}
+
+/**
  * 停因摘要（`why_stuck.summary` 的单源拼装）：**停因码恒在行首**（结构可解析，闭集值），
  * 其后是停驶页锚点与低置信档位的处置方向，`dead target` 事实只在账本有死目标时追加。
  *
@@ -340,6 +356,8 @@ export function whyStuckSummary(a: {
   modelAbstained?: boolean;
   /** 弃权票面（最高非弃权候选分 / 弃权槽分）：只有概率面可得时给，摘要据此带上量化证据。 */
   abstainScores?: { top: number; abstain: number } | null;
+  /** 观察等待事实（仅 `low_confidence` 用它的方向句：动画/iframe/换入口，不调题面）。 */
+  observeWait?: ObserveWaitFact | null;
 }): string {
   const where = `${a.stop} @ step ${a.step}${a.url === "" ? "" : ` (${clipText(a.url, 120)})`}`;
   const routeDirection = a.routeKind !== "account-wall" && a.routeKind !== "off-site"
@@ -353,12 +371,16 @@ export function whyStuckSummary(a: {
     ? "：已到站（完成只认信号）——声明 --final-signal 后 finish 验信号才会 pass，不要调题面/查抽取"
     : null;
   const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a) : null;
+  const observeDirection = a.stop !== "low_confidence" || a.observeWait === null || a.observeWait === undefined
+    ? null : observeWaitDirectionOf(a.observeWait);
   const direction = arrivalDirection !== null
     ? arrivalDirection
     : routeDirection !== null
     ? routeDirection
     : a.precondition === "modal-blocking"
     ? "：动作被弹层/遮罩遮挡——先关闭遮罩或换入口，不要调题面"
+    : observeDirection !== null
+    ? observeDirection
     : abstainDirection !== null
     ? abstainDirection
     : a.observation === null
