@@ -734,6 +734,38 @@ test('渲染：drive 之前的 next 提醒在 open/goto/observe/tree/act 各面�
     'no advisory = no reminder line')
 })
 
+test('渲染：handoff 回执点名续驾通道（drive_command resume），并说清 act 只是一步', () => {
+  // 回执是模型唯一可见面：停驶后只看到 handoff/unblock/resume 三行时，模型会把 `act` 当续驾
+  // （照抄 hint 却用 act，之后就一路手动做下去）。这条断言钉住"想继续驾驶用哪个 op"这句话，
+  // 以及它与 resume 数据行同时出现——删掉那行 next: 本测试必须变红。
+  const text = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+    steps: 2, model_asks: 3, out_dir: '/tmp/pilot-1',
+    handoff: {
+      step_id: 2, stop_code: 'low_confidence', why_stuck: { summary: 'low_confidence @ step 2' },
+      what_would_unblock: ['resume with a hint naming a more precise target'],
+      resume_actions: [{ cmd: 'resume', args: { hint: '#ucc-1' } }, { cmd: 'resume', args: { skip: true } }],
+    },
+  })
+  assert.ok(text.includes('resume: resume hint=#ucc-1 | resume skip=true'),
+    'the copyable resume data line is kept verbatim (the hint in it is what the model pastes)')
+  const line = text.split('\n').find((l) => l.startsWith('next: '))
+  assert.ok(line !== undefined, 'a handoff receipt carries the continuation line')
+  assert.ok(line.includes('drive_command{cmd:"resume"'), 'the continuation line names drive_command resume, not act')
+  assert.ok(line.includes('resume'), 'the word resume is in the line the model reads')
+  assert.ok(line.includes('act is one step, not a continuation'), 'act is called what it is: one step, not a continuation')
+  assert.ok(line.length <= 200, `the continuation line stays bounded (got ${String(line.length)} chars)`)
+  // 无交接 = 旧形状逐字节不变；有交接无 resume 数据 = 引导不缺 hint 占位符（不指向不存在的行）。
+  assert.equal(renderSessionResult({ ok: true, op: 'drive', session_id: 's-1', status: 'driving' }).includes('drive_command'),
+    false, 'no handoff = no continuation line (old receipt unchanged)')
+  const bare = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'unreachable',
+    handoff: { step_id: 1, stop_code: 'unreachable', why_stuck: { summary: 'no connection' } },
+  })
+  assert.ok(bare.includes('next: continue driving with drive_command{cmd:"resume"}; act is one step, not a continuation'),
+    'without resume actions the line drops the hint placeholder instead of pointing at a missing line')
+})
+
 test('渲染：open{goal} 失败时 drive 子块照样透出', () => {
   const text = renderSessionResult({
     ok: false, op: 'open', session_id: 's-1', code: 'engine_unresponsive', reason: 'the session is not usable',

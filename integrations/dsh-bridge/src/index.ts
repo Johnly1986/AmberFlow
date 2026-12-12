@@ -1582,7 +1582,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         // 元素序随水合/动画变化，收窄用 selector，全量用 snapshot）。
         + (more > 0
           ? `\n… +${more} more (${String(total)} total${omitted === undefined ? '' : `, ${String(omitted)} omitted`})`
-            + `\nnext: selector="<css>" 收窄 · max=<n≤${ELEMENT_MAX}> 放宽 · snapshot → pool-<n>.json（全量元素）`
+            + `\nnext: selector="<css>" to narrow · max=<n≤${ELEMENT_MAX}> to widen · snapshot → pool-<n>.json (full element list)`
           : '')
         + renderSessionEvidence(value)
         + nextLine
@@ -1695,7 +1695,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         // C1：只有还有行没显示时才追加两行（≤20 行且无续页时输出与此前逐字节一致）。
         + (more > 0
           ? `\n… +${more} more`
-            + `\ntotal=${String(total)} · offset=${String(offset + rows.length)} 续页 · save:true → extract-<n>.json`
+            + `\ntotal=${String(total)} · offset=${String(offset + rows.length)} for the next page · save:true → extract-<n>.json`
           : '')
         // F89：懒渲染提示（≤1 行；settled=false 或 blank_rows>0 时才有——骨架/未渲染完的
         // 判别线索：blank_rows>0 = 有行无值，settled=false = 窗口内仍在变化）。
@@ -1736,6 +1736,13 @@ export function renderSessionResult(value: Record<string, unknown>): string {
             return typeof args['hint'] === 'string' ? `resume hint=${args['hint']}` : ''
           }).filter((x) => x !== '')
         : []
+      // 续驾引导：本行是回执里**唯一**把「回主驾」与「走兜底」分开的地方。停驶后 `act` 只是
+      // 一步的兜底（动作会执行，但驾驶段不因此接上），模型若把它当续驾就会一直手动做下去；
+      // 想继续驾驶只能 `drive_command{cmd:"resume"}`，hint 逐字来自本次交接的 resume 行。
+      // 有界 ≤200 字符；只有交接在时出现（无交接的 status 回执逐字节不变）。
+      const continueLine = h === undefined
+        ? ''
+        : `continue driving with drive_command{cmd:"resume"${resumeLines.length > 0 ? ',hint:"<one of the resume hints above>"' : ''}}; act is one step, not a continuation`
       return `${tag}: ${status}`
         + (value.url === undefined ? '' : `\nurl: ${String(value.url)}`)
         + (value.steps === undefined ? '' : `\nsteps: ${String(value.steps)}`)
@@ -1745,6 +1752,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         + (h !== undefined && h.summary !== undefined ? `\nhandoff: ${String(h.summary)}` : '')
         + (unlock.length > 0 ? `\nunblock: ${unlock.join(' | ')}` : '')
         + (resumeLines.length > 0 ? `\nresume: ${resumeLines.join(' | ')}` : '')
+        + (continueLine === '' ? '' : `\nnext: ${continueLine}`)
         + (value.out_dir === undefined ? '' : `\nevidence: ${String(value.out_dir)}`)
     }
     case 'tab': {
