@@ -25,7 +25,7 @@ import {
 import { pageWallBlocked, ruleEligibleRefs, ruleRefOf } from "../src/app/pilot-tree.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, PILOT_DEFAULT_EFFECTIVE_POLICY } from "../src/app/pilot-policy.ts";
-import { expectArrivalProblem, PILOT_STOP_REASONS, validatePilotOptions } from "../src/app/pilot-contract.ts";
+import { expectArrivalProblem, PILOT_STOP_REASONS } from "../src/app/pilot-contract.ts";
 import type { Elem, ElemPool } from "../src/engine/elem-model.ts";
 
 const JSON_OUT = process.argv.includes("--json");
@@ -156,8 +156,6 @@ check("D3 声明形状：必须带路径段，不得带 query/fragment", "D", ()
   assert.notEqual(expectArrivalProblem(""), null);
   assert.notEqual(expectArrivalProblem(42), null);
   assert.equal(expectArrivalProblem(undefined), null);
-  assert.equal(validatePilotOptions({ url: "https://a.example/", goal: "g", expectArrival: "maps" } as never) !== null, true);
-  assert.equal(validatePilotOptions({ url: "https://a.example/", goal: "g", expectArrival: "/maps" } as never), null);
 });
 
 /* ---------------------------------------------------------------- E 授权面 */

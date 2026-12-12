@@ -65,6 +65,7 @@ export function pilotEndSummary(input: PilotEndInput): Record<string, unknown> {
     url: input.url,
     ...(input.attached ? { attached: true } : {}),
     ...(input.expectUrl === null ? {} : { expect_url: input.expectUrl }),
+    // file-only 证据：只进 pilot-end.json 落盘；不在 `PILOT_END_KEYS`、桥摘要与 pilot-stats 都不读，程序不消费。
     ...(input.stateTraceTruncated ? { state_trace_truncated: true } : {}),
     out_dir: input.outDir,
     ...(input.note !== null ? { code: input.note.code, reason: input.note.reason } : {}),

@@ -194,7 +194,7 @@ function hiddenElemOf(row: HiddenRow): Elem {
 }
 
 /** 可见侧：驾驶池里有没有目标词命中（池内元素按构造都可见，不再读页面）。 */
-export function poolHasGoalHit(pool: ElemPool, goal: string): boolean {
+function poolHasGoalHit(pool: ElemPool, goal: string): boolean {
   for (const el of Object.values(pool)) if (goalRelevant(el, goal)) return true;
   return false;
 }
@@ -227,7 +227,7 @@ async function probeVisibleByKey(a: {
 /** 重问票的 `asked` 合并（首问 + 重问都是真实咨询；`no_model_runtime` 不计咨询）。 */
 function mergedVote(v: PilotVote, asked: number): PilotVote {
   if (v.kind === "no_model_runtime") return { kind: "no_model_runtime", asked: 0, pool: null };
-  return v.kind === "low_confidence" ? { ...v, asked } : { ...v, asked };
+  return { ...v, asked };
 }
 
 /**

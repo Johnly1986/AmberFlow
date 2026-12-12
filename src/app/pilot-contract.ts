@@ -618,11 +618,6 @@ export { drivingGoalText };
 /** 解锁建议闭集与现场事实的**实现单源** = `./pilot-unblock.ts`；此处只保留 re-export
  *  供既有 importer（`pilot-handoff` / lane / 契约生成器）继续从契约面取用。 */
 export { unblockHintsFor } from "./pilot-unblock.ts";
-export type { PilotUnblockContext } from "./pilot-unblock.ts";
-
-/** 形状判断（契约叶子不引入运行期 helper 模块，见文件头注释）。 */
-const isObj = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
  * `expect_arrival` 的声明形状（加载期与 `apps check` 共用；契约叶子自带，不引运行期模块）。
@@ -645,26 +640,3 @@ export function expectArrivalProblem(value: unknown): string | null {
   return null;
 }
 
-/** 一次性校验 pilot 选项面（CLI 入口先跑；非法 = 结构化错误，不猜）。 */
-export function validatePilotOptions(opts: PilotOptions): string | null {
-  if (typeof opts.url !== "string" || opts.url.trim() === "") return "pilot needs a non-empty --url";
-  try { new URL(opts.url); } catch { return `pilot --url is not a valid URL: ${JSON.stringify(opts.url)}`; }
-  if (typeof opts.goal !== "string" || opts.goal.trim() === "") return "pilot needs a non-empty --goal";
-  if (opts.finalSignal != null && !isObj(opts.finalSignal)) return "pilot --final-signal must be a JSON object when present";
-  if (opts.maxSteps !== undefined && (!Number.isInteger(opts.maxSteps) || opts.maxSteps! < 1 || opts.maxSteps! > 200)) {
-    return "pilot --max-steps must be an integer in [1, 200]";
-  }
-  if (opts.confFloor !== undefined && (typeof opts.confFloor !== "number" || opts.confFloor! < 0 || opts.confFloor! > 1)) {
-    return "pilot --conf-floor must be a number in [0, 1]";
-  }
-  if (opts.driver !== undefined && opts.driver !== "model" && opts.driver !== "agent") {
-    return "pilot --driver must be model|agent";
-  }
-  if (opts.expectUrl !== undefined && opts.expectUrl !== null
-    && (typeof opts.expectUrl !== "string" || opts.expectUrl.trim() === "")) {
-    return "pilot --expect-url must be a non-empty string when present";
-  }
-  const arrivalProblem = expectArrivalProblem(opts.expectArrival);
-  if (arrivalProblem !== null) return arrivalProblem;
-  return null;
-}

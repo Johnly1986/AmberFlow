@@ -785,5 +785,3 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     try { await this.session?.close(); } catch { /* 幂等收尾 */ }
   }
 }
-/** 选项面校验的单一实现在契约模块（本文件只 re-export，公开面不变）。 */
-export { validatePilotOptions } from "./pilot-contract.ts";

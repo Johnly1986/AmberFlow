@@ -51,7 +51,7 @@ import { detectRecordKind, readPilotTrace } from "../src/app/session-export.ts";
 import { recordRowFromPilotLine } from "../src/app/pilot-record.ts";
 import { PilotStateTrace, STATE_TRACE_MAX_ROWS } from "../src/app/pilot-state-trace.ts";
 import { goalRelevant, verifyStepOf } from "../src/app/pilot-verify.ts";
-import { observeAfterAbstain, poolHasGoalHit } from "../src/app/pilot-observe.ts";
+import { observeAfterAbstain } from "../src/app/pilot-observe.ts";
 import { admitSelectorWithJsFor } from "../src/engine/surface.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, projectEffectivePolicy, waiverFor } from "../src/app/pilot-policy.ts";
 import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
@@ -3309,13 +3309,11 @@ async function scenarioObserveWaitTimeout(origin: string): Promise<void> {
  *      stop/asks/steps 三项与既有回执相同，证据里没有 observe_wait 键，摘要不出现"已等"；
  *   B. `observe-hidden.html` + 不命中它的目标词——页上**确有**隐藏的准入控件（宽判据"页面上
  *      有隐藏控件就该等"会在这里误触发），但目标词不命中 → probe 判 absent、不等待。
- * 以及可见侧护栏的纯函数断言：池里已有目标词命中时直接返回 null，连页面都不读。
+ * 以及可见侧护栏的运行时臂：池里已有目标词命中时，真实入口在探测前就返回（页面桩一 evaluate 就抛）。
  */
 async function scenarioObserveNoTrigger(origin: string): Promise<void> {
-  // ① 可见侧护栏（纯函数面）：visibleHit ⇒ 不探测、不等待、不消费 leg 标记。
+  // ① 可见侧护栏（真实入口）：visibleHit ⇒ 不探测、不等待、不消费 leg 标记。
   const guardedPool: Record<string, Elem> = { e1: { tag: "button", label: "Apply filters" } };
-  assert.equal(poolHasGoalHit(guardedPool, "Apply filters"), true,
-    "a visible pool hit is recognized from the drive pool alone");
   const guardedCarrier = {
     opts: { goal: "Apply filters" } as PilotOptions, hosts: null, forbidden: new Set<string>(),
     ledger: {} as never, observeMsUsed: 0, observeWaitUsed: false, observeWaitFact: null,
