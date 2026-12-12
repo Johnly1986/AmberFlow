@@ -56,6 +56,27 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 - `verify:decision-headers` 增补闭集与题面规模断言（池内题面外 → null、题面内照收、
   `askChoice` 同纪律、`decision.options` = 题面行数）。
 
+- **题面过滤只认 tag，裁掉引擎承认可点的 ARIA 控件**：`criteriaView` 的 keep 层
+  （`keepActionableOnly`）与去重层（`dedupeCriteria`）此前都按 `tag` 判"可行动"，`div[role=button]`、
+  `div[role=switch]`、`g-menu-item[role=menuitem]` 这类控件被当文本行裁出题面；去重层还会
+  让"先到先得"的文本行胜出、keep 再把文本行裁掉——两行一起从题面消失。现在两处判据点共用
+  一份 `ACTIONABLE_ROLES`（显式 ARIA 角色；**不收** `listbox`/`menulist` 复合容器：交互单元
+  是内部的 option 行）与 `isVotable`（原生 tag ∪ role；role 按空白 token 列表归一、大小写
+  不敏感）；去重改为**分级**选赢家（原生 2 > role 1 > 文本 0）：组内有原生行时赢家不变，
+  无原生行时 role 行胜出。142 池实测：题面 **+47 行**（keep 层 32 + 去重层 15，surface 全为
+  `aria-role`）/ **+1556 字符**（+1.58%）/ **0 删除** / 早退翻转 0 / 单池最大 +199 字符；
+  无 golden 重录。**明确不做反向**：`disabled`/`aria-disabled`/父 fieldset/`pointer-events`/
+  无关联 `<label>` 要动抽取面（`pool-js.ts` 的存量行 ratchet），且"label 必有控件"的前提被
+  语料证伪；`aria-widget`（`[onclick]`/contenteditable/draggable）语料 0 行，另立。回滚面 =
+  一个文件（`src/engine/criteria-dedup.ts`）；渲染面（未对齐池仍按 tag 渲染）与准入面
+  （`surface.ts` 的 `POOL_FRAGMENTS`/`POOL_SEL`、池帽/配额、`MAX_CHOICES`）不动。
+- `verify:element-views` 增补题面过滤 9 条断言（role 行保留 / 复合容器裁掉、role token 归一、
+  纯文本池全保留、混合池文本行被裁、去重分级三例、确定性/键序、题面键数派生）；
+  `verify:decision-headers` 增补含 role 行的 `decision.options` 动态断言（期望值由 criteria
+  键数派生，不写死常量）；新增非门禁 `verify:role-controls`：fixture 端到端跑真实
+  `BrowserMiddleware.run`（题面行 → provider 选键 → click → `dataset.roleClicked=1`，
+  listbox 容器与同文本普通 div 不进题面）。
+
 ### Added — 驾驶面：抽池时隐藏的目标（观察等待）
 
 - **触发判据两侧都判**：`hiddenHit`（ADMIT_SEL 里不可见且目标词命中 `goalRelevant`）∧
