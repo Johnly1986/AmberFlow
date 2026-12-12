@@ -21,6 +21,7 @@ import { newTrace } from "../src/app/trace.ts";
 import { StopError } from "../src/app/ctx-types.ts";
 import { validateExtractOptions, waitTiming } from "../src/app/ctx-validate.ts";
 import { dryRunFlow, loadScriptApp } from "../src/app/app-script.ts";
+import { doWaitFor } from "../src/app/session-runtime-evidence.ts";
 
 const problems: string[] = [];
 
@@ -161,7 +162,9 @@ async function caseWaitTiming(): Promise<void> {
   same("缺省", {}, { timeoutMs: 15_000, pollMs: 200 });
   same("timeoutMs=0", { timeoutMs: 0 }, { timeoutMs: 0, pollMs: 1 });
   same("timeoutMs 负数", { timeoutMs: -5 }, { timeoutMs: 0, pollMs: 1 });
-  same("timeoutMs=1e9", { timeoutMs: 1e9 }, { timeoutMs: 30_000, pollMs: 200 });
+  same("timeoutMs=600_000 上界", { timeoutMs: 600_000 }, { timeoutMs: 600_000, pollMs: 200 });
+  same("timeoutMs=600_001 钳上界", { timeoutMs: 600_001 }, { timeoutMs: 600_000, pollMs: 200 });
+  same("timeoutMs=1e9", { timeoutMs: 1e9 }, { timeoutMs: 600_000, pollMs: 200 });
   same("pollMs 超过 timeoutMs", { timeoutMs: 5_000, pollMs: 60_000 }, { timeoutMs: 5_000, pollMs: 5_000 });
   same("pollMs 下限", { timeoutMs: 5_000, pollMs: 0 }, { timeoutMs: 5_000, pollMs: 1 });
   // 非有限值 = 声明错误：返回 NaN 会让调用方 deadline 变 NaN、轮询永不退出（不终止的忙等）。
@@ -188,7 +191,24 @@ async function caseWaitTiming(): Promise<void> {
   if (!held || last?.call !== "waitFor" || timing?.timeout_ms !== 15_000 || timing?.poll_ms !== 200) {
     problems.push(`dry waitFor 缺省回执变了：held=${String(held)} call=${String(last?.call)} result=${JSON.stringify(timing)}`);
   }
-  console.log("D(waitTiming): 缺省/钳制边界逐值固定；NaN/Infinity/非数字串在共享面与 dry 面都是 config_error；dry 合法回执不变");
+  // 会话面 `wait_for` 的区间（0..600_000）与 ctx 面同一上界：600s 请求原样到达轮询参数，
+  // 回执不再与实际等待分叉（会话面的请求区间本批不动，这里只验对齐）。
+  const received: Array<{ timeoutMs?: number; pollMs?: number }> = [];
+  const spyCtx = {
+    waitFor: async (_sig: unknown, opts: { timeoutMs?: number; pollMs?: number }): Promise<boolean> => {
+      received.push(opts);
+      return true;
+    },
+  };
+  const sessionResp = await doWaitFor(spyCtx as never, () => { /* 会话日志不参与断言 */ },
+    { signal: { css_exists: "#x" }, timeoutMs: 600_000 });
+  if (received[0]?.timeoutMs !== 600_000) {
+    problems.push(`session wait_for: ctx.waitFor 收到 timeoutMs=${String(received[0]?.timeoutMs)}（期望 600000，须与 ctx 面上界一致）`);
+  }
+  if (sessionResp["timeout_ms"] !== 600_000) {
+    problems.push(`session wait_for: 回执 timeout_ms=${String(sessionResp["timeout_ms"])}（期望 600000）`);
+  }
+  console.log("D(waitTiming): 缺省/钳制边界逐值固定（1e9→600000）；NaN/Infinity/非数字串在共享面与 dry 面都是 config_error；dry 合法回执不变；会话 wait_for 的 600s 原样到达 ctx.waitFor");
 }
 
 async function main(): Promise<number> {

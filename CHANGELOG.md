@@ -72,6 +72,26 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
   `headful-display` 的就绪判据是 lock 里的 PID，socket 由 Xvfb 随后创建，高负载下两者之间有一个
   可观测的时间窗（实测偶发）。只放宽测试等待，不改产品行为。
 
+### Fixed — P0 加固（轮询参数 / 逐状态证据）
+
+- **`waitTiming` 非有限值 → 不终止忙轮询**：`ctx.waitFor`/`ctx.waitForTarget` 的真实面与 dry 面
+  共用 `waitTiming`，`Number("abc")`/`NaN`/`±Infinity` 会让它返回 `NaN`——调用方
+  `deadline = now + NaN`，`now >= deadline` 恒 false，`setTimeout(fn, NaN)` 又近似 0ms，一次
+  写错的 `timeoutMs` 就变成不终止的忙轮询（抢 CPU、挂死整轮驾驶）。现在非有限值抛结构化
+  `config_error`（不静默钳成缺省：静默只会把错误推迟到下一次现场）；`timeoutMs` 钳
+  [0, 600_000]、`pollMs` 钳 [1, timeoutMs]。影响面 = **4 个调用点**（`ctx-read.ts` 的
+  `ctx.waitFor`/`ctx.waitForTarget` + `ctx-dry.ts` 的同两份）。**未改会话面区间**
+  （`session-runtime-evidence` 的 `wait_for` 仍是 0..600_000），只把 ctx 面上限对齐到 600s
+  ——否则同一个 600s 请求会「回执说 600s、实际只等 30s」。
+- **walker 逐状态证据（`pilot-trace.jsonl` 的 `type:"state"`）**：此前一次 walk 只落至多一条
+  `drive` 行、交接行只在停时出现，事后答不出「走过哪些状态、每个状态返回了什么、花了多久」。
+  `walkTree` 增可选 `onState`（纯观察：不改出口/预算/路由，抛错被吞），pilot 落
+  `{type:"state", id, kind, outcome, result?, ms}`；每 run 上限 4096 行（超出停写，`pilot-end`
+  记 `state_trace_truncated:true`），每次 walk 由 walker 的 `maxStates`（缺省 32）结构性限住。
+  `state` 是诊断事实：不进会话 record（`recordRowFromPilotLine` 只认 `drive`）；`session-export`
+  的格式判别与 `readPilotTrace` 把 `state` 当证据行跳过——否则首行 `state` 会把 pilot 轨迹判成
+  会话格式、读面报未知行型，export 链随新行型坏。
+
 ## [Unreleased] — 页面内建污染修复（传输层加固 / 失败可见 / 会话就绪判档 / 桥透传）
 
 > 现象：真实设备页面在引导脚本末尾把 `window.Map` 换成只有 `put/get/keySet` 的 shim，Playwright

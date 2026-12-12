@@ -466,11 +466,12 @@ export function validateWaitForTargetArgs(hint: unknown, opts: { visible?: unkno
 }
 
 /**
- * 轮询窗口的硬上限（毫秒）：一次只读等待不该比一次导航的挂钟预算还长（导航上限见
- * `tuning.NAVIGATION_GOTO_TIMEOUT_MS`）。轮询是免费只读，但这里的窗口是**同步占住驱动
- * 轮**的时长——没有上限时作者写 10 分钟，整轮驾驶就等于挂死。
+ * 轮询窗口的硬上限（毫秒）：600s = 会话 `wait_for` 既有区间的上界（`session-runtime-evidence`
+ * 的 `doWaitFor` 接受 0..600_000）。它**不是**忙轮询保护——`NaN`/`±Infinity` 已由有限性
+ * 校验挡住、`pollMs ≥ 1` 保证不空转；这里只保证 ctx 面不比会话面更紧：同一个 600s 请求
+ * 收在两处会「回执说 600s、实际只等 30s」，而收窄会话区间是破坏性 API 变更。
  */
-const WAIT_TIMING_MAX_TIMEOUT_MS = 30_000;
+const WAIT_TIMEOUT_HARD_MAX = 600_000;
 
 /**
  * 把声明值归一成有限毫秒数：缺省走 `??`（null 与 undefined 同义），其余一律 `Number()`。
@@ -496,7 +497,7 @@ function finiteMs(raw: unknown, key: "timeoutMs" | "pollMs"): number {
  * 忙等。`pollMs` 同时钳到 `timeoutMs`：poll 比 timeout 长只会在 deadline 后空转一轮。
  */
 export function waitTiming(opts: { timeoutMs?: unknown; pollMs?: unknown }): { timeoutMs: number; pollMs: number } {
-  const timeoutMs = Math.max(0, Math.min(WAIT_TIMING_MAX_TIMEOUT_MS, finiteMs(opts.timeoutMs ?? 15_000, "timeoutMs")));
+  const timeoutMs = Math.max(0, Math.min(WAIT_TIMEOUT_HARD_MAX, finiteMs(opts.timeoutMs ?? 15_000, "timeoutMs")));
   // `Math.max(1, timeoutMs)` 让 timeout=0 时两档钳制的交集仍有确定值（当天花板低于地板，地板胜）。
   const pollMs = Math.min(Math.max(1, finiteMs(opts.pollMs ?? 200, "pollMs")), Math.max(1, timeoutMs));
   return { timeoutMs, pollMs };
