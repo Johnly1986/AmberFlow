@@ -8,8 +8,9 @@
  *   - 实例层：`app.mjs` 只挂参数，不参与树的结构。
  *
  * 三条不变量（违反即架构回归，不是风格问题）：
- *   ① **一次 walk = 一次动作尝试**：预算按**动作**计（`invoke` 落一次动作），不按状态计——
- *      状态再多也不通胀。调用方以 `shouldContinue` 兜住跨 walk 的预算边界。
+ *   ① **一次 walk 的动作次数由调用方预算计**（`maxSteps`，每次 `invoke` +1）：不按状态计——
+ *      状态再多也不通胀；纠正回环可在同一次 walk 里再 `invoke` 一次。观察/等待消耗独立的
+ *      墙钟预算轴（不占步）；状态数与两者都解耦。调用方以 `shouldContinue` 兜住跨 walk 的预算边界。
  *   ② **转移是数据**：应用声明 `状态 × 结果 → 下一状态`；加载期校验**每个已声明结果都有出边**
  *      且终点存在。新增路由 = 改数据，不改 walker。
  *   ③ **终态只两种**：动作叶（`invoke`，经调用方 gate 包裹）或交接叶（`handoff`，落停因闭集）。
@@ -39,7 +40,7 @@ export const TREE_RESULTS: Record<TreeStateKind, readonly string[]> = {
   handoff: [],
 };
 
-/** 一次 walk 的正常收尾（动作尝试完成，控制权交回调用方循环）。 */
+/** 一次 walk 的正常收尾（控制权交回调用方循环）。 */
 export const TREE_EXIT = "@exit";
 
 export interface TreeState {
@@ -144,7 +145,7 @@ function compile(tree: DecisionTree): Map<string, Map<string, string>> {
  * 动作只经应用层的 `invoke` 状态调既有唯一执行器（不存在第二个执行循环）。
  *
  * `opts.shouldContinue`：每状态求值前询问一次，返回 false 即收尾（把预算边界钉在调用方，
- * 让"一次 walk 一次动作"不因树变深而通胀）。`opts.maxStates` 是防未收敛的硬上限。
+ * 让"动作数由调用方预算计"不因树变深而通胀）。`opts.maxStates` 是防未收敛的硬上限。
  * `opts.onState` 是**纯观察**钩子：每次求值之后（含走到 stop/suspend 的那次）调用一次，
  * 抛错被吞——诊断证据不得改变出口、预算或路由。
  */

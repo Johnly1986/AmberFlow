@@ -186,7 +186,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       handoff: handoffOutcome,
     };
     const out = await walkTree(BROWSER_TREE, handlers, board, {
-      // 预算边界钉在调用方：一次 walk 一次动作尝试（状态再多也不通胀）。
+      // 预算边界钉在调用方：动作步由 maxSteps 计（每次 invoke +1），状态数不占步。
       shouldContinue: () => this.stepCount < this.maxSteps,
       onState: this.onState,
     });

@@ -1686,7 +1686,9 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 - `pilot-runtime.ts` 的 `driveOnce` 只保留**引擎强制的前置壳**（任务页守卫 → 导航信封）与
   一次 `walkTree` 调用；`executePicked` 拆成 `selectTool` / `resolveParam` / `invokeAction` /
   `verifyStep` 四个状态方法（逐字转写，行为不变）。`ruleRefOf` 移入应用层树模块。
-- 一次 walk = 一次动作尝试：`invoke` 才计预算，动作前拒绝（`rejected` / `denied`）不耗步。
+- 动作次数由 `maxSteps` 计（每次 `invoke` +1）：动作前拒绝（`rejected` / `denied`）不耗步；
+  纠正回环可在同一次 walk 内再 `invoke` 一次；观察/等待消耗独立的墙钟预算轴（不占步），
+  状态数与两者都解耦。
 
 ### 验证
 

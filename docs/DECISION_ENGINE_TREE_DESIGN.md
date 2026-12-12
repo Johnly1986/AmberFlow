@@ -29,7 +29,7 @@ Agent：查看结果，托底
 提取三条不变量（语义 = **有限状态机**）：
 
 1. **状态**：决策单元 = 状态。每个状态类有**自己的结果闭集**（引擎按 kind 定义、各不相同
-   ——select-tool 四个、resolve-param 两个）；例中的"有→下一步 / 弃权"是**分支的示例形态**，
+   ——select-tool 五个、resolve-param 两个）；例中的"有→下一步 / 弃权"是**分支的示例形态**，
    不是"每个状态必须可弃权"的普适契约。
 2. **转移**：结果驱动状态转移——`状态 × 结果 → 下一状态`，应用声明转移表
    （含纠正回环：verify-step 不达预期 → 退回 select-tool 重选）。
@@ -102,16 +102,20 @@ Agent：查看结果，托底
 黑板 = ctx（每状态求值的输入视图：goal / 池 / 账本 / 预算状态）
 ```
 
-**状态类型闭集（首批，与范式五状态一一对应）**——注意每类结果闭集互不相同，
+**状态类型闭集（与 `TREE_RESULTS` 逐 kind 一致）**——注意每类结果闭集互不相同，
 这就是状态机的**逐状态转移事件集**，不是统一的"满足 | 弃权"模板：
 
 | kind | 引擎定义结果闭集 | 现有实现（建树材料全在仓） |
 |---|---|---|
-| select-tool | `picked{ref,conf}` \| `below-floor` \| `abstain` \| `no-model` | 抽池 + 规则 + `criteriaView` + `provider.pick` |
-| resolve-param | `bound{value}` \| `needs-value` | slots/values 袋 + 两档匹配 |
-| invoke | `changed` \| `no-change` \| `failed{code}` | affordance 族 + `actOnce`（`gate` 包裹） |
-| verify-step | `as-expected` \| `retry{回环}` \| `inert{停因}` | 快照 diff + anti-repeat 计账 |
-| check-done | `held` \| `not-held` | `checkSignal`（引擎裁决调用点 × 方言算子） |
+| select-tool | `picked` \| `below-floor` \| `abstain` \| `no-model` \| `ambiguous` | 抽池 + 规则 + `criteriaView` + `provider.pick` |
+| resolve-param | `bound` \| `needs-value` | slots/values 袋 + 两档匹配 |
+| invoke | `changed` \| `no-change` \| `failed` \| `rejected` \| `denied` | affordance 族 + `actOnce`（`gate` 包裹） |
+| verify-step | `as-expected` \| `retry` \| `inert` | 快照 diff + anti-repeat 计账 |
+| handoff | **零结果**（只以 `{stop}` 出口） | 停因闭集由调用方裁决；树只声明"这里交出去" |
+
+结果 token 只是闭集字符串：选点/绑定的载荷（ref/conf、value、失败码）挂在黑板上，
+不改变 result 的身份。**完成裁决不在树里**——`checkSignal` 是驾驶轮的前置守卫
+（动作前判一次），不是可挂载状态；`handoff` 才是树的第五个状态。
 
 **应用声明（浏览器默认树）**——把 `driveOnce` 的隐式 if 链升格为显式单元图：
 
@@ -168,23 +172,38 @@ Agent：查看结果，托底
 ## 4. 落地（四步）
 
 > **Step A 已实施**（记录见 `CHANGELOG.md`）：`src/engine/decision-tree.ts` 是引擎层的状态契约与
-> walker；`src/app/pilot-tree.ts` 是应用层的浏览器树（5 状态 / 16 条边）；`pilot-runtime.ts` 的
+> walker；`src/app/pilot-tree.ts` 是应用层的浏览器树（5 状态 / 15 条边）；`pilot-runtime.ts` 的
 > `driveOnce` 只剩引擎强制前置壳 + 一次 `walkTree`，原 `executePicked` 成为四个状态实现。
 > 实施中确认的两条：**状态 id 与实现绑定由类型强制**（`Record<BrowserStateId, TreeHandler>`，
-> 少实现即编译错），**纠正回环 `verify --retry→ select` 已作为数据存在**（本批未发出该事件）。
+> 少实现即编译错），**纠正回环 `verify --retry→ select` 已作为数据存在**，并由 `pilot-verify`
+> 在本 leg 内至多真发一次。
 
 **Step A 接缝（可观测面零变化）**：`driveOnce` 的 if 链升格为显式状态机（默认浏览器树）；
 引擎 walker（决策面新模块，估 200–300 行）消费；`AppTypeProvider { 方言, 树 }` 在既有组合根
 `runExecution` 装配，加载期定死；树放应用层新文件（状态判定薄调冻结实现，估 300–400 行）。
 
 **表化易丢的四个隐性行为**（架构师研判，逐项必须有对应场景钉住）：
-① **预算单位**：钉死"一轮树循环 = 一次驾驶步"——若按态计费则一轮拆 5–6 态 ≈ 5× 通胀；
+① **预算单位**：动作次数由 `maxSteps` 计（每次 `invoke` +1），不按态计费——若按态计费则
+一轮拆 5–6 态 ≈ 5× 通胀；纠正回环可在同一次 walk 内再 `invoke` 一次。观察/等待消耗独立的
+墙钟预算轴（不占步）；状态数与两者都解耦；
 ② **跨步账本**：inert 计数、禁选集按 esig 随池换代、rehydrate 重扫仅一次、resume 零模型旁路
 ——全是数据流不进转移表，须显式入黑板（ctx）并逐项配场景；
 ③ **守卫次序**：信封守卫先于完成信号——由 walker 前置强制（降为普通态即被应用绕过）；
 ④ **阶梯池换代**：宽扫 64→128→256 在单次决策内换池——Step A 保留为 select-tool 的
 recover 结果**内部行为**（恢复阶梯不拆成显式状态：拆 4 态必重排 prompt 装配序撞逐字节冻结，
 且每档多耗一步预算与零变化自相矛盾；CLI 不做 DOM 宽扫暂无第二消费者，出现再迁）。
+
+> **select-tool 的第二种内部观察（观察等待）**：抽池时目标在 DOM 里但不可见（真实页面常在
+> 渲染后才出现）→ 有界等待再重抽（实现 = `src/app/pilot-observe.ts`）。与阶梯池换代并列保留为
+> select-tool 的内部行为，**不拆独立 kind**：它消耗的是**墙钟预算轴**（单次等待窗口 ≤7s，
+> 实际取 7s 与 run 级 14s 总预算的余量；每 leg 至多一次，改道清 leg 不清 run），产出的是
+> **证据事实**（`observe_wait` 的 trigger/waited_ms/polls/found/probe，进 `why_stuck.evidence`）
+> ——预算轴与证据都与 kind 的结果闭集正交：做成 kind 只会把预算账与证据塞进转移表，让状态数
+> 与预算互相污染；等出现第二个观察消费者（例如命令行树也要等不可见目标）再升格。
+> **触发判据**（双侧同时成立）：驾驶池内无目标命中 ∧ `ADMIT_SEL` 上存在目标相关的不可见元素
+> （`goalRelevant`；匹配用发起方原始 goal，不用含步史的驾驶问句——历史会被当成意图）。等待
+> 命中后重抽一次池，只有真引入新身份才重问一次模型；重问仍弃权 = 如实 `low_confidence`
+> （不新增停因码）。
 
 **场景先行**：golden + 31 场景 + parity 16 钉单步与停因分类**够用；跨步计数器覆盖不足——
 搬移前先补 2–4 条跨步场景，否则"平直通过"是必要非充分**。

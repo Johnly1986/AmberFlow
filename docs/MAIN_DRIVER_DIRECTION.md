@@ -270,12 +270,13 @@ effect{none | value-supplied | veto | attested | degraded}
 - 模型只能提名**已声明的 leg**（复用引擎既有 `done` question kind 的能力面——它今天只在 run 面
   接线，pilot 面需接；advisory）；不得提名 `final_signal`、不得发明完成条件。这是对
   「模型 done 票不进 pilot 面」的**窄修正**：进的是提名，不是裁决。
-- 预算仍按**动作**（一次 walk 一次动作）；leg 预算 = `min(leg.remaining, run.remaining)`；
+- 预算仍按**动作**（每次 `invoke` +1；纠正回环可在同一次 walk 内再 `invoke` 一次）；
+  leg 预算 = `min(leg.remaining, run.remaining)`；
   用尽走既有 `budget_exceeded` + 交接加 `leg_id`（加字段不加码）。
 - `on_stop: handoff | skip | abort`：`skip` 记一个洞——跳过**必选** leg 则整 run `verified:false`，
   跳过可选 leg 只记录；旅程都继续。失败作用域从「整趟」缩到「一段」。
-- **先发 `retry` 再谈 legs**：`verify --retry→ select` 现在是死数据；先让「本 leg 内换路」
-  真的发出一次（1/leg），把「连续 3 次 inert 才停」缩短。
+- **先发 `retry` 再谈 legs**：`verify --retry→ select` 已作为数据存在且本 leg 内至多真发一次
+  （1/leg），把「连续 3 次 inert 才停」缩短。
 
 > 环境类停因（`browser_dead` / `unreachable` / `config_error`）终止**不丢现场**：session 仍可
 > `act/observe`，丢的是旅程连续性。续跑 = 在 attach 会话上起新 drive（显式新 run），
