@@ -71,8 +71,8 @@ amber config set AMBERFLOW_DECISION_MIN_OPTIONS 2   # JevK5 才需要
 
 ## 4. 与实验/兼容 provider 的关系（仅 `--provider`）
 
-- 旧的 `--provider token-plan|bailian|jevk5` 与它们各自的**环境变量**仍然有效（各自有实测过的提示词/选项下限/
-  池外校验/闸门刻度），适合做 A/B 对照；它们不属于配置面（`amber config set` 不认），也不再从配置里选择，
+- 旧的 `--provider token-plan|bailian|jevk5` 与它们各自的**环境变量**仍然有效（各自有实测过的提示词/选项下限/闸门刻度；
+  闭集校验不在此列——由 SystemOne 客户端统一保证），适合做 A/B 对照；它们不属于配置面（`amber config set` 不认），也不再从配置里选择，
   只能命令行显式点名 + 环境变量。
 - 迁移对照：
 

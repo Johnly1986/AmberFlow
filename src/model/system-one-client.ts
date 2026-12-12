@@ -7,11 +7,17 @@
  * 一次前向、返回概率分布与置信度、**不生成文本**。模型加载、checkpoint 路由、shortlist 重问、
  * 温度标定、多语言权重——**全是服务侧的事**，本项目只做这一层适配。
  *
- * 所以这里只有**一份**线协议实现；服务之间的差异（认证、model 字段、选项下限、池外答案是否拒绝、
+ * 所以这里只有**一份**线协议实现；服务之间的差异（认证、model 字段、选项下限、
  * 提示词、错误指路串）全部走 `SystemOneProfile`。加一个 SystemOne 服务 = 给一份 profile，不写新适配器。
+ * 闭集校验不是差异：它由本客户端统一保证（见下方「闭集不变量」），profile 无权关闭。
  *
  * 抽象的判据是"同一份考卷"：不同 provider 的线协议映射产出同一份 choice 结果——
  * 重写到本客户端上时请求/响应映射**逐字段不变**，这保证"抽取"没有偷改行为。
+ *
+ * **闭集不变量（客户端单一出处）**：答复的 choice 只允许落在**本次 wire 的 `criteria` 键**里
+ * （+ 弃权哨兵）。池规模不是题面——criteriaView 的可行动裁剪/去重会把行从题面里删掉，模型
+ * 从未见过这些 ref；接受它等于让引擎执行一个模型没见过的元素。这条不变量对四个 profile
+ * （百炼 / token-plan / 统一服务 / JevK5）无条件生效，profile 无权豁免。
  */
 import type {
   ChoiceOutcome, ChoiceRequest, ClosedSetChoice, ClosedSetRequest, DecisionProvider, ProviderCapabilities,
@@ -71,8 +77,6 @@ export interface SystemOneProfile {
   extraBody(): Record<string, unknown>;
   /** choice 的选项下限；候选数不足则**不发请求**、直接"结构上没得选"（JevK5=2，百炼=1）。 */
   minOptions: number;
-  /** 池外答案（如 other）是否拒绝为 null（百炼 true；JevK5 信任服务端 false）。 */
-  validateChoiceInPool: boolean;
   /** 三段的提示词（各家措辞不同，会影响模型行为，故由 profile 提供、不在客户端硬编码）。 */
   choiceInstructions(goal: string): string;
   /**
@@ -149,9 +153,10 @@ function netErrorText(e: unknown): string {
 }
 
 /** 把一次 pick 请求组装成 SystemOne 的 choice 题；候选不足下限则返回 empty。
- *  async 只为 `stateBuilder` 读页面而存在；profile 不带 builder 时是纯同步形状 `{goal}`。 */
+ *  async 只为 `stateBuilder` 读页面而存在；profile 不带 builder 时是纯同步形状 `{goal}`。
+ *  `shown` = 本次 wire 的选项键（`criteria` 的键，含弃权哨兵）——**闭集校验的唯一依据**。 */
 async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
-  Promise<{ body: object; asked: string[] } | { empty: true; asked: number }> {
+  Promise<{ body: object; shown: string[] } | { empty: true; asked: number }> {
   const refs = (req.narrow ?? Object.keys(req.elems)).filter(
     (r) => !req.forbidden.has(r) && req.elems[r] !== undefined,
   );
@@ -178,6 +183,10 @@ async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
   // 模型在"这些都不行"时也只能给某个候选分概率（实测已达成页/死路上全线乱选）。
   // 追加一条保留行（不是池内元素）：答复映射回 abstained，引擎侧仍按"没拿到选择"处理。
   criteria[DECISION_ABSTAIN_REF] = DECISION_ABSTAIN_HINT;
+  // 题面在此最终确定（落事实/裁剪/去重/弃权行都在上面走完）：`shown` 就是模型实际看到的
+  // 选项键集合，闭集校验与 `state.decision.options` 都只认它。池 ref（`refs`）不是题面——
+  // 被 criteriaView 裁掉的行模型从未见过。
+  const shown = Object.keys(criteria);
   // 注记按 ref 落地，而 ref 是**位置键**（每次抽取重编号、且可能被聚合容器过滤掉）：指不到
   // 本次候选的注记一律不带上 wire——一行"已试 N 次"落在不存在的元素上只会被模型当成某行的证据。
   // `site_facts` 是页面级事实，不受位置键影响，原样保留。
@@ -191,8 +200,9 @@ async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
   }
   const state = p.stateBuilder ? await p.stateBuilder(req) : { goal: req.goal };
   // 决策元信息：让模型知道这一问有多少个**真实候选**（47 个选项与 3 个选项不是一个难度，
-  // 旧题面两者长得一样）。只报规模，不携带引擎内部状态；`<none>` 不计入。
-  state["decision"] = { options: refs.length };
+  // 池规模相同、题面行数不同时两者长得一样）。只报规模，不携带引擎内部状态；弃权行不是候选，
+  // 不计入。计数来自渲染后的 `shown`，不是池规模（被裁剪的行没有出现在题面上）。
+  state["decision"] = { options: shown.filter((r) => r !== DECISION_ABSTAIN_REF).length };
   // S5b：结构化状态摘要挂在 state 包内的可选键上（不并入正文、不改 questions、不发明协议字段）。
   // 只有 profile 声明 stateDigest 才会走到这里；执行器端已按能力过滤，双保险。
   if (req.state_digest !== undefined && p.stateDigest === true) {
@@ -205,7 +215,7 @@ async function buildChoiceBody(p: SystemOneProfile, req: ChoiceRequest):
     state["notes"] = wireNotes;
   }
   return {
-    asked: [...refs, DECISION_ABSTAIN_REF],
+    shown,
     body: {
       ...p.extraBody(),
       state,
@@ -283,16 +293,18 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
       if (!a) return {
         ref: null, score: 0, scoreKind: p.capabilities.score_kind,
         signals: { pTop1: null, pTop2: null, margin: null },
-        options: built.asked.length, passthrough: false, probs: {},
+        options: built.shown.length, passthrough: false, probs: {},
       };
       const probs = a.probabilities ?? {};
       const sorted = Object.values(probs).sort((x, y) => y - x);
-      // 显式弃权：模型按 instructions 回答 `none`（池外值，永远不会是一个合法 ref）。
-      // 与"答复在池外被判无效"区别开——后者是引擎侧的校验结果，前者是模型侧的判断。
+      // 显式弃权：模型按 instructions 回答 `none`（永远不是题面键，也不该被当成 ref）。
+      // 与"答复不在题面被判无效"区别开——后者是引擎侧的闭集校验结果，前者是模型侧的判断。
       const saidNone = typeof a.choice === "string"
         && (a.choice.trim().toLowerCase() === "none" || a.choice.trim() === DECISION_ABSTAIN_REF);
-      const chosen = !saidNone && a.choice
-        && (!p.validateChoiceInPool || built.asked.includes(a.choice)) ? a.choice : null;
+      // 闭集校验（本文件头部的单一出处）：只认本次 wire 的 `criteria` 键，池内但被裁剪掉的
+      // ref 一律判 null——否则引擎会执行一个模型从未见过的元素。
+      const shown = new Set(built.shown);
+      const chosen = !saidNone && typeof a.choice === "string" && shown.has(a.choice) ? a.choice : null;
       return {
         ref: chosen,
         // score 一律读 confidence（三家代码路径一致）；缺则退回 max(prob)。含义由 score_kind 声明。
@@ -303,7 +315,7 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
           pTop2: sorted[1] ?? null,
           margin: sorted.length >= 2 ? sorted[0]! - sorted[1]! : (sorted[0] ?? null),
         },
-        options: sorted.length || built.asked.length,
+        options: sorted.length || built.shown.length,
         passthrough: true,          // 客户端不问子集；收窄/shortlist 是服务侧的事
         probs,
         ...(saidNone ? { abstained: true } : {}),
@@ -323,8 +335,8 @@ export function systemOneClient(p: SystemOneProfile): DecisionProvider {
       if (!a) return null;
       const probs = a.probabilities ?? {};
       const sorted = Object.values(probs).sort((x, y) => y - x);
-      const ref = typeof a.choice === "string"
-        && (!p.validateChoiceInPool || refs.includes(a.choice)) ? a.choice : null;
+      // 与 pick 同一条闭集不变量：题面就是 `req.criteria`（这条通道不裁剪），题面外的名字不采纳。
+      const ref = typeof a.choice === "string" && refs.includes(a.choice) ? a.choice : null;
       return {
         ref,
         score: a.confidence ?? sorted[0] ?? 0,

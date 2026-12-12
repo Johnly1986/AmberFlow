@@ -19,6 +19,9 @@ interface Received {
   body: string;
 }
 
+/** 桩服务下一份答复的 choice（每个用例自己摆位；缺省 = 弃权）。 */
+let replyChoice = "<none>";
+
 const failures: string[] = [];
 function check(name: string, fn: () => void | Promise<void>): Promise<void> {
   return Promise.resolve()
@@ -45,7 +48,7 @@ async function startStub(): Promise<{ origin: string; seen: Received[]; close():
       res.setHeader("content-type", "application/json");
       // 服务端按"模型选了弃权"回答：客户端必须把它映射成 abstained（而不是一个 ref）。
       res.end(JSON.stringify({
-        answers: { act: { type: "choice", choice: "<none>", confidence: 0.9, probabilities: { "<none>": 0.9 } } },
+        answers: { act: { type: "choice", choice: replyChoice, confidence: 0.9, probabilities: { [replyChoice]: 0.9 } } },
       }));
     });
   });
@@ -71,7 +74,6 @@ function profileOf(origin: string, headers: () => Record<string, string>, auth: 
     resolveHeaders: headers,
     extraBody: () => ({}),
     minOptions: 1,
-    validateChoiceInPool: true,
     choiceInstructions: (goal) => `pick one for: ${goal}`,
     riskInstructions: (goal, action) => `risk of ${action} for ${goal}`,
     doneInstructions: (goal) => `is ${goal} done`,
@@ -114,6 +116,7 @@ async function main(): Promise<number> {
 
     // ④ 弃权槽位：criteria 带一条保留行，答复 `<none>` 映射成 abstained（不是池内 ref）。
     await check("弃权槽位：criteria 带保留行，<none> 映射为 abstained", async () => {
+      replyChoice = "<none>";
       const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
       const out = await client.pick({
         goal: "g", page: null as never,
@@ -142,6 +145,52 @@ async function main(): Promise<number> {
       assert.equal(notes["@e1"], "已试 1 次 · no_change", "a note that lands on a live ref is kept");
       assert.equal(notes["@e9"], undefined, "a note pointing at a missing ref is dropped (it would mislead the model)");
       assert.equal(notes["site_facts"], "page fact", "page-level facts are not positional keys");
+    });
+
+    // ⑤ 闭集 = 题面（criteria 键），不是池规模：可行动裁剪会从题面删行，模型从未见过那些 ref。
+    //    典型的 `span`/`div` 文本行留在池里、不进 criteria——接受它就等于让引擎去执行一个
+    //    模型没见过的元素（`ref` 在池里查得到，执行器照点）。
+    await check("闭集：池内有但题面没有的 ref 判 null；题面内 ref 照收；options = 题面行数", async () => {
+      const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
+      const elems = {
+        e0: { tag: "span", label: "一行正文" },     // 非可行动：keepActionableOnly 把它从题面删掉
+        e1: { tag: "button", label: "确认" },
+        e2: { tag: "button", label: "取消" },
+      };
+      const askPick = async (choice: string): Promise<{ ref: string | null | undefined; body: {
+        questions?: { act?: { criteria?: Record<string, string> } };
+        state?: { decision?: { options?: number } };
+      } }> => {
+        replyChoice = choice;
+        const out = await client.pick({
+          goal: "g", page: null as never, elems: elems as never,
+          forbidden: new Set(), notes: null, narrow: null, k: 8,
+        } as never);
+        return { ref: out.ref, body: JSON.parse(stub.seen.at(-1)!.body) };
+      };
+      const hidden = await askPick("e0");
+      const criteria = hidden.body.questions?.act?.criteria ?? {};
+      assert.equal(criteria.e0, undefined, "题面不含被裁剪的池内 ref（前提成立）");
+      assert.equal(criteria.e1 !== undefined && criteria.e2 !== undefined, true, "题面含可行动行");
+      assert.equal(hidden.ref, null, "池内有但题面没有的 ref 判 null（模型没见过的元素不执行）");
+      assert.equal(hidden.body.state?.decision?.options, 2, "decision.options = 题面行数（2），不是池规模（3）");
+      const legal = await askPick("e1");
+      assert.equal(legal.ref, "e1", "题面内的 ref 照收（正常路径不变）");
+      const outside = await askPick("not-a-ref");
+      assert.equal(outside.ref, null, "池外名字判 null");
+    });
+
+    // ⑥ 闭集窄问（askChoice）同一条纪律：题面外的名字不采纳。
+    await check("闭集窄问：askChoice 只收 criteria 里的名字", async () => {
+      const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
+      const askChoice = client.askChoice;
+      assert.ok(askChoice !== undefined, "SystemOne 客户端实现 askChoice");
+      replyChoice = "outside";
+      const bad = await askChoice({ goal: "g", instructions: "i", criteria: { c1: "一", c2: "二" } });
+      assert.equal(bad?.ref, null, "criteria 外的名字判 null");
+      replyChoice = "c2";
+      const ok = await askChoice({ goal: "g", instructions: "i", criteria: { c1: "一", c2: "二" } });
+      assert.equal(ok?.ref, "c2", "criteria 内的名字照收");
     });
 
     await check("坏 JSON 降级为不带头（不崩）", () => {
@@ -174,7 +223,8 @@ async function main(): Promise<number> {
     console.error(`verify-decision-headers: ${failures.length} 项未过`);
     return 1;
   }
-  console.log("verify-decision-headers: OK — 额外请求头按配置上路、与 Authorization 分离、坏配置降级不崩");
+  console.log("verify-decision-headers: OK — 额外请求头按配置上路、与 Authorization 分离、坏配置降级不崩；"
+    + "答复闭集只认题面键（池内题面外判 null、options = 题面行数、askChoice 同纪律）");
   return 0;
 }
 

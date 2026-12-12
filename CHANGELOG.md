@@ -43,6 +43,19 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 - `amber session --help` 协议行补 `explore`；`headful` 参数描述补回使用动机（站点对 headless
   隐藏内容 / 登录墙 / 受限视图时用有头窗口）。
 
+### Fixed — 决策闭集与题面规模
+
+- **闭集校验用错集合**：SystemOne 答复的 `choice` 原先按池 ref（`asked`）校验，而模型看到的
+  题面是 `criteriaView` 裁剪后的 `criteria` 键——池内被裁掉的 ref（非可行动/去重行）会被判
+  合法并交给执行器。现在只认本次 wire 的 `criteria` 键 + 弃权哨兵；`pick` 与闭集窄问
+  `askChoice` 同一条纪律，四个 profile（百炼 / token-plan / 统一服务 / JevK5）共用一处校验，
+  profile 不能再豁免（`SystemOneProfile.validateChoiceInPool` 移除）。本地 laya 适配器同步
+  按题面视图校验（`Object.hasOwn`，原型键不算命中），三值 `ref` 语义保持不变。
+- **`state.decision.options` 报池规模而非题面行数**：改用渲染后的 `criteria` 行数（不含
+  `<none>`），题面被裁剪时不再对模型虚报候选数。
+- `verify:decision-headers` 增补闭集与题面规模断言（池内题面外 → null、题面内照收、
+  `askChoice` 同纪律、`decision.options` = 题面行数）。
+
 ### 已知问题（非本批引入）
 
 - **`verify:walk-r1` 的 A4 是既有红（基线同红）**：`A4 运行期页面死亡仍应归 browser_dead（拿到

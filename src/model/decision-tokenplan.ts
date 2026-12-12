@@ -14,7 +14,7 @@
  *     pTop1/pTop2/margin 取分布，score_kind=calibrated_prob）；
  *   - **单候选可问**（1 项 OK；0 项才 400 `criteria` 非空）⇒ `minOptions=1`；
  *   - noul 问句（风险/完成票）返回 `{type:"noul",noul:0.07}`；
- *   - 池外答案与百炼同族：`validateChoiceInPool=true`（不拿池外 ref 去点元素）；
+ *   - 题面外的答案与百炼同族：一律判 null（不拿模型没见过的 ref 去点元素）；
  *   - 错误带机器可读 code：401 `invalid_api_key` / 404 `model_not_found` / 400 `InvalidParameter`。
  *
  * 凭据纪律：`Authorization: Bearer $TOKEN_PLAN_API_KEY`（回退 `DASHSCOPE_API_KEY`）——
@@ -93,7 +93,6 @@ export function tokenPlanProvider(opts: TokenPlanOptions = {}): DecisionProvider
     },
     extraBody: () => ({ model }),
     minOptions: 1,
-    validateChoiceInPool: true,
     // 问法与百炼同族（同一 decision-model-preview 后端；措辞唯一出处 = src/prompts/model-prompts.ts）。
     choiceInstructions,
     // **带上文**：choice 的 state 从 `{goal}` 扩为 `goal+url+title+main_text`，

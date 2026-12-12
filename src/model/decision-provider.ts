@@ -433,8 +433,15 @@ export function layaProvider(opts: {
       // 传入 criteria 的键，所以 `none` 必然是模型"跳出选项集"的显式表态。
       const abstain: Pick<ChoiceOutcome, "abstained"> =
         typeof a.choice === "string" && a.choice.trim().toLowerCase() === "none" ? { abstained: true } : {};
-      const refOf = (): string | null | undefined =>
-        abstain.abstained === true ? null : (a.choice as string | null | undefined);
+      // 闭集校验与 systemOneClient 同一条纪律：只接受本次题面（`criteria` / narrow 视图）的键。
+      // 用 `Object.hasOwn` 而不是 `in`——后者会把 `constructor` 这类原型键判成命中。
+      // 三值语义保留（见 contract）：没带 `choice` 字段 = `undefined`（答了但没给可用元素），
+      // 题面外的名字 = `null`（引擎侧判无效），弃权 = `null` + `abstained`。
+      const refOf = (): string | null | undefined => {
+        if (abstain.abstained === true) return null;
+        if (a.choice === undefined) return undefined;
+        return typeof a.choice === "string" && Object.hasOwn(view, a.choice) ? a.choice : null;
+      };
       // 证据截断记账只做透传：运行时（laya-onnx）没裁过证据就不出现该键，
       // 其他 provider 不填 ⇒ outcome 形状与既有消费点不变。
       const evidence: Pick<ChoiceOutcome, "evidence_truncated"> =
@@ -461,8 +468,9 @@ export function layaProvider(opts: {
       if (a === undefined) return null;
       const probs = a.probabilities ?? {};
       const sorted = Object.values(probs).sort((x, y) => y - x);
-      // 闭集校验是**实现方**的责任（与 systemOneClient 同一条纪律）：池外名字不采纳。
-      const ref = typeof a.choice === "string" && a.choice in req.criteria ? a.choice : null;
+      // 闭集校验是**实现方**的责任（与 systemOneClient 同一条纪律）：题面外的名字不采纳。
+      // `Object.hasOwn` 而非 `in`：原型键（constructor/toString…）不是题面选项。
+      const ref = typeof a.choice === "string" && Object.hasOwn(req.criteria, a.choice) ? a.choice : null;
       return { ref, score: a.confidence ?? sorted[0] ?? 0, scoreKind: caps.score_kind, probs };
     },
 

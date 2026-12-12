@@ -10,7 +10,7 @@
  *   - 每个请求带 `model: decision-model-preview`；
  *   - 端点是 workspace 作用域的（BAILIAN_ENDPOINT 全 URL，或 BAILIAN_WORKSPACE_ID + 可选 BAILIAN_REGION）；
  *   - choice 支持 1–255 项（minOptions=1，单候选也问）；
- *   - 池外答案（如 other）拒绝为 null（validateChoiceInPool=true）；
+ *   - 题面外的答案（如 other）拒绝为 null（闭集校验在客户端统一做，见 system-one-client.ts）；
  *   - confidence 是独立标定值（≠max(prob)）→ score=confidence，pTop1/pTop2/margin 从 probabilities 取，
  *     score_kind=calibrated_prob（跨 provider 比这些数无意义）。
  * 注册不需要 key/端点（doctor 能列出）；真调用缺了才报错指路，绝不静默退回 laya。
@@ -80,7 +80,6 @@ export function bailianProvider(opts: BailianOptions = {}): DecisionProvider {
     },
     extraBody: () => ({ model }),
     minOptions: 1,
-    validateChoiceInPool: true,
     choiceInstructions,
     riskInstructions: () => RISK_INSTRUCTIONS_SHORT,
     doneInstructions: doneInstructionsShort,

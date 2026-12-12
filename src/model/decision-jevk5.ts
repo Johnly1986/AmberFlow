@@ -8,7 +8,7 @@
  * profile 吸收的 JevK5 特有差异（与百炼不同处，按实测约束固定）：
  *   - 无认证、body 不带 `model` 字段；
  *   - choice 要求**至少两个选项**（`server.py:normalized` 会 400）⇒ minOptions=2，单候选不发请求；
- *   - 信任服务端返回的 choice（validateChoiceInPool=false）；
+ *   - 返回的 choice 必须落在本次题面的选项键里（闭集校验在客户端统一做，服务端身份不豁免）；
  *   - `confidence` 就是 `max(probs)`（`jevk5/prompt.py:answer`）——score 读 confidence，
  *     pTop1/pTop2/margin 从 probabilities 取；score_kind=calibrated_prob。
  *
@@ -48,7 +48,6 @@ export function jevk5Provider(opts: JevK5Options = {}): DecisionProvider {
     // JevK5 本地服务无认证。
     extraBody: () => ({}),
     minOptions: 2,               // choice 要 ≥2 个选项，否则服务端 400
-    validateChoiceInPool: false, // 信任服务端返回的 choice
     choiceInstructions,
     riskInstructions: riskInstructionsJevk5,
     doneInstructions: doneInstructionsLong,
