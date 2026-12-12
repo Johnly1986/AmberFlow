@@ -620,13 +620,6 @@ export { drivingGoalText };
 export { unblockHintsFor } from "./pilot-unblock.ts";
 export type { PilotUnblockContext } from "./pilot-unblock.ts";
 
-/** 退出码：0 = final_signal_held 或干净收尾 / 1 = browser_dead / 3 = 被挡住（停因待兜底）。 */
-export function pilotExitCode(stop: PilotStopCode): number {
-  if (stop === "final_signal_held") return 0;
-  if (stop === "browser_dead") return 1;
-  return 3;
-}
-
 /** 形状判断（契约叶子不引入运行期 helper 模块，见文件头注释）。 */
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);

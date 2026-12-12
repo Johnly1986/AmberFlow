@@ -8,19 +8,16 @@
  *   - `modelVoteLegacy`（对照臂）：逐字节阶梯实现——只用于 S1 双臂等价度量，
  *     不接执行路径。
  *
- * floor 闸门（`gateOf`/`passesFloor`）唯一出处已上收到引擎（`decision-ask.ts`），本模块只
- * re-export 供既有 import 面继续使用（不保留第二份判据）。
+ * floor 闸门（`passesFloor`）唯一出处 = 引擎 `decision-ask.ts`，本模块不保留第二份判据。
  */
 import { esig, WIDE_QUOTAS } from "../engine/extraction.ts";
 import { PilotLedger } from "./pilot-ledger.ts";
 import { WIDER_ELEMENTS } from "../engine/executor-pure.ts";
-import { gateOf, passesFloor } from "../engine/decision-ask.ts";
+import { passesFloor } from "../engine/decision-ask.ts";
 import type { AnyPage, BrowserMiddleware } from "../engine/executor.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
 import type { PickProposal } from "../engine/executor-types.ts";
 import type { PilotAskAdapter } from "./pilot-ask-adapter.ts";
-
-export { gateOf, passesFloor };
 
 /** 宽扫视图（执行期 4d 同款参数）：settle 后按 WIDER_ELEMENTS/WIDE_QUOTAS 重抽；失败如实 null。 */
 export async function widePool(

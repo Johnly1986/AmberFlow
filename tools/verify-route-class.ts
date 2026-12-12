@@ -24,7 +24,6 @@ import {
 } from "../src/app/pilot-route.ts";
 import { pageWallBlocked, ruleEligibleRefs, ruleRefOf } from "../src/app/pilot-tree.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
-import { arrivalSuspected } from "../src/app/pilot-arrival.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, PILOT_DEFAULT_EFFECTIVE_POLICY } from "../src/app/pilot-policy.ts";
 import { expectArrivalProblem, PILOT_STOP_REASONS, validatePilotOptions } from "../src/app/pilot-contract.ts";
 import type { Elem, ElemPool } from "../src/engine/elem-model.ts";
@@ -159,17 +158,6 @@ check("D3 声明形状：必须带路径段，不得带 query/fragment", "D", ()
   assert.equal(expectArrivalProblem(undefined), null);
   assert.equal(validatePilotOptions({ url: "https://a.example/", goal: "g", expectArrival: "maps" } as never) !== null, true);
   assert.equal(validatePilotOptions({ url: "https://a.example/", goal: "g", expectArrival: "/maps" } as never), null);
-});
-
-check("D4 到达启发式：query 里的目标词不算'还有活可干'", "D", () => {
-  // 空标签行：目标词只出现在 href 的 query 里（`continue=…/maps`）⇒ 不得算"还有活可干"。
-  // （带文案的行不能用来断言：启发式里还有 2 字符 bigram 兜底，任意英文行都可能沾到词边。）
-  const p = pool({
-    "w-back": el("a", "", "/x", "https://example.com/x?continue=https://www.google.com/maps"),
-  });
-  assert.equal(arrivalSuspected(p, GOAL, "https://www.google.com/maps", ""), true);
-  const live = pool({ "w-res": el("a", "Restaurants", "/maps/search/restaurants") });
-  assert.equal(arrivalSuspected(live, "List restaurants and their first review", "https://www.google.com/maps", ""), false);
 });
 
 /* ---------------------------------------------------------------- E 授权面 */

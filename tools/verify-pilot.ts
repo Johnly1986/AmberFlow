@@ -27,7 +27,6 @@ import path from "node:path";
 import { PilotRuntime, type PilotSink } from "../src/app/pilot-runtime.ts";
 import { resumeActionsFor } from "../src/app/pilot-handoff.ts";
 import { hintMatch } from "../src/engine/rules.ts";
-import { arrivalSuspected } from "../src/app/pilot-arrival.ts";
 import { abstainReasonOf as abstainReasonName } from "../src/app/pilot-attribution.ts";
 import { projectPilotIntent } from "../src/app/pilot-intent.ts";
 import {
@@ -1140,22 +1139,8 @@ async function scenarioContinueGuards(origin: string): Promise<void> {
 }
 
 
-/** §3.2②d 达成态门：URL/标题命中目标词且可行动行都不相关 = 疑似已达成，交接而不判完成。 */
-async function scenarioArrivalGate(_origin: string): Promise<void> {
-  const rows = {
-    e1: { tag: "button", label: "取消" }, e2: { tag: "a", label: "返回" },
-  } as unknown as import("../src/engine/elem-model.ts").ElemPool;
-  assert.equal(arrivalSuspected(rows, "预订酒店", "", "酒店预订"), true,
-    "标题命中目标词 + 可行动行都不相关 = 疑似达成");
-  assert.equal(arrivalSuspected(rows, "hotel booking", "https://x.example/hotel/123", ""), true,
-    "URL 命中目标词 = 疑似达成");
-  assert.equal(arrivalSuspected(rows, "预订酒店", "https://x.example/other", "别的页面"), false,
-    "URL/标题都没命中 = 不是达成态");
-  const related = { e1: { tag: "button", label: "预订酒店" } } as unknown as typeof rows;
-  assert.equal(arrivalSuspected(related, "预订酒店", "https://x.example/hotel", ""), false,
-    "可行动行与目标相关 = 还有活可干，不拦");
-  assert.equal(arrivalSuspected({} as typeof rows, "预订酒店", "https://x.example/hotel", ""), false,
-    "没有可行动行 = 走 no-valid-target，不冒充达成");
+/** §3.2②d 到站停因归因：声明式到站的停因仍归 `low_confidence`，弃权原因用专属值（不判完成）。 */
+async function scenarioArrivalAttribution(_origin: string): Promise<void> {
   assert.equal(abstainReasonName({
     stop: "low_confidence", observation: undefined, modelAbstained: false,
     hasPrecondition: false, arrivalSuspected: true,
@@ -3429,7 +3414,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["budget_exceeded 终态保停因", scenarioBudget],
   ["continue 接上同一驾驶段（预算段可续）", scenarioBudgetContinue],
   ["continue 守卫（越界拒绝/上限）", scenarioContinueGuards],
-  ["达成态门（URL 命中且无可行动相关行 → 交接）", scenarioArrivalGate],
+  ["到站停因归因（声明式到站 → abstain_reason:arrival-suspected）", scenarioArrivalAttribution],
   ["路线准入：跨源登录链接不被规则档点（0 点）", scenarioRouteCrossOrigin],
   ["路线准入：同页同站目标仍被规则档命中", scenarioRouteSameSiteKept],
   ["账号墙：页面级守卫 0 步 0 票停（未授权）", scenarioWallPageStop],
