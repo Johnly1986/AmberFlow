@@ -1091,7 +1091,7 @@ lane 直接驱动）。交互式常驻驾驶（跨调用同现场、逐交接喂
 | `final_signal` | 可选 | `null` = 无完成信号声明（本 run 的结束态**未被验证**）；有声明 = 有界摘要。结束态真值仍只认 `stop_code:"final_signal_held"`（引擎 `checkSignal`）或调用方信号声明 |
 | `policy_refused` | 可选，仅策略拒绝过危险动作 | `{key,requested,effective:"denied"}`：`key` = 命中的 `DESTRUCTIVE_PATTERNS` 词面，`requested` = `op target`（≤200），可与会话 record/pilot trace 里 `action.code:"risk_declined"` 的 drive 行 join。停因仍是 `stuck_inert`，不新增码 |
 | `precondition_named` | 可选，仅引擎可命名的前置条件 | `{name,evidence}`：`name` 闭集 `all-forbidden`（池里候选全被排除）/`modal-blocking`（动作前闸门读到遮挡）。**一旦命名，顶层就不再输出 `low_confidence_kind`，也不输出 `abstain_reason`**（precondition 与后两者互斥）；停因码不变，`evidence` 有界 |
-| `abstain_reason` | 可选，仅放弃继续驾驶时 | 闭集 `no-valid-target`（池空/模型显式弃权）/`blocking-precondition`（保留给未命名的阻塞前置条件）/`needs-human-value`（`needs_value`）/`arrival-suspected`（达成态门：URL/标题命中目标词、可行动行却都不相关——疑似已达成或无事可做，**不判完成**；用 `continue`/`resume{...}` 继续或 `abort`）。与 `precondition_named` 互斥；**可与 `low_confidence_kind` 并存**（后者说池/模型处境，前者说引擎为何不再前进）。由引擎按池计数/排除集/缺值事实归类，不是模型自由文本 |
+| `abstain_reason` | 可选，仅放弃继续驾驶时 | 闭集 `no-valid-target`（池空/模型显式弃权）/`blocking-precondition`（保留给未命名的阻塞前置条件）/`needs-human-value`（`needs_value`）/`arrival-suspected`（声明式到站：`expect_arrival` 的 host+path 命中，**不判完成**；用 `continue`/`resume{...}` 继续或 `abort`）。与 `precondition_named` 互斥；**可与 `low_confidence_kind` 并存**（后者说池/模型处境，前者说引擎为何不再前进）。由引擎按池计数/排除集/缺值事实归类，不是模型自由文本 |
 | `unblock_actions` | 可选，≤3 | `[{cmd,args}]`：`what_would_unblock` 字符串的 additive 结构化面。`needs_value` 先给 `{cmd:"resume",args:{value:"<键名>"}}`（值位置只放键名占位，引擎不发明值；**这是占位，不可直接转发**——原样发回会被 `config_error` 拒绝） |
 | `signal_source` | 可选，仅交接时已预声明 `final_signal` | `predeclared`：本 run 有预声明完成信号（是否成立仍看 `stop_code`）。Agent 现场 `finish{signal}` 的来源只在 `pilot_end.proof`，不在交接块（未验证的声明不透传） |
 

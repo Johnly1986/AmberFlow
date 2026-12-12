@@ -1,4 +1,4 @@
-﻿/**
+/**
  * run 面选择段的**对照臂编排**（旧序列；与 `decision-pick-unified.ts` 共享 helper 单源）。
  * 默认路径已切统一入口；本文件只经 `AMBERFLOW_DECISION_LADDER=phase` 作 A/B 对照。
  *

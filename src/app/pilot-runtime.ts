@@ -216,7 +216,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     // 规则档的准入过滤、模型票的否决都读它，不各写一套词面。
     const classes = classifyPool(elems, b.urlNow);
     // 声明式到站（`expect_arrival`）：墙已判过，这里只比 URL 的 host+path（标题不参与）。
-    // 停因仍是 low_confidence + arrival_suspected——到站不等于完成，完成只认信号。
+    // 停因仍是 low_confidence，弃权原因 `abstain_reason:"arrival-suspected"`——到站不等于完成，完成只认信号。
     if (this.expectArrival !== null && expectArrivalHit(b.urlNow, this.expectArrival)) {
       this.arrivalSuspected = true; b.stopCode = "low_confidence";
       return { result: "below-floor" };

@@ -538,7 +538,7 @@ export interface PilotOptions {
   expectUrl?: string | null;
   /**
    * 到站锚点（声明式；缺省 null = 不判）：URL 的 **host+path** 命中它即视为已到达，
-   * 停在 `low_confidence` + `arrival_suspected`（**不判完成**，完成仍只认信号）。
+   * 停在 `low_confidence` 停因、`abstain_reason:"arrival-suspected"`（**不判完成**，完成仍只认信号）。
    *
    * 为什么必须是声明：rich 页面（如 /maps）的自身 chrome 永远含目标词，
    * "无可行动相关行"这类推断判据永不成立；而只按 URL 推断会把"任务已完成却继续走"

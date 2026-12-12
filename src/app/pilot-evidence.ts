@@ -347,7 +347,7 @@ export function whyStuckSummary(a: {
   routeKind?: "account-wall" | "off-site" | "on-route" | "unknown" | null;
   /** 动作前否决（页面没离开任务域）——方向是"给授权/换目标"，绝不说"回任务页"。 */
   blockedBefore?: boolean;
-  /** 到站停（声明锚点或启发式）：方向是"完成信号"，不是"调题面/查抽取"。 */
+  /** 到站停（声明锚点）：方向是"完成信号"，不是"调题面/查抽取"。 */
   arrivalSuspected?: boolean;
   /**
    * 模型**显式弃权**（`model_abstain` 事实，或概率头 argmax 落在保留弃权槽）：方向不再是

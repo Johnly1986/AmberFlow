@@ -1298,7 +1298,7 @@ export function apply(ctx: Context, config: Config): void {
       expect_arrival: {
         type: 'string',
         description: 'drive: declarative arrival (host+path only, e.g. "/maps"); a hit stops with low_confidence + '
-          + 'arrival_suspected (no model call) — arrival is not completion: declare final_signal to finish.',
+          + 'abstain_reason:"arrival-suspected" (no model call) — arrival is not completion: declare final_signal to finish.',
       },
       driver: {
         type: 'string', enum: BRIDGE_DRIVE_DRIVERS,

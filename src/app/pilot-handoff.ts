@@ -36,7 +36,7 @@ export interface HandoffContext {
   ledger: PilotLedger;
   gate: EnvelopeStop | null;
   modelAbstain: { pool_size: number; asks: number } | null;
-  /** 达成态门命中（URL/标题命中目标词且无可行动相关行）：只影响弃权原因归因，不判完成。 */
+  /** 声明式到站命中（`expect_arrival` 的 host+path 命中）：只影响弃权原因归因，不判完成。 */
   arrivalSuspected?: boolean;
   /** 低置信时模型投票信号（交接面据此产 top-k；无信号 = null，交接形状不变）。 */
   signal?: PickProposal | null;
