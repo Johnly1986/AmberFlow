@@ -67,8 +67,8 @@ import { evaluateIntent } from "./pilot-intent.ts";
 import { PilotTraceWriter } from "./pilot-trace-writer.ts";
 import {
   PILOT_ATTEST_TTL_MS, PILOT_AWAIT_ATTEST, PILOT_AWAIT_CONSULT, PILOT_AWAIT_PICK,
-  PILOT_DEFAULT_SUPERVISION, drivingGoalText, pilotExitCode,
-  type PilotEffectivePolicy, type PilotHandoff, type PilotConsultKind, type PilotRecordLine, type PilotStopCode,
+  PILOT_DEFAULT_SUPERVISION, drivingGoalText,
+  type PilotHandoff, type PilotConsultKind, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { degradedOf } from "./pilot-degraded.ts";
 import { waiverFor } from "./pilot-policy.ts";
@@ -84,15 +84,6 @@ const MAX_LABEL = 40;
  *  拿它当动作目标会在长标签上精确匹配落空——跨 frame/AX 长标签元素尤其常见。 */
 const MAX_HINT = 200;
 export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarget {
-  respond(obj: Record<string, unknown>): void {
-    this.sink.respond(obj);
-  }
-  valueNeedKey(): string | null {
-    return this.valueNeed === null ? null : this.valueNeed.key;
-  }
-  policyOf(): PilotEffectivePolicy | null {
-    return this.effectivePolicy;
-  }
   /** 驾驶面 middleware（惰性建）。公开是给证据/校验面读同一份实例，不是给状态改它。 */
   mw(): BrowserMiddleware {
     if (this.mwHolder === null) {
@@ -782,13 +773,6 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     // 宿主拥有浏览器（attach seam）：pilot 的收尾不得关掉宿主仍在用的会话。
     if (this.opts.ownsSession === false) return;
     try { await this.session?.close(); } catch { /* 幂等收尾 */ }
-  }
-  /** 驾驶是否已被 finish/abort 终结。 */
-  get done(): boolean { return this.finished; }
-  get stoppedAt(): PilotStopCode | null { return this.stopCode; }
-  get exitCode(): number {
-    if (this.stopCode !== null) return pilotExitCode(this.stopCode);
-    return 3;
   }
 }
 /** 选项面校验的单一实现在契约模块（本文件只 re-export，公开面不变）。 */

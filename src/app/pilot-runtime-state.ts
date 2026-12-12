@@ -14,7 +14,7 @@ import { amberflowHome } from "../support/amberflow-home.ts";
 import { DEFAULT_CONF_FLOOR } from "../support/config-schema.ts";
 import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
 import { mergePolicy, pilotPolicyProblem } from "./pilot-policy.ts";
-import { expectArrivalProblem, PILOT_DEFAULT_MAX_STEPS, type PilotConsult, type PilotConsultKind, type PilotDegraded, type PilotHandoff, type PilotOptions , type PilotProof, type PilotRecordLine, type PilotStopCode, type PilotStopReason } from "./pilot-contract.ts";
+import { expectArrivalProblem, PILOT_DEFAULT_MAX_STEPS, pilotExitCode, type PilotConsult, type PilotConsultKind, type PilotDegraded, type PilotEffectivePolicy, type PilotHandoff, type PilotOptions , type PilotProof, type PilotRecordLine, type PilotStopCode, type PilotStopReason } from "./pilot-contract.ts";
 import type { PilotConsultTarget } from "./intervention-adapter.ts";
 import type { RescueRequest } from "../support/intervention-contract.ts";
 import type { ShadowRecorder } from "./intervention-shadow.ts";
@@ -130,6 +130,22 @@ export abstract class PilotRuntimeState {
   finished = false; stopCode: PilotStopCode | null = null;
   proof: PilotProof = "none";
   degraded: PilotDegraded | null = null;
+  respond(obj: Record<string, unknown>): void {
+    this.sink.respond(obj);
+  }
+  valueNeedKey(): string | null {
+    return this.valueNeed === null ? null : this.valueNeed.key;
+  }
+  policyOf(): PilotEffectivePolicy | null {
+    return this.effectivePolicy;
+  }
+  /** 驾驶是否已被 finish/abort 终结。 */
+  get done(): boolean { return this.finished; }
+  get stoppedAt(): PilotStopCode | null { return this.stopCode; }
+  get exitCode(): number {
+    if (this.stopCode !== null) return pilotExitCode(this.stopCode);
+    return 3;
+  }
   /** 决策面中间件的是惰性构造的，初始化顺序由子类掌握；这里只要形状。 */
   abstract mw(): BrowserMiddleware;
   constructor(
