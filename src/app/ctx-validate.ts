@@ -465,12 +465,41 @@ export function validateWaitForTargetArgs(hint: unknown, opts: { visible?: unkno
   }
 }
 
-/** `ctx.waitFor` / `ctx.waitForTarget` 共用的轮询参数缺省（至少查一次；最后一次 sleep 裁到 deadline）。 */
+/**
+ * 轮询窗口的硬上限（毫秒）：一次只读等待不该比一次导航的挂钟预算还长（导航上限见
+ * `tuning.NAVIGATION_GOTO_TIMEOUT_MS`）。轮询是免费只读，但这里的窗口是**同步占住驱动
+ * 轮**的时长——没有上限时作者写 10 分钟，整轮驾驶就等于挂死。
+ */
+const WAIT_TIMING_MAX_TIMEOUT_MS = 30_000;
+
+/**
+ * 把声明值归一成有限毫秒数：缺省走 `??`（null 与 undefined 同义），其余一律 `Number()`。
+ * 非有限值（`NaN`/`±Infinity`/非数字字符串）是调用方的声明错误——抛结构化错而不是静默
+ * 钳成缺省：静默会让写错的脚本看起来"等够了"。
+ */
+function finiteMs(raw: unknown, key: "timeoutMs" | "pollMs"): number {
+  // `Number(symbol)` 抛 TypeError：先在归一前挡掉，保证本函数只掷结构化错。
+  const n = typeof raw === "symbol" ? Number.NaN : Number(raw);
+  if (!Number.isFinite(n)) {
+    const shown = typeof raw === "string" ? JSON.stringify(raw) : String(raw);
+    throw new StopError("config_error",
+      `ctx.waitFor / ctx.waitForTarget: ${key} must be a finite number of milliseconds (got ${shown})`);
+  }
+  return n;
+}
+
+/**
+ * `ctx.waitFor` / `ctx.waitForTarget` 共用的轮询参数缺省（至少查一次；最后一次 sleep 裁到 deadline）。
+ *
+ * 返回值必须**恒为有限、非负**：调用方算 `deadline = now + timeoutMs`，一旦它是 `NaN`，
+ * `now >= deadline` 恒为 false（`setTimeout(fn, NaN)` 还会近似 0ms），轮询就变成不终止的
+ * 忙等。`pollMs` 同时钳到 `timeoutMs`：poll 比 timeout 长只会在 deadline 后空转一轮。
+ */
 export function waitTiming(opts: { timeoutMs?: unknown; pollMs?: unknown }): { timeoutMs: number; pollMs: number } {
-  return {
-    timeoutMs: Math.max(0, Number(opts.timeoutMs ?? 15_000)),
-    pollMs: Math.max(1, Number(opts.pollMs ?? 200)),
-  };
+  const timeoutMs = Math.max(0, Math.min(WAIT_TIMING_MAX_TIMEOUT_MS, finiteMs(opts.timeoutMs ?? 15_000, "timeoutMs")));
+  // `Math.max(1, timeoutMs)` 让 timeout=0 时两档钳制的交集仍有确定值（当天花板低于地板，地板胜）。
+  const pollMs = Math.min(Math.max(1, finiteMs(opts.pollMs ?? 200, "pollMs")), Math.max(1, timeoutMs));
+  return { timeoutMs, pollMs };
 }
 
 /**

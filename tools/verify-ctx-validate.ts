@@ -1,12 +1,14 @@
 /**
- * verify-ctx-validate —— `ctx.extract` 内联 `maxItems` 校验的验收 lane（纯离线，非门禁）。
+ * verify-ctx-validate —— `ctx` 原语入参校验的验收 lane（纯离线，非门禁）。
  *
  * `validateExtractOptions` 是真实/dry/replay 共用的原语参数入口：inline spec 的 `maxItems`
  * 必须是整数 1..500（NaN/负数/小数/超界都是结构化 `config_error`，绝不静默 clamp/取整）。
- * 本 lane 三层断言：
+ * `waitTiming` 是 `ctx.waitFor`/`ctx.waitForTarget` 真实面与 dry 面共用的轮询参数入口：
+ * 两个返回值必须恒有限非负（`NaN` 会让 `deadline` 变 `NaN`、轮询永不退出）。本 lane 四层断言：
  *   - 共享校验器直测：非法值抛 `config_error`，合法值与 named form、第二参 offset 行为不变；
- *   - dry ctx 面：`createDryCtx` 的 `ctx.extract` 同样在 check 期红（不是只拦真实面）；
- *   - `apps check` 同源路径：临时 app 脚本经 `loadScriptApp` + `dryRunFlow`，problems 点名 maxItems。
+ *   - dry ctx 面：`createDryCtx` 的 `ctx.extract` / `ctx.waitFor` 同样在 check 期红（不是只拦真实面）；
+ *   - `apps check` 同源路径：临时 app 脚本经 `loadScriptApp` + `dryRunFlow`，problems 点名 maxItems；
+ *   - 轮询参数：缺省/钳制边界与合法输入的返回值逐值固定，非有限值在共享面与 dry 面都是 `config_error`。
  *
  * 用法：node --experimental-strip-types tools/verify-ctx-validate.ts
  * 退出码：0 绿 / 1 红。
@@ -17,7 +19,7 @@ import path from "node:path";
 import { createDryCtx } from "../src/app/ctx-dry.ts";
 import { newTrace } from "../src/app/trace.ts";
 import { StopError } from "../src/app/ctx-types.ts";
-import { validateExtractOptions } from "../src/app/ctx-validate.ts";
+import { validateExtractOptions, waitTiming } from "../src/app/ctx-validate.ts";
 import { dryRunFlow, loadScriptApp } from "../src/app/app-script.ts";
 
 const problems: string[] = [];
@@ -38,8 +40,34 @@ function expectConfigError(fn: () => unknown, label: string): string {
   return "";
 }
 
+/** 异步面（dry ctx 的 waitFor/waitForTarget）同上。 */
+async function expectConfigErrorAsync(fn: () => Promise<unknown>, label: string): Promise<void> {
+  try {
+    await fn();
+  } catch (e) {
+    if (!(e instanceof StopError) || e.code !== "config_error") {
+      problems.push(`${label}: 期望 config_error（${e instanceof Error ? e.message : String(e)}）`);
+    }
+    return;
+  }
+  problems.push(`${label}: 期望 config_error，但调用成功`);
+}
+
 function tmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+/** dry ctx 与它的轨迹（B/D 共用同一份装配；轨迹用于断言事件面未变）。 */
+function newDryCtx() {
+  const trace = newTrace({ app: "lane-ctx-validate", script_sha256: "lane", inputs_sha256: "lane" });
+  const ctx = createDryCtx({
+    pack: { id: "lane-ctx-validate", goal: "lane", hosts: null },
+    slots: {},
+    runtime: { outDir: "(dry)", runId: "lane", today: "" },
+    trace,
+    slotKeys: new Set(),
+  });
+  return { ctx, trace };
 }
 
 /** A：共享校验器直测（真实/dry/replay 同一个入口）。 */
@@ -77,14 +105,7 @@ function caseValidatorDirect(): void {
 
 /** B：dry ctx 面（`apps check` 的同一落法）也拦非法 maxItems。 */
 async function caseDryCtx(): Promise<void> {
-  const trace = newTrace({ app: "lane-ctx-validate", script_sha256: "lane", inputs_sha256: "lane" });
-  const ctx = createDryCtx({
-    pack: { id: "lane-ctx-validate", goal: "lane", hosts: null },
-    slots: {},
-    runtime: { outDir: "(dry)", runId: "lane", today: "" },
-    trace,
-    slotKeys: new Set(),
-  });
+  const { ctx, trace } = newDryCtx();
   for (const maxItems of [NaN, -5, 2.7]) {
     try {
       await ctx.extract({ rows: "li.item", fields: { text: "." }, maxItems });
@@ -128,15 +149,58 @@ async function caseDryRunFlow(): Promise<void> {
   console.log(`C(dryRunFlow): bad=${bad.problems.length > 0 ? "FAIL" : "PASS(漏拦)"} good=${good.problems.length === 0 ? "PASS" : "FAIL"}`);
 }
 
+/** D：轮询参数 `waitTiming`（waitFor/waitForTarget × 真实/dry 四调用点的同一份）。 */
+async function caseWaitTiming(): Promise<void> {
+  const same = (label: string, opts: { timeoutMs?: unknown; pollMs?: unknown },
+    want: { timeoutMs: number; pollMs: number }): void => {
+    const got = waitTiming(opts);
+    if (got.timeoutMs !== want.timeoutMs || got.pollMs !== want.pollMs) {
+      problems.push(`waitTiming ${label}: 期望 ${JSON.stringify(want)}，得到 ${JSON.stringify(got)}`);
+    }
+  };
+  same("缺省", {}, { timeoutMs: 15_000, pollMs: 200 });
+  same("timeoutMs=0", { timeoutMs: 0 }, { timeoutMs: 0, pollMs: 1 });
+  same("timeoutMs 负数", { timeoutMs: -5 }, { timeoutMs: 0, pollMs: 1 });
+  same("timeoutMs=1e9", { timeoutMs: 1e9 }, { timeoutMs: 30_000, pollMs: 200 });
+  same("pollMs 超过 timeoutMs", { timeoutMs: 5_000, pollMs: 60_000 }, { timeoutMs: 5_000, pollMs: 5_000 });
+  same("pollMs 下限", { timeoutMs: 5_000, pollMs: 0 }, { timeoutMs: 5_000, pollMs: 1 });
+  // 非有限值 = 声明错误：返回 NaN 会让调用方 deadline 变 NaN、轮询永不退出（不终止的忙等）。
+  const invalid: ReadonlyArray<readonly ["timeoutMs" | "pollMs", unknown]> = [
+    ["timeoutMs", "abc"], ["timeoutMs", NaN], ["timeoutMs", Infinity], ["timeoutMs", -Infinity],
+    ["pollMs", "abc"], ["pollMs", NaN], ["pollMs", Infinity],
+  ];
+  for (const [key, value] of invalid) {
+    const label = `waitTiming ${key}=${String(value)}`;
+    const msg = expectConfigError(() => waitTiming({ [key]: value }), label);
+    if (msg !== "" && !(msg.includes("finite number of milliseconds") && msg.includes(key))) {
+      problems.push(`${label}: 文案未点名 ${key} 的有限性（${msg}）`);
+    }
+  }
+  // dry 面同一份 waitTiming：apps check 在 check 期就红，不等真跑。
+  const { ctx, trace } = newDryCtx();
+  await expectConfigErrorAsync(() => ctx.waitFor({ css_exists: "#x" }, { timeoutMs: "abc" } as never),
+    "dry waitFor timeoutMs='abc'");
+  await expectConfigErrorAsync(() => ctx.waitForTarget("#x", { pollMs: NaN }), "dry waitForTarget pollMs=NaN");
+  // 合法值的 dry 回执不变（缺省 15000/200 与 trace 事件同源）。
+  const held = await ctx.waitFor({ css_exists: "#x" });
+  const last = trace.events[trace.events.length - 1];
+  const timing = last?.result as { timeout_ms?: number; poll_ms?: number } | undefined;
+  if (!held || last?.call !== "waitFor" || timing?.timeout_ms !== 15_000 || timing?.poll_ms !== 200) {
+    problems.push(`dry waitFor 缺省回执变了：held=${String(held)} call=${String(last?.call)} result=${JSON.stringify(timing)}`);
+  }
+  console.log("D(waitTiming): 缺省/钳制边界逐值固定；NaN/Infinity/非数字串在共享面与 dry 面都是 config_error；dry 合法回执不变");
+}
+
 async function main(): Promise<number> {
   caseValidatorDirect();
   await caseDryCtx();
   await caseDryRunFlow();
+  await caseWaitTiming();
   if (problems.length > 0) {
     for (const p of problems) console.error(`verify-ctx-validate: FAIL — ${p}`);
     return 1;
   }
-  console.log("verify-ctx-validate: OK — maxItems 非整数/越界在共享校验器、dry ctx、dryRunFlow 三面都是 config_error；合法值行为不变");
+  console.log("verify-ctx-validate: OK — maxItems 非整数/越界与轮询参数非有限值在共享校验器、dry ctx、dryRunFlow 三面都是 config_error；合法值行为不变");
   return 0;
 }
 
