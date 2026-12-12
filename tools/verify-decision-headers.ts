@@ -180,6 +180,36 @@ async function main(): Promise<number> {
       assert.equal(outside.ref, null, "池外名字判 null");
     });
 
+    // ⑦ 含 role 行的夹具：题面过滤按「原生 tag ∪ 显式 role」保留，`decision.options` 只认题面
+    //    键数——期望值由 criteria 逐键派生（不写死常量），role 行进题面、文本行与复合容器照裁。
+    await check("role 行夹具：options = 题面键数（由 criteria 派生）", async () => {
+      const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
+      const elems = {
+        r0: { tag: "span", label: "一行正文" },                 // 文本行：有 role/原生行时被裁
+        r1: { tag: "div", label: "下一步", role: "button" },     // 显式 role：可投票
+        r2: { tag: "button", label: "确认" },
+        r3: { tag: "div", label: "更多", role: "menuitem" },
+        r4: { tag: "div", label: "菜单", role: "listbox" },      // 复合容器：不收
+      };
+      replyChoice = "r1";
+      const out = await client.pick({
+        goal: "g", page: null as never, elems: elems as never,
+        forbidden: new Set(), notes: null, narrow: null, k: 8,
+      } as never);
+      const body = JSON.parse(stub.seen.at(-1)!.body) as {
+        questions?: { act?: { criteria?: Record<string, string> } };
+        state?: { decision?: { options?: number } };
+      };
+      const criteria = body.questions?.act?.criteria ?? {};
+      const shown = Object.keys(criteria).filter((r) => r !== "<none>");
+      assert.equal(criteria.r0, undefined, "文本行被裁（模型从未见过的行不进题面）");
+      assert.equal(criteria.r4, undefined, "listbox 容器不进题面（复合容器）");
+      assert.equal(criteria.r1 !== undefined && criteria.r3 !== undefined, true, "显式 role 行进题面");
+      assert.equal(out.ref, "r1", "题面内 role 行照收");
+      assert.equal(body.state?.decision?.options, shown.length, "options = 题面键数（不是池规模）");
+      assert.notEqual(shown.length, Object.keys(elems).length, "题面行数 != 池规模（前提成立）");
+    });
+
     // ⑥ 闭集窄问（askChoice）同一条纪律：题面外的名字不采纳。
     await check("闭集窄问：askChoice 只收 criteria 里的名字", async () => {
       const client = systemOneClient(profileOf(stub.origin, () => ({}), () => ""));
@@ -224,7 +254,7 @@ async function main(): Promise<number> {
     return 1;
   }
   console.log("verify-decision-headers: OK — 额外请求头按配置上路、与 Authorization 分离、坏配置降级不崩；"
-    + "答复闭集只认题面键（池内题面外判 null、options = 题面行数、askChoice 同纪律）");
+    + "答复闭集只认题面键（池内题面外判 null、options = 题面行数、role 行同口径、askChoice 同纪律）");
   return 0;
 }
 

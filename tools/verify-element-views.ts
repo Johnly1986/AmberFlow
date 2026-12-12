@@ -6,13 +6,16 @@
  * 页面级行为由 `verify:offline` 的 golden 钉住，而这两条判据本身是纯函数，用**同一条
  * 输入的精确期望值**（逐字节）断言比 golden 更直接：改了判据就必须改这里的表。
  *
- * 两组：
+ * 四组：
  *   parse     Playwright `ariaSnapshot()` 行 → `[role, name]`，并整份快照端到端过一遍
  *             `ariaInteractiveLines`（断言的是**收集面**，不只是解析器）。表里的输入行是
  *             **实测**的 Playwright 输出（名字含 `": "` 时键被单引号包裹、`'` 双写成 `''`、
  *             双引号/反斜杠走 JSON 转义），含非交互 role 必须被忽略的反例。
  *   align     池↔行对齐是逐项身份而不是数量：数量相等但身份错配 → 必须降级；逐项一致 →
  *             必须保持 role 语义。对齐/降级两种输出的期望字符串逐字节写死（行为边界）。
+ *   criteria  题面过滤（`criteriaView` 的 keep/去重两层）：显式 ARIA 角色行进题面、复合容器
+ *             （listbox/menulist）与纯文本行照裁、纯文本池不退化、去重按 原生 > role > 文本
+ *             分级选赢家、键序 = scan 升序；断言是纯函数输入→精确键集，不启浏览器。
  *   label     池标签对敏感输入（password/file/hidden）不读活值：用宿主 `compile()` 把两份
  *             同口径页面 JS（`LABEL_HELPERS_JS.labelOfRaw` 与 `ROW_CLIMB_JS.__rowLabelOf`）
  *             跑在最小假 DOM 上，断言敏感值不进标签、非敏感元素标签逐字节不变。
@@ -24,6 +27,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { ariaInteractiveLines, criteriaView, parseAriaInteractiveLine } from "../src/engine/extraction.ts";
+import { isVotable } from "../src/engine/criteria-dedup.ts";
 import type { PageLike } from "../src/support/page-like.ts";
 import { ariaLinesAligned, expectedAriaRoles } from "../src/engine/aria-view.ts";
 import { LABEL_HELPERS_JS, ROW_CLIMB_JS, compile } from "../src/engine/pool-js-core.ts";
@@ -233,6 +237,78 @@ check("align forbidden 元素仍占 aria 行（不跳过）", () => {
   assert.deepEqual(criteriaView(p, new Set(["e0"]), lines), { e1: 'button "取消"' });
 });
 
+/* ------------------------------------------------ 3. 题面过滤（criteria：votable 分级） */
+
+/** 合成池：显式 role 行 / 文本行 / 复合容器行混排（`pool()` 按行序写 `scan`）。 */
+const ROLED_POOL = pool([
+  elem("div", "下一步", { role: "button", data_test: "role-go" }),
+  elem("span", "选项一", { role: "option" }),
+  elem("div", "菜单", { role: "listbox" }),
+]);
+const ROLED_VIEW = criteriaView(ROLED_POOL, new Set(), null);
+
+check("criteria 保留显式 role 行、裁掉复合容器行", () => {
+  assert.deepEqual(Object.keys(ROLED_VIEW), ["e0", "e1"], JSON.stringify(ROLED_VIEW));
+  assert.equal(ROLED_VIEW["e2"], undefined, "listbox 容器不进题面（交互单元是内部 option 行）");
+});
+
+check("role 归一：token 列表 / 大小写 / 空白命中，非可交互 role 不命中", () => {
+  for (const role of [" BUTTON ", "none button", "MENUITEM", "menu menuitemcheckbox", "Tab"]) {
+    assert.equal(isVotable(elem("div", "x", { role })), true, `role ${JSON.stringify(role)} 必须命中`);
+  }
+  for (const role of ["", "heading", "listbox", "menulist"]) {
+    assert.equal(isVotable(elem("div", "x", { role })), false, `role ${JSON.stringify(role)} 不得命中`);
+  }
+});
+
+check("纯文本池：一行可投票的都没有时全保留（early-return 不退化）", () => {
+  const p = pool([elem("span", "正文一"), elem("div", "正文二")]);
+  assert.deepEqual(Object.keys(criteriaView(p, new Set(), null)), ["e0", "e1"]);
+});
+
+check("混合池：有 role 控件时文本行被裁（早退规则显式钉住）", () => {
+  const p = pool([elem("span", "标题"), elem("div", "下一步", { role: "button" })]);
+  assert.deepEqual(Object.keys(criteriaView(p, new Set(), null)), ["e1"]);
+});
+
+check("去重分级：文本在前 + role 在后 ⇒ role 存活", () => {
+  const p = pool([elem("span", "下一步"), elem("div", "下一步", { role: "button" })]);
+  assert.deepEqual(Object.keys(criteriaView(p, new Set(), null)), ["e1"]);
+});
+
+check("去重分级：role 在前 + 原生在后 ⇒ 原生存活", () => {
+  const p = pool([elem("div", "保存", { role: "button" }), elem("button", "保存")]);
+  assert.deepEqual(Object.keys(criteriaView(p, new Set(), null)), ["e1"]);
+});
+
+check("去重分级：两个原生行 ⇒ 先到先得（既有行为）", () => {
+  const p = pool([elem("button", "确认"), elem("a", "确认", { href: "/go" })]);
+  assert.deepEqual(Object.keys(criteriaView(p, new Set(), null)), ["e0"]);
+});
+
+check("确定性：同一池两次逐字节相等；键序 = scan 升序", () => {
+  const p = {
+    e0: { tag: "div", label: "B", role: "button", scan: 2, ref: "e0" },
+    e1: { tag: "button", label: "A", scan: 0, ref: "e1" },
+  };
+  const a = criteriaView(p, new Set(), null);
+  const b = criteriaView(p, new Set(), null);
+  assert.deepEqual(a, b);
+  assert.equal(JSON.stringify(a), JSON.stringify(b), "两次调用的键序也必须一致");
+  assert.deepEqual(Object.keys(a), ["e1", "e0"], "键序 = scan 升序（不是对象插入序）");
+});
+
+check("题面键数 = 可投票行数（不是池大小，期望值逐行派生）", () => {
+  const p = pool([
+    elem("span", "正文"), elem("div", "", { role: "button" }), elem("button", "确认"),
+    elem("div", "菜单", { role: "listbox" }), elem("span", "选项一", { role: "option" }),
+  ]);
+  const view = criteriaView(p, new Set(), null);
+  const expected = Object.entries(p).filter(([, e]) => isVotable(e)).map(([ref]) => ref);
+  assert.deepEqual(Object.keys(view), expected, "题面行 = isVotable 行");
+  assert.notEqual(Object.keys(view).length, Object.keys(p).length, "题面行数 != 池规模（前提成立）");
+});
+
 /* ------------------------------------------------------------------ 3. 池标签（label） */
 
 /** 最小假 DOM：只实现两份 label JS 用到的读取面（不引入 jsdom，也不起浏览器）。 */
@@ -370,7 +446,7 @@ if (problems.length > 0) {
   process.exitCode = 1;
 } else {
   console.log(
-    `verify-element-views: OK — parse ${PARSE_CASES.length}+${IGNORED_LINES.length} 行 / align 12 组判据 / label ${LABEL_CASES.length}x2 + ${LABEL_MIRRORS.length} 镜像组 / 桥投影两层键名`,
+    `verify-element-views: OK — parse ${PARSE_CASES.length}+${IGNORED_LINES.length} 行 / align 12 组判据 / criteria 9 组判据 / label ${LABEL_CASES.length}x2 + ${LABEL_MIRRORS.length} 镜像组 / 桥投影两层键名`,
   );
 }
 

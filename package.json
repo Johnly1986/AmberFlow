@@ -112,6 +112,7 @@
     "verify:run-view-parity": "node --experimental-strip-types tools/verify-run-view-parity.ts",
     "verify:rule-vocab": "node --experimental-strip-types tools/verify-rule-vocab.ts",
     "verify:role-within-hints": "node --experimental-strip-types tools/verify-role-within-hints.ts",
+    "verify:role-controls": "node --experimental-strip-types tools/verify-role-controls.ts",
     "verify:route-class": "node --experimental-strip-types tools/verify-route-class.ts",
     "verify:act-failure-evidence": "node --experimental-strip-types tools/verify-act-failure-evidence.ts",
     "verify:decision-headers": "node --experimental-strip-types tools/verify-decision-headers.ts",
