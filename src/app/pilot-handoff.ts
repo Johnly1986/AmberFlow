@@ -12,14 +12,14 @@ import type { ElemPool } from "../engine/elem-model.ts";
 import { clipText } from "../support/text.ts";
 import type { EnvelopeStop } from "./pilot-evidence.ts";
 import {
-  finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, stopFactsOf,
+  abstainVoteOf, finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, stopFactsOf,
   topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
 } from "./pilot-evidence.ts";
 import { attributionFacts } from "./pilot-attribution.ts";
 import { pageRouteOf } from "./pilot-route.ts";
 import { unblockHintsFor } from "./pilot-contract.ts";
 import type { FrameExclusion, PilotHandoff, PilotPolicyRefused, PilotResumeAction, PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
-import type { PilotLedger } from "./pilot-ledger.ts";
+import { PilotLedger } from "./pilot-ledger.ts";
 import type { DrivingStep } from "./pilot-tree.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
 
@@ -98,6 +98,8 @@ export function resumeActionsFor(a: {
     if (out.length >= max) break;
     const el = a.pool[ref];
     if (el === undefined) continue;
+    // 聚合容器（含候选后代、无角色/无监听）点它通常零变化：hint 指过去只会再烧一步预算。
+    if (PilotLedger.aggregateContainer(el)) continue;
     const hint = suggestHints(el, a.pool)[0];
     if (hint === undefined || seen.has(hint)) continue;
     seen.add(hint);
@@ -121,6 +123,14 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
   const topK = a.stop === "low_confidence" ? topPicksOf(a.signal, a.lastPool) : null;
   if (topK !== null && topK.length > 0) facts.top_k = topK;
   const observation = facts["observation"];
+  // 弃权有两条证据面：显式事实（`model_abstain`）与概率头（argmax 落在保留弃权槽）。
+  // 后者覆盖"`top_k[0] === "<none>"` 却没有 `model_abstain`"的样本——摘要不能对它们说"该调题面"。
+  const abstainVote = abstainVoteOf(a.stop === "low_confidence" ? a.signal?.probs : null);
+  const modelAbstained = a.stop === "low_confidence"
+    && (facts["model_abstain"] !== undefined || abstainVote.abstained);
+  const abstainScores = modelAbstained && abstainVote.top !== null && abstainVote.abstain !== null
+    ? { top: abstainVote.top, abstain: abstainVote.abstain }
+    : null;
   const weakPicks = weakPicksFrom([...a.history]);
   const attribution = a.stop === "low_confidence" || a.stop === "stuck_inert" || a.stop === "needs_value"
     ? attributionFacts({
@@ -182,6 +192,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         stop: a.stop, step: a.stepCount, url, observation: observation ?? null,
         precondition, loopTrip: a.ledger.loopTrip,
         routeKind, blockedBefore, arrivalSuspected: a.arrivalSuspected === true,
+        modelAbstained, abstainScores,
       }),
       evidence: handoffWhyEvidence({
         inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence: a.ledger.evidence(),
@@ -195,6 +206,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
       ...(a.stopReason === null || a.stopReason === undefined ? {} : { stopReason: a.stopReason }),
       ...(blockedBefore ? { blockedBeforeAction: true } : {}),
       ...(a.arrivalSuspected === true ? { arrivalSuspected: true } : {}),
+      ...(modelAbstained ? { modelAbstained: true } : {}),
       ...(a.finalSignal === null ? {} : { finalSignalDeclared: true }),
     }),
     evidence_refs: page === null ? {} : await a.evidenceRefs(page),

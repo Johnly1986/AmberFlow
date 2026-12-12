@@ -212,8 +212,44 @@ export function topHandoffFacts(facts: PilotHandoffStopFacts, locator: HandoffLo
 }
 
 /**
+ * 决策模型的**保留弃权槽** ref（单源 = `src/model/system-one-client.ts` 的 `DECISION_ABSTAIN_REF`）。
+ *
+ * 证据模块按字面量比对而不是 import：那个模块会把决策客户端/ONNX 一串运行期依赖拖进
+ * 交接证据的加载图，而这里只需要一个字符串。改槽名时两处必须同步（单源仍是 system-one-client）。
+ */
+export const ABSTAIN_REF = "<none>";
+
+/**
+ * 弃权票面（纯函数）：`argmax(probs) === "<none>"` 就是"模型看着候选说都不行"的**第二条
+ * 证据面**——`saidNone` 只判 `choice`，语料里确有 `top_k[0] === "<none>"` 却没有
+ * `model_abstain` 事实的样本。同时取最高非弃权候选分与弃权槽分（摘要带量化证据用）。
+ */
+export function abstainVoteOf(probs: Record<string, number> | null | undefined): {
+  abstained: boolean;
+  top: number | null;
+  abstain: number | null;
+} {
+  const entries = Object.entries(probs ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v));
+  if (entries.length === 0) return { abstained: false, top: null, abstain: null };
+  let bestRef = entries[0]![0];
+  let bestScore = entries[0]![1];
+  let top: number | null = null;
+  let abstain: number | null = null;
+  for (const [ref, score] of entries) {
+    if (score > bestScore) { bestRef = ref; bestScore = score; }
+    if (ref === ABSTAIN_REF) { abstain = score; continue; }
+    if (top === null || score > top) top = score;
+  }
+  return { abstained: bestRef === ABSTAIN_REF, top, abstain };
+}
+
+/**
  * 低置信交接的 top-k（纯函数）：从模型的概率分布取前若干个，仅带 ref/label/score。
  * 有界（默认 5 条、label ≤40 字符），无信号/无概率 = null（交接形状不变）。
+ *
+ * **保留弃权槽不是候选**：`<none>` 是题面上"都不推进"的那一行，不属于元素池——
+ * 按 ref 字符串剔除（不是按"该 ref 是否在池里"判：synth 池与真池的规模差异会让
+ * 后者变成恒真/恒假）。
  */
 export function topPicksOf(
   signal: { probs?: Record<string, number> } | null | undefined,
@@ -221,7 +257,8 @@ export function topPicksOf(
   max = 5,
 ): PilotHandoffTopPick[] | null {
   if (signal === null || signal === undefined) return null;
-  const entries = Object.entries(signal.probs ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v));
+  const entries = Object.entries(signal.probs ?? {})
+    .filter(([ref, v]) => ref !== ABSTAIN_REF && typeof v === "number" && Number.isFinite(v));
   if (entries.length === 0) return null;
   entries.sort((a, b) => b[1] - a[1]);
   const out: PilotHandoffTopPick[] = entries.slice(0, Math.max(1, max)).map(([ref, score]) => ({
@@ -257,6 +294,23 @@ const LOW_CONFIDENCE_DIRECTION: Record<LowConfidenceKind, (f: ObservationFacts) 
 };
 
 /**
+ * 弃权方向句（**只用中文**：桥面 300 字符预算下，最坏拼装 = where 148 + 死目标 102，
+ * 只剩 ~50 字符；英文版约 367 字符会被桥截断）。措辞回答"下一步查什么"：
+ * 目标可能已达成 → 先核对；不是已达成 → 池里可能缺入口（recall），而不是题面措辞。
+ */
+function abstainDirectionOf(a: {
+  observation: ObservationFacts | null;
+  abstainScores?: { top: number; abstain: number } | null;
+}): string {
+  const seen = a.observation === null ? "" : `${String(a.observation.pool_size)} 候选不推进`;
+  const scores = a.abstainScores === null || a.abstainScores === undefined
+    ? ""
+    : `，最高 ${a.abstainScores.top.toFixed(2)}、弃权 ${a.abstainScores.abstain.toFixed(2)}`;
+  const head = seen === "" ? `模型明确弃权${scores}` : `模型明确弃权（${seen}${scores}）`;
+  return `：${head}——先核对是否已达成，再查池召回`;
+}
+
+/**
  * 停因摘要（`why_stuck.summary` 的单源拼装）：**停因码恒在行首**（结构可解析，闭集值），
  * 其后是停驶页锚点与低置信档位的处置方向，`dead target` 事实只在账本有死目标时追加。
  *
@@ -279,6 +333,13 @@ export function whyStuckSummary(a: {
   blockedBefore?: boolean;
   /** 到站停（声明锚点或启发式）：方向是"完成信号"，不是"调题面/查抽取"。 */
   arrivalSuspected?: boolean;
+  /**
+   * 模型**显式弃权**（`model_abstain` 事实，或概率头 argmax 落在保留弃权槽）：方向不再是
+   * "给分低于闸门、该调题面"——目标很可能**已经达成**，先核对再决定查什么。
+   */
+  modelAbstained?: boolean;
+  /** 弃权票面（最高非弃权候选分 / 弃权槽分）：只有概率面可得时给，摘要据此带上量化证据。 */
+  abstainScores?: { top: number; abstain: number } | null;
 }): string {
   const where = `${a.stop} @ step ${a.step}${a.url === "" ? "" : ` (${clipText(a.url, 120)})`}`;
   const routeDirection = a.routeKind !== "account-wall" && a.routeKind !== "off-site"
@@ -291,12 +352,15 @@ export function whyStuckSummary(a: {
   const arrivalDirection = a.arrivalSuspected === true
     ? "：已到站（完成只认信号）——声明 --final-signal 后 finish 验信号才会 pass，不要调题面/查抽取"
     : null;
+  const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a) : null;
   const direction = arrivalDirection !== null
     ? arrivalDirection
     : routeDirection !== null
     ? routeDirection
     : a.precondition === "modal-blocking"
     ? "：动作被弹层/遮罩遮挡——先关闭遮罩或换入口，不要调题面"
+    : abstainDirection !== null
+    ? abstainDirection
     : a.observation === null
       ? ""
       : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKindOf(a.observation)](a.observation)}`;

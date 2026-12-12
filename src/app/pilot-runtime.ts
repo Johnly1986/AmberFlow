@@ -63,7 +63,6 @@ import { resumePickOf } from "./pilot-resume.ts";
 import { poolForDriveOf } from "./pilot-pool.ts";
 import { verifyStepApplied } from "./pilot-verify.ts";
 import { runAttachStart } from "./pilot-attach.ts";
-import { arrivalSuspectedOfPage } from "./pilot-arrival.ts";
 import { evaluateIntent } from "./pilot-intent.ts";
 import { PilotTraceWriter } from "./pilot-trace-writer.ts";
 import {
@@ -258,10 +257,6 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     if (ruleRef !== null) return this.picked(b, elems, ruleRef, "rule", null, poolSize, classes);
     // agent 驾驶（消融对照臂）：决策权交还 Agent，不发模型票。
     if (this.driverMode === "agent") return { suspend: "await-pick" };
-    // 达成态门：没有声明信号、URL/标题命中目标词、可行动行却一个都不相关 = 这页没有推进目标的入口。 不付模型票（让它硬选只会烧 token），交接"疑似已达成"——完成仍只认信号。
-    if (this.opts.finalSignal === undefined && await arrivalSuspectedOfPage(b.page, elems, this.opts.goal, b.urlNow)) {
-      this.arrivalSuspected = true; b.stopCode = "low_confidence"; return { result: "below-floor" };
-    }
     const vote = await modelVote({
       mw: this.mw(), page: b.page, goal: b.goal, elems, forbidden: this.forbidden,
       notes: this.ledger.notesFor(elems), confFloor: this.confFloor, hosts: this.hosts,

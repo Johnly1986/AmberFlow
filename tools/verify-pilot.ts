@@ -35,8 +35,8 @@ import {
   type ObservationFacts, type PilotHandoff, type PilotOptions,
 } from "../src/app/pilot-contract.ts";
 import {
-  handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts, topPicksOf, topStopFacts,
-  weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
+  abstainVoteOf, handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts,
+  topPicksOf, topStopFacts, weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
 import { BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, identityLabelOf } from "../src/app/pilot-tree.ts";
 import { TREE_EXIT, validateTree, walkTree, type DecisionTree, type StateOutcome } from "../src/engine/decision-tree.ts";
@@ -263,6 +263,26 @@ async function scenarioResumeActionsPure(): Promise<void> {
   assert.deepEqual(resumeActionsFor({
     stop: "target_ambiguous", kind: null, pool, forbidden: new Set(), signal: null,
   }), [], "其它停因本版不给");
+  // 聚合容器（contains_candidate、无 role/无监听、非 native）不是可点目标：事故里第三条 hint
+  // 指向 e0（整块包装 div），点它零变化——resume_actions 必须跳过它。
+  const aggPool = {
+    e0: {
+      ref: "e0", tag: "div", label: "Search Google MapsSearchDirections", full_label: "Search Google MapsSearchDirections",
+      contains_candidate: true,
+    },
+    e1: { ref: "e1", tag: "button", label: "Zoom out", full_label: "Zoom out" },
+  } as unknown as Parameters<typeof resumeActionsFor>[0]["pool"];
+  const aggActs = resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: aggPool, forbidden: new Set(),
+    signal: { probs: { e0: 0.9, e1: 0.1 } },
+  });
+  const aggHints = aggActs.filter((a) => typeof a.args.hint === "string").map((a) => a.args.hint!);
+  assert.ok(aggHints.length > 0, `池里仍有可点候选时给 hint：${JSON.stringify(aggActs)}`);
+  assert.ok(aggHints.every((h) => hintMatch(h, aggPool!) !== "e0"),
+    `resume_actions 不返回能解析到聚合容器的 hint（got ${JSON.stringify(aggHints)}）`);
+  assert.deepEqual(resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: { e0: aggPool!.e0 }, forbidden: new Set(), signal: null,
+  }), [], "只剩聚合容器时不给 resume_actions（不给注定零变化的 hint）");
 }
 
 /**
@@ -1471,6 +1491,14 @@ async function scenarioContextText(_origin: string): Promise<void> {
   assert.ok(hints.length <= 3 && hints[0]!.includes("https://ogs.google.com"), "frame exclusion is the first unblock hint");
   const budgetHints = unblockHintsFor("budget_exceeded", { framesExcluded: ["https://ogs.google.com"] });
   assert.ok(!budgetHints[0]!.includes("iframe"), "a budget terminal must not lead with a frame hint (it misleads)");
+  // 模型显式弃权：第一条建议必须是"先核对是否已达成→声明 final_signal 后 finish"，
+  // 不能说"点名更精确的目标/换更具体的总目标"——目标已达成时那两条都是错的（事故现场 URL 已是 /maps）。
+  const abstainHints = unblockHintsFor("low_confidence", { modelAbstained: true });
+  assert.ok(abstainHints[0]!.includes("已达成") && abstainHints[0]!.includes("finish"),
+    `弃权的第一条解锁建议先核对达成并 finish（got ${abstainHints[0]!}）`);
+  assert.ok(!abstainHints.join(" ").includes("换更具体的总目标"),
+    "弃权时不再建议换更具体的总目标（那会把已达成读成目标不清）");
+  assert.ok(abstainHints.every((h) => h.length <= 200), "单条解锁建议 ≤200 字符（桥面 unblockItemMaxChars）");
 }
 
 /**
@@ -1527,7 +1555,32 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
     observation: factsOf["model-unsure"], loopTrip: { desc: "y".repeat(200), tries: 3 },
   });
   assert.ok(worst.length <= 300, `the summary fits the bridge cap of 300 chars (got ${worst.length})`);
-  // ⑤ 非低置信停因的摘要逐字节不变（不新增方向句，旧消费者照旧解析）。
+  // ⑤ 弃权摘要：模型**明确说都不行**时不得再写"给分低于闸门/该调题面"（目标可能已达成），
+  //    并且要把票面分数带上（最高候选 vs 弃权槽）——这是"模型说都不行"的最强证据。
+  const abstainSummary = whyStuckSummary({
+    stop: "low_confidence", step: 2, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
+    loopTrip: null, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
+  });
+  assert.ok(!abstainSummary.includes("给分低于闸门"),
+    `弃权摘要不再把方向推给题面（got ${abstainSummary}）`);
+  assert.ok(abstainSummary.includes("弃权"), "弃权摘要点名弃权");
+  assert.ok(abstainSummary.includes("0.01") && abstainSummary.includes("0.98"),
+    `弃权摘要带上最高候选分与弃权槽分（got ${abstainSummary}）`);
+  assert.ok(abstainSummary.includes("先核对是否已达成"), "弃权方向 = 先核对是否已达成");
+  // 概率头弃权（语料里 `top_k[0] === "<none>"` 却没有 `model_abstain` 的样本）：argmax 落在保留槽即认。
+  assert.deepEqual(abstainVoteOf({ "<none>": 0.98, e4: 0.01, e23: 0.01 }),
+    { abstained: true, top: 0.01, abstain: 0.98 }, "argmax 落在保留弃权槽 = 弃权（第二条证据面）");
+  assert.deepEqual(abstainVoteOf({ e4: 0.5, "<none>": 0.2 }),
+    { abstained: false, top: 0.5, abstain: 0.2 }, "argmax 不在弃权槽 = 不是弃权（尽管弃权槽有分）");
+  assert.deepEqual(abstainVoteOf(null), { abstained: false, top: null, abstain: null }, "无概率面 = 不猜弃权");
+  // 最坏拼装（最长 URL + 死目标 + 弃权方向句）同样 ≤300：桥面 cap 不因新方向句失守。
+  const abstainWorst = whyStuckSummary({
+    stop: "low_confidence", step: 200, url: `https://a.test/${"x".repeat(400)}`,
+    observation: { pool_size: 31, forbidden: 1, empty_labels: 0 },
+    loopTrip: { desc: "y".repeat(200), tries: 3 }, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
+  });
+  assert.ok(abstainWorst.length <= 300, `弃权摘要最坏拼装 ≤300 字符（got ${abstainWorst.length}）`);
+  // ⑥ 非低置信停因的摘要逐字节不变（不新增方向句，旧消费者照旧解析）。
   assert.equal(
     whyStuckSummary({ stop: "needs_value", step: 2, url: "https://a.test/x", observation: null, loopTrip: null }),
     "needs_value @ step 2 (https://a.test/x)",
@@ -2037,6 +2090,13 @@ async function scenarioStopFactsPure(_origin: string): Promise<void> {
   assert.equal(topPicksOf({ probs: {} }, pool), null, "空概率 = 不产 top-k");
   const unknown = topPicksOf({ probs: { "@zz": 0.5 } }, pool);
   assert.equal(unknown?.[0]?.label, "@zz", "池里没有的候选：label 退回 ref（不发明文案）");
+  // 保留弃权槽不是候选：`<none>` 不能出现在 top_k（它是题面"都不推进"那一行，不是池内元素）；
+  // 按 ref 字符串剔除，不按"ref 是否在池里"判。
+  const abstainTop = topPicksOf({ probs: { "<none>": 0.98, "@e4": 0.01 } }, pool);
+  assert.ok(abstainTop !== null && abstainTop.length === 1 && abstainTop[0]!.ref === "@e4",
+    `top_k 剔除保留弃权槽（got ${JSON.stringify(abstainTop)}）`);
+  assert.equal(topPicksOf({ probs: { "<none>": 0.98 } }, pool), null,
+    "只有弃权槽有分 = 没有候选可报（不把 <none> 当候选）");
   const many = Array.from({ length: 9 }, (_, i) => ({ ref: `r${i}${"x".repeat(40)}`, label: "L".repeat(80), score: 0.123456 }));
   const projectedTop = projectHandoff({ stop_code: "low_confidence", ...head, top_k: many } as unknown as PilotHandoff);
   const topRows = projectedTop["top_k"] as Array<Record<string, unknown>>;
@@ -2153,12 +2213,24 @@ async function startDecisionStub(answer: Record<string, unknown> | null): Promis
 async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
   const base = { url: `${origin}/home.html`, goal: "zerblonix frobnicate", maxSteps: 2 };
   // ① 模型显式弃权（choice:"none"）：顶层带 observation + model_abstain。
-  const abstainStub = await startDecisionStub({ type: "choice", name: "act", choice: "none", confidence: 0.2 });
+  // 概率头也带弃权槽（保留槽 `<none>` 0.98 / 最高候选 0.01）：摘要带分数、top_k 剔除保留槽
+  // 两件事都在同一次真决策桩里被钉住（不是只在纯函数里成立）。
+  const abstainStub = await startDecisionStub({
+    type: "choice", name: "act", choice: "none", confidence: 0.98,
+    probabilities: [
+      { value: "<none>", probability: 0.98 },
+      { value: "e999", probability: 0.01 },
+    ],
+  });
   const voted = await boot(base, abstainStub.origin);
   try {
     assert.equal(await voted.rt.drive(), "low_confidence", "an explicit abstain is still a low-confidence stop");
     const h = lastHandoff(voted.events);
-    assert.deepEqual(stopFactKeysOf(h), ["observation", "model_abstain"], "an abstain carries both low-confidence facts");
+    const factKeys = stopFactKeysOf(h);
+    assert.ok(factKeys.includes("observation") && factKeys.includes("model_abstain"),
+      `an abstain carries both low-confidence facts (got ${JSON.stringify(factKeys)})`);
+    assert.ok(factKeys.includes("top_k"),
+      "the model's score distribution reaches top_k when the provider reports probabilities");
     const counts = h["observation"] as { pool_size: number; forbidden: number; empty_labels: number };
     const abstained = h["model_abstain"] as { pool_size: number; asks: number };
     assert.equal(h["low_confidence_kind"], "model-unsure", "candidates were available, so the model is the bottleneck");
@@ -2167,8 +2239,19 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
       "the abstain pool size is the same reading as the observation count (one pool, not two)");
     assert.ok(abstained.asks >= 1, "an abstain costs at least one model ask");
     const summary = String((h["why_stuck"] as Record<string, unknown>)["summary"]);
-    assert.ok(summary.includes(`至少 ${counts.pool_size - counts.forbidden} 个可用候选`),
+    // 弃权摘要 = 模型明确弃权 + 候选数（与 observation 同一份读数）+ 票面分数；
+    // 不再把方向推给题面（"给分低于闸门/该调题面"在目标已达成时是错的）。
+    assert.ok(summary.includes(`${counts.pool_size} 候选不推进`),
       `the summary's candidate count agrees with the observation counts (got ${summary})`);
+    assert.ok(summary.includes("模型明确弃权"), `the abstain is attributed to the model (got ${summary})`);
+    assert.equal(summary.includes("给分低于闸门"), false,
+      "an explicit abstain no longer reads as 'below the gate (tune the question)'");
+    assert.ok(summary.includes("0.98") && summary.includes("0.01"),
+      `the abstain summary keeps both scores (got ${summary})`);
+    // 保留弃权槽不是候选：`top_k` 是给 Agent 的候选证据，不能把 `<none>` 混进去。
+    const topK = h["top_k"] as Array<{ ref: string }> | undefined;
+    assert.ok(Array.isArray(topK) && topK.length === 1 && topK[0]!.ref === "e999",
+      `top_k never lists the reserved abstain slot (got ${JSON.stringify(topK)})`);
     const view = projectHandoff(h as unknown as PilotHandoff);
     assert.deepEqual(view["model_abstain"], abstained, "the session projection passes the abstain fact through");
     assert.deepEqual(view["observation"], counts, "and the observation counts");

@@ -23,6 +23,11 @@ export interface PilotUnblockContext {
   needsValueKey?: string;
   /** 未决值需求的目标描述（可读提示用；不参与解析）。 */
   needsValueTarget?: string;
+  /**
+   * 模型**显式弃权**（`model_abstain` 事实或概率头 argmax 落在保留弃权槽）：`low_confidence`
+   * 的第一条建议不再是"点名更精确的目标/换更具体的总目标"——目标很可能已经达成。
+   */
+  modelAbstained?: boolean;
 }
 
 /** 停因 → 基础解锁建议闭集（确定性生成；按停因查表，不是模型建议）。 */
@@ -41,6 +46,15 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
           "已到站但未声明完成信号：声明 --final-signal（如 {\"url_contains\":\"/maps\"}）后 finish 验信号才会 pass；"
             + "否则 exit 3（停因=已到站，不是失败）",
           "起会话时预声明 final_signal（expect_arrival 只决定何时停，不判完成）",
+        ];
+      }
+      // 弃权 = 模型看过候选仍说"都不推进"：目标可能已达成（实测目标页 URL 已是 /maps），
+      // 此时"点名更精确的目标/换更具体的总目标"都是错的方向——它是 Agent 读到的第一条建议。
+      if (ctx?.modelAbstained === true) {
+        return [
+          "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；"
+            + "否则先 observe 核对池里是否缺了入口，再 resume 带 hint 点名",
+          "模型已看过候选仍说都不推进：缺的是达成确认或入口召回，不是把目标换个说法",
         ];
       }
       return [

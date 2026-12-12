@@ -1,15 +1,17 @@
 /**
- * 达成态门（arrival gate）：**不发模型票**也要能识别"这页已经没有推进目标的可操作入口"。
+ * 达成态**启发式**（arrival）：用确定性的词面事实识别"这页已经没有推进目标的可操作入口"。
  *
  * 实测一次 8 问的走查里 67.7% 的 token 花在**已经满足**的页面上（模型被问到"下一步做什么"，
- * 只能在无关行里硬选一个）。这里只用确定性的词面事实判一个**疑似的**达成态：
- *   - 页面 URL/标题命中目标词（"到地方了"），且
- *   - 可行动行里没有任何一个跟目标词有关（"没地方可去了"）。
- * 命中就交接，**不判完成**（完成只认信号）；人/Agent 用 continue/resume/abort 决定下一步。
+ * 只能在无关行里硬选一个）。判据 = 页面 URL/标题命中目标词，且可行动行里没有一个跟目标词相关。
+ *
+ * 生产驾驶的到站停走**声明式** `expect_arrival`（唯一出口 = `pilot-route.expectArrivalHit`，
+ * 只比 URL 的 host+path）：rich 页面（如 /maps）自身 chrome 永远含目标词，"无可行动相关行"
+ * 在那里永不成立。本模块只保留纯函数 `arrivalSuspected`（词面判据单一出处，lane 直接断言），
+ * 不判完成（完成只认信号）。
  */
 import type { ElemPool } from "../engine/elem-model.ts";
 import { lexWords } from "../engine/executor-pure.ts";
-import { expectArrivalHit as expectArrivalHitImpl, matchFace, pathOfFace } from "./pilot-route.ts";
+import { matchFace, pathOfFace } from "./pilot-route.ts";
 
 /** 可操作形态（与 hint 闭集一致）；纯文本行不是"可去的地方"。 */
 const ACTIONABLE = new Set(["button", "a", "input", "select", "textarea", "label", "summary", "option"]);
@@ -73,22 +75,7 @@ export function arrivalSuspected(
   return related(matchFace(url), tokens) || related(title.toLowerCase(), tokens);
 }
 
-/** 现场取数版：标题读不到 = 少一条证据（不阻止判定，URL 仍可命中）。 */
-export async function arrivalSuspectedOfPage(
-  page: { title(): Promise<string> }, elems: ElemPool, goal: string, url: string,
-): Promise<boolean> {
-  let title = "";
-  try { title = await page.title(); } catch { /* 浏览器已死：只用 URL 判定 */ }
-  return arrivalSuspected(elems, goal, url, title);
-}
-
 /**
- * 声明式到站判定（`expect_arrival`）：只比 URL 的 **host+path**，标题不参与。
- *
- * 与启发式 `arrivalSuspected` 的分工：启发式是"这一页像到站了"的猜测，声明面是
- * "到达这里即停"的**契约**——只有后者能承担"到站即停"，因为 rich 页面（如 /maps）的
- * 自身 chrome 永远含目标词，"无可行动相关行"永不成立。
+ * `expectArrivalHit` 的唯一出口在 `pilot-route.ts`：本模块只保留启发式 `arrivalSuspected`，
+ * 不再转出声明式判定（运行时/套件都直接从 `pilot-route` 取，转出会留下第二个入口）。
  */
-export function expectArrivalHit(url: string, expected: string | null | undefined): boolean {
-  return expectArrivalHitImpl(url, expected);
-}
