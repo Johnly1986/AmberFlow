@@ -48,6 +48,8 @@ import { detectRecordKind, readPilotTrace } from "../src/app/session-export.ts";
 import { recordRowFromPilotLine } from "../src/app/pilot-record.ts";
 import { PilotStateTrace, STATE_TRACE_MAX_ROWS } from "../src/app/pilot-state-trace.ts";
 import { goalRelevant, verifyStepOf } from "../src/app/pilot-verify.ts";
+import { observeAfterAbstain, poolHasGoalHit } from "../src/app/pilot-observe.ts";
+import { admitSelectorWithJsFor } from "../src/engine/surface.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, projectEffectivePolicy, waiverFor } from "../src/app/pilot-policy.ts";
 import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
@@ -3227,8 +3229,109 @@ async function scenarioObserveWaitTimeout(origin: string): Promise<void> {
     const hints = handoff["what_would_unblock"] as string[];
     assert.ok(hints[0]!.includes("动画/iframe") && !hints.join(" ").includes("换更具体的总目标"),
       `the first unblock hint points at animation/iframe/entry (got ${hints[0]!})`);
+    // 每 leg 至多一次（真驱动，不是状态面退让）：同一 leg 内再弃权一次，直接走今天的路径——
+    // run 级累计不变、不写新事实；第二次交接仍带 model_abstain（证明确实是弃权，而不是别的分支）。
+    const waitedBefore = rt.observeMsUsed;
+    assert.ok(waitedBefore > 0, "the first abstain paid one bounded wait");
+    assert.equal(rt.observeWaitUsed, true, "the leg flag is set after the first wait");
+    assert.equal(await rt.drive(), "low_confidence", "a second abstain in the same leg still stops low_confidence");
+    assert.equal(rt.observeMsUsed, waitedBefore, "the second abstain does not wait again (run accumulator unchanged)");
+    const secondEvidence = lastHandoffEvidence(events);
+    assert.equal("observe_wait" in secondEvidence, false, "the first wait's fact does not leak into the second handoff");
+    assert.ok("model_abstain" in secondEvidence, "the second round really was an abstain (the leg flag, not the model, removed the wait)");
   } finally {
     await rt.closeBrowser();
+    await stub.close();
+  }
+}
+
+/**
+ * 观察等待（安全阀）：目标词在页面上**不命中任何隐藏元素** → 不等待、不写 `observe_wait`，
+ * 回执与改前逐字节一致。两个臂：
+ *   A. `home.html` + 既有弃权基线（同 `scenarioLowConfidenceFacts` ①的夹具/goal/桩）——
+ *      stop/asks/steps 三项与既有回执相同，证据里没有 observe_wait 键，摘要不出现"已等"；
+ *   B. `observe-hidden.html` + 不命中它的目标词——页上**确有**隐藏的准入控件（宽判据"页面上
+ *      有隐藏控件就该等"会在这里误触发），但目标词不命中 → probe 判 absent、不等待。
+ * 以及可见侧护栏的纯函数断言：池里已有目标词命中时直接返回 null，连页面都不读。
+ */
+async function scenarioObserveNoTrigger(origin: string): Promise<void> {
+  // ① 可见侧护栏（纯函数面）：visibleHit ⇒ 不探测、不等待、不消费 leg 标记。
+  const guardedPool: Record<string, Elem> = { e1: { tag: "button", label: "Apply filters" } };
+  assert.equal(poolHasGoalHit(guardedPool, "Apply filters"), true,
+    "a visible pool hit is recognized from the drive pool alone");
+  const guardedCarrier = {
+    opts: { goal: "Apply filters" } as PilotOptions, hosts: null, forbidden: new Set<string>(),
+    ledger: {} as never, observeMsUsed: 0, observeWaitUsed: false, observeWaitFact: null,
+  };
+  const untouchedPage = { evaluate: () => { throw new Error("visible-side hit must skip the page probe"); } };
+  const guarded = await observeAfterAbstain(
+    guardedCarrier as never,
+    { page: untouchedPage, urlNow: "", goal: "" } as never,
+    guardedPool,
+    { kind: "low_confidence", asked: 1, pool: null } as never,
+    { mw: {} as never, confFloor: 0.5, ask: {} as never },
+  );
+  assert.equal(guarded, null, "the visible side already hits: the wait path returns before probing");
+  assert.equal(guardedCarrier.observeWaitUsed, false, "no leg budget is consumed when the visible side hits");
+  assert.equal(guardedCarrier.observeWaitFact, null, "the guard does not invent a wait fact");
+
+  // ② Arm A：既有 home.html 弃权基线（目标词 zerblonix/frobnicate 什么都不命中）。
+  const stub = await startDecisionStub({
+    type: "choice", name: "act", choice: "none", confidence: 0.98,
+    probabilities: [{ value: "<none>", probability: 0.98 }],
+  });
+  const home = await boot({ url: `${origin}/home.html`, goal: "zerblonix frobnicate", maxSteps: 2 }, stub.origin);
+  try {
+    assert.equal(await home.rt.drive(), "low_confidence", "the no-trigger arm still stops low_confidence");
+    assert.equal(home.rt.stepCount, 0, "no action is billed on the no-trigger path");
+    const handoff = lastHandoff(home.events);
+    const evidence = lastHandoffEvidence(home.events);
+    assert.equal("observe_wait" in evidence, false,
+      `no hidden goal hit = the evidence carries no observe_wait key at all (got ${Object.keys(evidence).join(",")})`);
+    const summary = String((handoff["why_stuck"] as Record<string, unknown>)["summary"]);
+    assert.equal(summary.includes("已等"), false, `the no-trigger summary never says "已等" (got ${summary})`);
+    // 基线 = 既有 scenarioLowConfidenceFacts ① 的同夹具/同 goal/同桩回执：stop/steps/asks 逐项一致。
+    await home.rt.finish(null);
+    const end = home.events.filter((e) => e["type"] === "pilot_end").pop();
+    assert.ok(end !== undefined, "the terminal summary is emitted");
+    assert.equal(end["stop_code"], "low_confidence", "baseline stop code is unchanged");
+    assert.equal(end["steps"], 0, "baseline step count is unchanged");
+    assert.equal(end["model_asks"], 1, "baseline ask count is unchanged (no extra re-ask without a trigger)");
+  } finally {
+    await home.rt.closeBrowser();
+  }
+  // ③ Arm B：页面上有隐藏的准入控件，但目标词不命中它——宽判据会误触发，目标判据不会。
+  const hiddenPage = await boot({ url: `${origin}/observe-hidden.html`, goal: "zerblonix frobnicate", maxSteps: 2 }, stub.origin);
+  try {
+    assert.equal(await hiddenPage.rt.drive(), "low_confidence", "a hidden control that does not match the goal is not a trigger");
+    const evidence = lastHandoffEvidence(hiddenPage.events);
+    assert.equal("observe_wait" in evidence, false, "the hidden non-matching control produces no observe_wait");
+    assert.equal(hiddenPage.rt.observeMsUsed, 0, "nothing was waited");
+    const page = await hiddenPage.rt.page();
+    const hiddenAdmitted = Number(await page.evaluate(((sel: string) => {
+      const g = globalThis as unknown as {
+        document: { querySelectorAll(s: string): ArrayLike<any> };
+        getComputedStyle(el: any): any;
+      };
+      let n = 0;
+      for (const e of Array.from(g.document.querySelectorAll(sel))) {
+        const r = e.getClientRects();
+        let box = false;
+        for (let k = 0; k < r.length; k++) if (r[k].width > 0 && r[k].height > 0) { box = true; break; }
+        let vis = true;
+        if (typeof e.checkVisibility === "function") vis = box && e.checkVisibility({ checkVisibilityCSS: true, checkOpacity: false });
+        else {
+          const cs = g.getComputedStyle(e);
+          vis = cs.display !== "none" && cs.visibility !== "hidden" && box;
+        }
+        if (!vis) n += 1;
+      }
+      return n;
+    }) as unknown, admitSelectorWithJsFor()));
+    assert.ok(hiddenAdmitted >= 1,
+      `the fixture really carries a hidden admitted control (got ${String(hiddenAdmitted)}) — a broad "any hidden control" trigger would fire here`);
+  } finally {
+    await hiddenPage.rt.closeBrowser();
     await stub.close();
   }
 }
@@ -3308,6 +3411,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["抽池 0 行 + 主帧内建被换 → page_builtins_clobbered 零动作停（合成面）", scenarioClobberedPoolStops],
   ["观察等待：抽池时隐藏的目标出现后重问并执行（有界、不耗步）", scenarioObserveWaitReveal],
   ["观察等待：目标永久不可见 → 有界等待后显式 low_confidence + 证据", scenarioObserveWaitTimeout],
+  ["观察等待：不触发 = 零 observe_wait（目标词不命中隐藏元素；隐藏控件非目标不误判）", scenarioObserveNoTrigger],
 ];
 
 async function main(): Promise<number> {

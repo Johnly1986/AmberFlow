@@ -105,8 +105,10 @@ export const PILOT_OBSERVE_WAIT_MS = 7_000;
 export const PILOT_OBSERVE_POLL_MS = 500;
 
 /**
- * 观察等待的 **run 级**总预算（毫秒）：跨 leg 累计（`PilotRuntimeState.observeMsUsed`），
- * 用完后新的 abstain 直接走今天的路径。每 leg 至多一次等待，run 级预算才是有界性的兜底。
+ * 观察等待的 **run 级总预算**（毫秒）——**不是 per-leg 上限**：跨 leg 累计
+ * （`PilotRuntimeState.observeMsUsed`），用完后新的 abstain 直接走今天的路径。
+ * 每 leg 至多一次由 `observeWaitUsed` 保证；per-leg cap 在"每 leg 至多一次"下恒不生效，
+ * 真正需要兜底的是跨 leg 的总量，所以预算挂在这一层。
  */
 export const PILOT_OBSERVE_BUDGET_MS = 14_000;
 

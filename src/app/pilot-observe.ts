@@ -194,7 +194,7 @@ function hiddenElemOf(row: HiddenRow): Elem {
 }
 
 /** 可见侧：驾驶池里有没有目标词命中（池内元素按构造都可见，不再读页面）。 */
-function poolHasGoalHit(pool: ElemPool, goal: string): boolean {
+export function poolHasGoalHit(pool: ElemPool, goal: string): boolean {
   for (const el of Object.values(pool)) if (goalRelevant(el, goal)) return true;
   return false;
 }
@@ -279,5 +279,8 @@ export async function observeAfterAbstain(
     mw: seam.mw, page: b.page, goal: b.goal, elems: rePool.elems, forbidden: carrier.forbidden,
     notes: carrier.ledger.notesFor(rePool.elems), confFloor: seam.confFloor, hosts: carrier.hosts, ask: seam.ask,
   });
+  // 已知偏差（本批不改）：重问仍弃权时 `model_abstain.pool_size` 仍是**重抽前**的驾驶池规模——
+  // 弃权票的 `pool` 为 null（拿不到重问池的规模），且既有断言要求它与 `observation.pool_size`
+  // 是同一次读数。等待事实由 `observe_wait`（waited_ms/found）承载，不靠池规模表达。
   return mergedVote(again, base.asked + again.asked);
 }

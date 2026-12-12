@@ -72,8 +72,12 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 - **证据与归因**：`why_stuck.evidence` 增可选 `observe_wait = {trigger,waited_ms,polls,found,
   probe}`（不加顶层键、不动桥 cap 表）；`whyStuckSummary` 的观察等待方向句压过通用弃权方向，
   `what_would_unblock` 的 `low_confidence` 第一条指向动画/iframe/换入口，而不是调题面。
-- **lane**：`verify:pilot` 74/74（新增两场景：隐藏目标出现后重问并执行 / 永久不可见时有界
-  等待后显式 `low_confidence` + 证据）；场景页为本地静态 fixture。
+  已知时点：重问后仍弃权时，`model_abstain.pool_size` / `observation.pool_size` 仍按**触发
+  弃权时**的驾驶池读数记录（弃权票 `pool` 为 null，拿不到重问池规模）——`observe_wait.
+  waited_ms/found` 才是等待事实。
+- **lane**：`verify:pilot` 75/75（新增三场景：隐藏目标出现后重问并执行 / 永久不可见时有界
+  等待后显式 `low_confidence` + 证据 / **不触发安全阀**——目标词不命中隐藏元素时证据里没有
+  `observe_wait` 键，且有隐藏准入控件但不命中目标时仍不误触发）；场景页为本地静态 fixture。
 
 ### 已知问题（非本批引入）
 
