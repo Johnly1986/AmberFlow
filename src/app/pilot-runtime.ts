@@ -342,7 +342,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       need = valueNeedOf(el, pick.ref);
       const prev = this.valueNeed ?? this.lastValueNeed;
       const gate = bindValueFor({ slots: this.slots, need, el, pool: pick.pool, prev });
-      if (gate.kind === "needs_value") { this.valueNeed = need; return { stop: "needs_value" }; }
+      // 缺值是交接事件，不是本状态的直接停：结果走 `needs-value` 边到 handoff 叶。
+      if (gate.kind === "needs_value") { this.valueNeed = need; b.stopCode = "needs_value"; return { result: "needs-value" }; }
       drift = gate.drift;
       bind = { value: gate.value };
     }
