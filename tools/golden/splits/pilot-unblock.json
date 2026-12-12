@@ -1,0 +1,14 @@
+{
+  "_doc": "纯搬移等价 manifest（tools/split-check.ts）：files→symbols→源码文本 sha256。拆分 PR 只许改 files 路径，hash 必须不变。文件名以 _ 开头的被 --check 跳过。",
+  "id": "pilot-unblock",
+  "note": "pilot-contract 纯搬移：PilotUnblockContext/baseUnblockHints/unblockHintsFor 逐字节搬到 pilot-unblock.ts（hash 录制自搬移前文本；只改 files 路径，hash 不动）。其余 56 个顶层符号仍在 pilot-contract.ts，不属于本次搬移，未纳入本 manifest。",
+  "files": {
+    "src/app/pilot-unblock.ts": {
+      "symbols": {
+        "baseUnblockHints": "1c4c99cefc904a7381d9a89c48e67b026c5740396fdec6f9e29f60f7d464ce87",
+        "PilotUnblockContext": "9d325c46a80c7482efcbf1cd655cc4987f35485e8d0e6bce3bbb7c6e68de78a2",
+        "unblockHintsFor": "34976eb8fff4609f22f36cf9041ef032502adaed1f85e1a65e1d6388266d2e19"
+      }
+    }
+  }
+}
