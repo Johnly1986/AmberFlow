@@ -22,6 +22,8 @@ import { PilotLedger } from "./pilot-ledger.ts";
 import { PilotAskAdapter } from "./pilot-ask-adapter.ts";
 import { PilotStateCapture } from "./pilot-state-capture.ts";
 import { PilotTraceWriter } from "./pilot-trace-writer.ts";
+import { PilotStateTrace } from "./pilot-state-trace.ts";
+import type { TreeStateEvent } from "../engine/decision-tree.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
 import type { DrivingStep } from "./pilot-tree.ts";
 import type { EnvelopeStop } from "./pilot-evidence.ts";
@@ -49,6 +51,8 @@ export abstract class PilotRuntimeState {
   protected ctxHolder: Ctx | null = null;
   protected traceRef: AppTrace | null = null;
   protected traceWriter: PilotTraceWriter | null = null;
+  /** 逐状态证据写入器（首次状态求值才创建；与动作行共用 traceWriter 的同一个流）。 */
+  private stateTrace: PilotStateTrace | null = null;
   protected readonly recordSink: ((line: PilotRecordLine) => void) | null;
   protected readonly stateCapture: PilotStateCapture | null;
   resumeHint: string | null = null;
@@ -175,4 +179,17 @@ export abstract class PilotRuntimeState {
   protected log(line: string): void {
     this.sink.respond({ type: "log", unsolicited: true, line });
   }
+
+  /**
+   * walker 的逐状态观察钩子（`driveOnce` 把它传给 `walkTree`）：落 `type:"state"` 行。
+   * 与动作行共用同一份 trace 流——顺序、写失败降级、关流都只有一套；写入器懒创建，
+   * 没有驾驶就不在用户目录留空文件。
+   */
+  protected readonly onState = (e: TreeStateEvent): void => {
+    this.stateTrace ??= new PilotStateTrace((line) => this.traceWriter?.record(line), (l) => this.log(l));
+    this.stateTrace.record(e);
+  };
+
+  /** 本次 run 的 state 行是否因上限停写（`finish` 写进 pilot-end 的 `state_trace_truncated`）。 */
+  get stateTraceTruncated(): boolean { return this.stateTrace?.truncatedByLimit === true; }
 }

@@ -6,7 +6,7 @@
  * 主文件保持可读——这里没有任何驾驶语义。
  */
 import fs from "node:fs";
-import type { PilotRecordLine } from "./pilot-contract.ts";
+import type { PilotRecordLine, PilotStateRecord } from "./pilot-contract.ts";
 
 export class PilotTraceWriter {
   private stream: fs.WriteStream | null = null;
@@ -21,8 +21,11 @@ export class PilotTraceWriter {
     this.log = log;
   }
 
-  /** 追加一行；写失败后永久停用（后续调用是 no-op）。 */
-  record(line: PilotRecordLine): void {
+  /**
+   * 追加一行；写失败后永久停用（后续调用是 no-op）。`state` 行与动作行共用**同一个流**：
+   * 一份文件只有一套顺序与 close，不另开第二个 append 流（两流交错会丢行序）。
+   */
+  record(line: PilotRecordLine | PilotStateRecord): void {
     if (this.failed || this.closed) return;
     try {
       let stream = this.stream;

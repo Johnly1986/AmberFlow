@@ -76,6 +76,20 @@ export type TreeOutcome =
   | { readonly kind: "suspend"; readonly reason: string };
 
 /**
+ * 一次状态求值的观察事实（`opts.onState` 的入参）：**只描述已发生的事**，不是新的出口面。
+ * `result` 仅 `outcome:"result"` 时出现（该 kind 的闭集结果）；stop/suspend 的码不在事件里
+ * ——停因闭集与挂起理由由调用方裁决，观察面不复制第二份。
+ */
+export interface TreeStateEvent {
+  readonly id: string;
+  readonly kind: TreeStateKind;
+  readonly outcome: "result" | "stop" | "suspend";
+  readonly result?: string;
+  /** 本次状态求值的墙钟耗时（毫秒；含状态实现里的浏览器/模型等待）。 */
+  readonly ms: number;
+}
+
+/**
  * 加载期校验（挂载 = 校验后装配，无运行时调度器）。
  * 返回问题清单，空数组 = 通过。四类问题都是**结构性**的：状态重复 / kind 越界 /
  * 结果无出边 / 边指向不存在的东西。
@@ -131,23 +145,41 @@ function compile(tree: DecisionTree): Map<string, Map<string, string>> {
  *
  * `opts.shouldContinue`：每状态求值前询问一次，返回 false 即收尾（把预算边界钉在调用方，
  * 让"一次 walk 一次动作"不因树变深而通胀）。`opts.maxStates` 是防未收敛的硬上限。
+ * `opts.onState` 是**纯观察**钩子：每次求值之后（含走到 stop/suspend 的那次）调用一次，
+ * 抛错被吞——诊断证据不得改变出口、预算或路由。
  */
 export async function walkTree<B extends object>(
   tree: DecisionTree,
   handlers: Record<string, TreeHandler<B>>,
   board: B,
-  opts: { shouldContinue?: () => boolean; maxStates?: number } = {},
+  opts: {
+    shouldContinue?: () => boolean;
+    maxStates?: number;
+    onState?: (e: TreeStateEvent) => void;
+  } = {},
 ): Promise<TreeOutcome> {
   const problems = validateTree(tree);
   if (problems.length > 0) throw new Error(`决策树非法（${tree.name}）：${problems.join("；")}`);
   const edges = compile(tree);
+  const kinds = new Map(tree.states.map((s) => [s.id, s.kind] as const));
   const cap = opts.maxStates ?? 32;
   let id = tree.entry;
   for (let n = 0; n < cap; n += 1) {
     if (opts.shouldContinue !== undefined && !opts.shouldContinue()) return { kind: "exit" };
     const h = handlers[id];
     if (h === undefined) throw new Error(`状态 ${id} 没有实现（${tree.name}）`);
+    const at = Date.now();
     const out = await h(board);
+    const kind = kinds.get(id);
+    if (opts.onState !== undefined && kind !== undefined) {
+      const outcome: TreeStateEvent["outcome"] = "result" in out ? "result" : "stop" in out ? "stop" : "suspend";
+      try {
+        opts.onState({
+          id, kind, outcome, ms: Date.now() - at,
+          ...("result" in out ? { result: out.result } : {}),
+        });
+      } catch { /* 观察钩子失败不得改变驾驶结论 */ }
+    }
     if ("stop" in out) return { kind: "stop", code: out.stop };
     if ("suspend" in out) return { kind: "suspend", reason: out.suspend };
     const next = edges.get(id)?.get(out.result);

@@ -32,16 +32,21 @@ import { abstainReasonOf as abstainReasonName } from "../src/app/pilot-attributi
 import { projectPilotIntent } from "../src/app/pilot-intent.ts";
 import {
   LOW_CONFIDENCE_KINDS, PILOT_AWAIT_ATTEST, PILOT_STOP_CODES, drivingGoalText, unblockHintsFor,
-  type ObservationFacts, type PilotHandoff, type PilotOptions,
+  type ObservationFacts, type PilotHandoff, type PilotOptions, type PilotStateRecord,
 } from "../src/app/pilot-contract.ts";
 import {
   abstainVoteOf, handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts,
   topPicksOf, topStopFacts, weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
 import { BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, identityLabelOf } from "../src/app/pilot-tree.ts";
-import { TREE_EXIT, validateTree, walkTree, type DecisionTree, type StateOutcome } from "../src/engine/decision-tree.ts";
+import {
+  TREE_EXIT, TREE_STATE_KINDS, validateTree, walkTree, type DecisionTree, type StateOutcome, type TreeStateEvent,
+} from "../src/engine/decision-tree.ts";
 import { DEFAULT_CONF_FLOOR } from "../src/support/config-schema.ts";
 import { projectHandoff } from "../src/app/session-driver.ts";
+import { detectRecordKind, readPilotTrace } from "../src/app/session-export.ts";
+import { recordRowFromPilotLine } from "../src/app/pilot-record.ts";
+import { PilotStateTrace, STATE_TRACE_MAX_ROWS } from "../src/app/pilot-state-trace.ts";
 import { goalRelevant, verifyStepOf } from "../src/app/pilot-verify.ts";
 import { mergePolicy, pilotCallerPolicyProblem, pilotPolicyProblem, projectEffectivePolicy, waiverFor } from "../src/app/pilot-policy.ts";
 import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
@@ -2975,6 +2980,103 @@ async function scenarioEvidenceKeysPriority(_origin: string): Promise<void> {
 }
 
 /**
+ * 逐状态证据：一次 walk 的每个状态求值都落一条 `pilot-trace.jsonl` 的 `type:"state"` 行
+ * （`id`/`kind`/`outcome`/`result?`/`ms`），但它是**纯观察**——驱动回执与停因/交接逐字节不变；
+ * `state` 行也不进会话 record、不参与导出动作复原。
+ */
+async function scenarioStateTrace(origin: string): Promise<void> {
+  const { rt, events } = await boot({
+    url: `${origin}/offscreen.html`, goal: "Click the bottom target link",
+    finalSignal: { css_exists: "#detail" }, maxSteps: 3,
+  });
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "final_signal_held", `the rule pick reaches the final signal: ${JSON.stringify(lastHandoffOrEmpty(events)).slice(0, 300)}`);
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1, "one driving step");
+    assert.equal(events.filter((e) => e["type"] === "handoff").length, 0, "no handoff for a reachable target");
+    // ④ 回执等价：动作行字段与本场景的固定基线逐字段一致（耗时/端口不属语义）。
+    const receipt = { ...drives[0]! };
+    delete receipt["elapsed_ms"];
+    receipt["url"] = String(receipt["url"]).replace(origin, "<ORIGIN>");
+    assert.deepEqual(receipt, {
+      type: "drive", ok: true, step: 1, picked_by: "rule", pick_authority: "rule", route_kind: "on-route",
+      op: "click", target: "Bottom target link", ref: "e0", changed: true, resolved_via: "ref-lock",
+      url: "<ORIGIN>/detail.html",
+    }, "the drive receipt is byte-identical to the pre-state-line baseline");
+
+    // ①/② state 行存在、形状完整、有界（一段 = 一次 drive；每次 walk ≤ walker 的 32 状态上限）。
+    // 先求值收尾（关 trace 流）再读盘：读数与写入解耦，不靠"流已经 flush"的时序假设。
+    await rt.finish(stop);
+    const tracePath = path.join(rt.outDir, "pilot-trace.jsonl");
+    let rows: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(tracePath)) {
+        rows = fs.readFileSync(tracePath, "utf-8").split("\n").filter((line) => line.trim() !== "")
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        if (rows.filter((r) => r["type"] === "state").length >= 4) break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const stateRows = rows.filter((r) => r["type"] === "state");
+    assert.equal(stateRows.length, 4, "select→resolve→invoke→verify：每个状态求值一条");
+    assert.ok(stateRows.length <= 32, "≤ 32 行/段（walker maxStates 缺省 32）");
+    assert.deepEqual(stateRows.map((r) => r["kind"]),
+      ["select-tool", "resolve-param", "invoke", "verify-step"], "状态求值顺序与树上的路由一致");
+    for (const [i, row] of stateRows.entries()) {
+      assert.equal(typeof row["id"], "string", `state[${i}].id is a string`);
+      assert.ok((TREE_STATE_KINDS as readonly string[]).includes(String(row["kind"])), `state[${i}].kind in the closed set`);
+      assert.ok(["result", "stop", "suspend"].includes(String(row["outcome"])), `state[${i}].outcome in the closed set`);
+      assert.equal(typeof row["result"], "string", `state[${i}].result is the closed-set result`);
+      assert.ok(typeof row["ms"] === "number" && Number.isFinite(row["ms"]) && row["ms"] >= 0, `state[${i}].ms is a non-negative number`);
+      // ③ state 行不是动作行：映射面必须给 null（防将来有人把诊断事实映射成 record 步）。
+      assert.equal(recordRowFromPilotLine(row as never), null, `state[${i}] never maps to a session record action`);
+    }
+    // 导出链同判：state 行是证据不是"未知行型"；首行是 state 也不改变格式判别。
+    const trace = readPilotTrace(tracePath);
+    assert.deepEqual(trace.problems, [], "state rows are evidence rows, not unknown record types");
+    assert.equal(trace.actions.length, 1, "only the drive row restores an action");
+    assert.equal(detectRecordKind(tracePath), "pilot", "format detection skips the leading state rows");
+    // 有界运行不出现截断事实（键只在超限时出现）。
+    const end = JSON.parse(fs.readFileSync(path.join(rt.outDir, "pilot-end.json"), "utf-8")) as Record<string, unknown>;
+    assert.equal("state_trace_truncated" in end, false, "a bounded run carries no state_trace_truncated");
+  } finally {
+    await rt.closeBrowser();
+  }
+  // walker 侧的结构性有界：一次 walk 的事件数 ≤ maxStates，且观察钩子抛错不改变出口。
+  const loop: DecisionTree = {
+    name: "loop", entry: "a", states: [{ id: "a", kind: "invoke" }],
+    // 所有声明结果都回边到自身：校验通过，只有 maxStates 能收住它。
+    edges: ["changed", "no-change", "failed", "rejected", "denied"].map((result) => ({ from: "a", result, to: "a" })),
+  };
+  const seen: TreeStateEvent[] = [];
+  await assert.rejects(
+    walkTree(loop, { a: async () => ({ result: "changed" }) }, {}, { maxStates: 5, onState: (e) => seen.push(e) }),
+    /超过 5 个状态未收敛/, "a non-converging tree still stops at maxStates",
+  );
+  assert.equal(seen.length, 5, "one event per evaluated state, bounded by maxStates");
+  const stopping: DecisionTree = { name: "stop", entry: "h", states: [{ id: "h", kind: "handoff" }], edges: [] };
+  const fastEv: TreeStateEvent[] = [];
+  const stopped = await walkTree(stopping, { h: async () => ({ stop: "stuck_inert" }) }, {}, { onState: (e) => fastEv.push(e) });
+  assert.equal(stopped.kind, "stop", "the observation hook does not change the walk exit");
+  assert.deepEqual(fastEv.map((e) => e.outcome), ["stop"], "the stop exit is observed once");
+  const survived = await walkTree(stopping, { h: async () => ({ stop: "stuck_inert" }) }, {},
+    { onState: () => { throw new Error("hook boom"); } });
+  assert.equal(survived.kind, "stop", "a throwing observation hook is swallowed (diagnostics never drive)");
+  // 单 run 总量上限：超出即停写并置事实；写失败只降级，不抛出。
+  const written: PilotStateRecord[] = [];
+  const capped = new PilotStateTrace((line) => written.push(line), () => { /* 截断日志不参与断言 */ });
+  for (let i = 0; i < STATE_TRACE_MAX_ROWS + 5; i += 1) {
+    capped.record({ id: "s", kind: "invoke", outcome: "result", result: "changed", ms: 0 });
+  }
+  assert.equal(written.length, STATE_TRACE_MAX_ROWS, "the run-wide state-row cap holds exactly");
+  assert.equal(capped.truncatedByLimit, true, "the cap leaves a truncation fact for pilot-end");
+  const failing = new PilotStateTrace(() => { throw new Error("ENOSPC"); }, () => { /* 失败日志不参与断言 */ });
+  failing.record({ id: "s", kind: "invoke", outcome: "result", result: "changed", ms: 0 });
+  assert.equal(failing.truncatedByLimit, false, "a write failure degrades quietly (not a truncation fact)");
+}
+
+/**
  * 抽池 0 行 + 主帧抽池 pass 传输失败（页面内建被换）：driver 面必须以该码结构化停。
  * 合成面——只替身浏览器腿（抽池结果 + middleware 的帧失败事实），选点状态走真实实现：
  * 点名/规则/模型票都排在传输事实之后，因此这条停没有任何候选级参与。
@@ -3071,6 +3173,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["停驶恢复：resume_actions 自证唯一 + 只对 model-unsure", scenarioResumeActionsPure],
   ["歧义恢复：target_ambiguous 带自证 hint + skip", scenarioAmbiguityResumeActions],
   ["离屏目标：滚入视口再点（不交接）", scenarioOffscreenRescue],
+  ["逐状态证据：state 行有界且不改变回执/record 映射", scenarioStateTrace],
   ["抽池 0 行 + 主帧内建被换 → page_builtins_clobbered 零动作停（合成面）", scenarioClobberedPoolStops],
 ];
 

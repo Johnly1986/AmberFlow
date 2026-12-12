@@ -15,6 +15,7 @@
  */
 import type { PilotIntentSpec } from "./pilot-intent.ts";
 import type { RowFactsSpec } from "./row-facts-spec.ts";
+import type { TreeStateKind } from "../engine/decision-tree.ts";
 // 会话注入 seam 的类型面走 type-only import：契约叶子不得因这一字段把执行器/决策/浏览器
 // 那一串运行期模块拖进加载图（pilot-contract 被 CLI/导出面单独加载时也要能零副作用）。
 import type { BrowserSession } from "../engine/executor.ts";
@@ -454,6 +455,21 @@ export interface PilotRescueOutcomeRecord {
 }
 
 export type PilotRecordLine = PilotStepRecord | PilotHandoffRecord | PilotCommandRecord | PilotRescueOutcomeRecord;
+
+/**
+ * 逐状态求值证据行（`pilot-trace.jsonl` 的 `type:"state"`）：walker 的 `onState` 原样落盘。
+ * **诊断事实，不是动作行**——不进 `PilotRecordLine`、不进会话 record（`recordRowFromPilotLine`
+ * 只认 `type:"drive"`），也不参与 export 的动作复原。形状与 `TreeStateEvent` 同源。
+ */
+export interface PilotStateRecord {
+  type: "state";
+  id: string;
+  kind: TreeStateKind;
+  outcome: "result" | "stop" | "suspend";
+  result?: string;
+  /** 本次求值耗时（毫秒）。 */
+  ms: number;
+}
 
 /** 风险豁免条目（P3-2 消费；声明期授权，不挂起）。 */
 export interface PilotRiskWaiver {

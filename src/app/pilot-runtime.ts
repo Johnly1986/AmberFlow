@@ -196,6 +196,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     const out = await walkTree(BROWSER_TREE, handlers, board, {
       // 预算边界钉在调用方：一次 walk 一次动作尝试（状态再多也不通胀）。
       shouldContinue: () => this.stepCount < this.maxSteps,
+      onState: this.onState,
     });
     if (out.kind === "suspend") return out.reason === "await-consult" ? PILOT_AWAIT_CONSULT : PILOT_AWAIT_PICK;
     if (out.kind === "stop") return out.code as PilotStopCode;
@@ -767,6 +768,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       handoffCount: this.handoffCount, fallbackCount: this.fallbackCount, driverMode: this.driverMode,
       failedAsks, cache, url: (() => { try { return urlOf(this.session?.page as never); } catch { return ""; } })(),
       attached: this.attached, expectUrl: this.expectUrl, outDir: this.outDir, note, lastError: this.lastError,
+      stateTraceTruncated: this.stateTraceTruncated,
     });
     if (!writePilotEnd(this.outDir, summary as unknown as Record<string, unknown>, this.opts.artifactTag)) this.log("pilot-end write failed");
     this.shadowRecorder?.flush(this.outDir);

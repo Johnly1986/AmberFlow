@@ -36,6 +36,8 @@ export interface PilotEndInput {
   outDir: string;
   note: { code: string; reason: string } | null;
   lastError: string | null;
+  /** 逐状态证据是否因行数上限停写（true 才出现 `state_trace_truncated`）。 */
+  stateTraceTruncated: boolean;
 }
 
 export function pilotEndSummary(input: PilotEndInput): Record<string, unknown> {
@@ -63,6 +65,7 @@ export function pilotEndSummary(input: PilotEndInput): Record<string, unknown> {
     url: input.url,
     ...(input.attached ? { attached: true } : {}),
     ...(input.expectUrl === null ? {} : { expect_url: input.expectUrl }),
+    ...(input.stateTraceTruncated ? { state_trace_truncated: true } : {}),
     out_dir: input.outDir,
     ...(input.note !== null ? { code: input.note.code, reason: input.note.reason } : {}),
     ...(input.lastError !== null ? { last_error: input.lastError } : {}),

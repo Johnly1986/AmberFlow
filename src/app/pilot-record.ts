@@ -9,7 +9,8 @@
  *
  * 纪律：
  *   - 只映射**已发生的动作事实**；`handoff`/`command` 行不写会话 record（pilot trace 已存，
- *     且 export 不需要它们）；
+ *     且 export 不需要它们）；`state` 行是逐状态诊断事实，同样**不进**会话 record——
+ *     它没有动作、没有 `op`，映射成动作行会让 export/复现凭空多出一步；
  *   - `fill/select` 的值不在轨迹里（pilot 不落明文），映射后仍没有值——导出器按缺值处理；
  *   - `observe_hints` 来自 `suggestHints`（同一 `hintMatch` 自证），有界 ≤4，供导出照抄；
  *   - 不补 `i`/`ts`：序号由会话 record 的 `recordAction` 统一发，适配器只交事实。

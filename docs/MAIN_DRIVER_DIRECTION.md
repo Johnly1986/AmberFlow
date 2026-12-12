@@ -41,7 +41,8 @@
 ### 1.2 五个断点（本建议的起点；均为可复现事实，不是推断）
 
 **A. 产物链是断的——「走查产出 app.mjs」今天不成立。**
-走查驾驶的轨迹写 `pilot-trace.jsonl`（`type:"drive"` / `handoff` / `command` 行），
+走查驾驶的轨迹写 `pilot-trace.jsonl`（`type:"drive"` / `handoff` / `command` / `state` 行；
+`state` 是逐状态求值的诊断事实，不进会话 record、不参与导出），
 `session-driver.ts` 明写「不写会话 `--record` 流」；而 `session export` 的 `readRecord`
 只认**顶层 `op`** 的动作行，遇到 pilot 行直接记 `problem`。两条路都坏：
 指向 pilot trace = 整文件判错；指向空会话 record = 安静写出 `steps:0` 的骨架且 `ok:true`。

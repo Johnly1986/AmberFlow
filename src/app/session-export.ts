@@ -264,8 +264,8 @@ export function readRecord(file: string): {
 
 /**
  * 轨迹格式判别：pilot trace 的 `type:"drive"` 行把动作放在 `action` 子对象里，没有顶层
- * `op`；会话 `--record` 的动作行一定有顶层 `op`。只读首条非空行，空/坏文件按会话格式
- * 交给 `readRecord` 如实报问题。
+ * `op`；会话 `--record` 的动作行一定有顶层 `op`。`state` 是纯诊断行（可能先于动作落盘），
+ * 跳过它继续找首个能定性的行；空/坏文件按会话格式交给 `readRecord` 如实报问题。
  */
 export function detectRecordKind(file: string): "session" | "pilot" {
   let raw: string;
@@ -276,6 +276,7 @@ export function detectRecordKind(file: string): "session" | "pilot" {
     try {
       const parsed: unknown = JSON.parse(text);
       if (!isObj(parsed)) return "session";
+      if (parsed["type"] === "state") continue;
       if (parsed["type"] === "drive" && !("op" in parsed)) return "pilot";
       if (parsed["type"] === "handoff" || parsed["type"] === "command") return "pilot";
       return "session";
@@ -289,9 +290,9 @@ export function detectRecordKind(file: string): "session" | "pilot" {
 /**
  * 读 pilot 自己的 `pilot-trace.jsonl`（没有会话 `--record` 时的兼容入口）。
  *
- * 只认 `type:"drive"` 行的 `action` 子对象；`handoff`/`command` 行是证据不是动作，跳过。
- * 形状映射与会话 record 适配器（`pilot-record.recordRowFromPilotLine`）保持同一组字段，
- * 出口仍是 `RecordedAction`，导出器不需要知道来源。
+ * 只认 `type:"drive"` 行的 `action` 子对象；`handoff`/`command`/`state` 行是证据不是动作，跳过
+ * （`state` = 逐状态诊断事实，见 `pilot-state-trace`）。形状映射与会话 record 适配器
+ * （`pilot-record.recordRowFromPilotLine`）保持同一组字段，出口仍是 `RecordedAction`。
  */
 export function readPilotTrace(file: string): {
   problems: string[];
@@ -323,7 +324,7 @@ export function readPilotTrace(file: string): {
       return;
     }
     const type = parsed["type"];
-    if (type === "handoff" || type === "command") return;   // 证据行，不是动作
+    if (type === "handoff" || type === "command" || type === "state") return;   // 证据行，不是动作
     if (type !== "drive") {
       problems.push(`line ${idx + 1}: unknown pilot record type ${JSON.stringify(type)}`);
       return;
