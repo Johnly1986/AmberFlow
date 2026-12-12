@@ -278,6 +278,32 @@ test('session drive：参数闭集（goal/max_steps/driver/cmd/conf_floor）', a
   })
 })
 
+test('session drive：expect_arrival 声明式到站上桥（host+path 命中即停，不付模型票）', async () => {
+  // 线路按**原始请求行**匹配：桥没把 expect_arrival 放进 body 时这条路由不命中，
+  // 缺省 fake 回 {ok:true}——`status` 断言就会红（证明真的透传，而不是桥自造键）。
+  await withHarness({
+    routes: [{
+      type: 'drive',
+      lineIncludes: '"expect_arrival":"/maps"',
+      respond: {
+        ok: true, status: 'handoff', stop_code: 'low_confidence', url: 'https://www.google.com/maps',
+        steps: 2, model_asks: 0, pilot: true, attached: true, terminal: false,
+        handoff: { step_id: 2, stop_code: 'low_confidence', url: 'https://www.google.com/maps' },
+      },
+    }],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive', goal: 'switch to Maps', expect_arrival: '/maps' })
+    assert.equal(r.ok, true)
+    assert.equal(r.status, 'handoff', 'the declared arrival reaches the engine and stops there')
+    assert.equal(r.stop_code, 'low_confidence', 'arrival keeps the existing stop code (arrival ≠ completion)')
+    assert.equal(r.model_asks, 0, 'an arrival stop pays no model call')
+    // 「给了但空」是桥本地 config_error（缺省才透传）。
+    const empty = await h.call({ op: 'drive', goal: 'switch to Maps', expect_arrival: '   ' })
+    assert.equal(empty.ok, false)
+    assert.equal(empty.code, 'config_error')
+  })
+})
+
 test('session drive：不带 goal 透传引擎（未决交接 → handoff_open，桥不本地拒绝）', async () => {
   await withHarness({
     routes: [{

@@ -1295,6 +1295,11 @@ export function apply(ctx: Context, config: Config): void {
         type: 'string',
         description: 'drive: expected URL substring; stops with off_task_page when the current URL lacks it (no model call).',
       },
+      expect_arrival: {
+        type: 'string',
+        description: 'drive: declarative arrival (host+path only, e.g. "/maps"); a hit stops with low_confidence + '
+          + 'arrival_suspected (no model call) — arrival is not completion: declare final_signal to finish.',
+      },
       driver: {
         type: 'string', enum: BRIDGE_DRIVE_DRIVERS,
         description: 'drive: model (default, one vote per step) | agent (waits for resume{hint} per step, 0 model calls).',

@@ -283,6 +283,11 @@ export interface SessionToolArgs {
   conf_floor?: number
   /** drive：任务页 URL 子串（每轮驾驶前不含即 off_task_page）。 */
   expect_url?: string
+  /**
+   * drive：声明式到站（与 `pilot --expect-arrival` 同义；只比 URL 的 host+path）。
+   * 命中即停、不付模型票；停因仍是 `low_confidence` + arrival-suspected（到站 ≠ 完成）。
+   */
+  expect_arrival?: string
   /** drive：决策驱动档——model（模型投票，缺省）| agent（每步等 resume 点名，零模型票）。 */
   driver?: BridgeDriveDriver
   /** drive：槽位值（k=v 字符串；值只来自调用方显式给，桥不猜）。 */
@@ -1955,6 +1960,13 @@ export class SessionManager {
         throw new SessionToolError('config_error', 'expect_url must be a non-empty string when present')
       }
       body['expect_url'] = args.expect_url
+    }
+    // 声明式到站：与 expect_url 同型（引擎在开浏览器前校验形状：路径级、禁 query/fragment）。
+    if (args.expect_arrival !== undefined) {
+      if (!nonEmpty(args.expect_arrival)) {
+        throw new SessionToolError('config_error', 'expect_arrival must be a non-empty string when present')
+      }
+      body['expect_arrival'] = args.expect_arrival
     }
     if (args.driver !== undefined) {
       if (!(BRIDGE_DRIVE_DRIVERS as readonly string[]).includes(args.driver)) {

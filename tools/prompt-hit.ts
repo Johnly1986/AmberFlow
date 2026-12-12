@@ -994,9 +994,10 @@ const BRIDGE_DESC_MAX_CHARS = 800;
     }
     }
   });
-  // 基线 104 条（桥面盘点值）：数量漂移只 warn——桥面新增工具描述是正常演进，重审长度预算后
-  // 同步本基线（P3-3 四个参数描述 + W-INTENT-1a 的 drive.intent + drive.row_facts + 会话 act 的 post；全部 < 800）。
-  const BRIDGE_DESC_BASELINE = 104;
+  // 基线 105 条（桥面盘点值）：数量漂移只 warn——桥面新增工具描述是正常演进，重审长度预算后
+  // 同步本基线（P3-3 四个参数描述 + W-INTENT-1a 的 drive.intent + drive.row_facts + 会话 act 的 post
+  // + drive.expect_arrival；全部 < 800）。
+  const BRIDGE_DESC_BASELINE = 105;
   if (descriptions.length !== BRIDGE_DESC_BASELINE) {
     bridgeWarnings.push(`bridge_desc: description 数量 ${descriptions.length}/${BRIDGE_DESC_BASELINE} 与基线不同——新增/删除桥面描述需重审长度预算`);
   }

@@ -620,13 +620,17 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - **主驾优先（产品默认路径）**：会话尚未首次 `drive` 前，`open`/`goto`/`observe`/`explore`/`act` 的**成功**回执各带一行 `advisory`（`next: op:"drive" …`，同一个字符串，桥侧状态位 `driveStarted` 置位即消失）。首个成功 `drive`（完成/交接/咨询都算）置位。例外的可命名条件只有三条：交接已开（`handoff`/`handoff_open` 指向 `observe`/`act`）、决策源不可用（`amberflow_status` 的 decision / ask probe）、以及 `read`/`extract` 取数（始终可用）。**页面结构未知先 `explore`**：一次只读测量拿到候选行、自证 hint、路线类与确定性建议入口，再 `drive` 同一页。**已知下一步也要先 `drive`**：点名入口是交接后的 `drive_command{cmd:"resume",hint}`，不是 `act`；桥不拒绝手工 `act`（默认 ≠ 禁止），但未驾驶前它会带提醒。
 - `{"op":"open","url":"…","goal":"…"}`：**入场委托**——打开成功后，桥立即在同一会话跑一轮 `drive{goal}`；回执 = open 字段 + `drive` 子块（`drive` 失败不把 open 判失败：会话已可用，驾驶失败结构化落在子块；**例外**：委托驾驶把引擎带死（看门狗/子进程退出/`session_end`）时会话已不可用，open 报 `ok:false` + `session_alive:false`，`drive` 子块仍带停因）。同一请求里的其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮；`open.goal` 空串 = `config_error`（在 spawn 之前拒绝）。
 - `{"op":"drive","session_id":"s-…","goal":"…","max_steps?":1..200,"final_signal?":{…},
-  "conf_floor?":0..1,"expect_url?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
+  "conf_floor?":0..1,"expect_url?":"…","expect_arrival?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
   构造附着式 pilot（`ownsSession:false`、`skipStartNavigation:true`、hosts=会话信封、独立 pilot 证据
   目录）并跑一轮驾驶；停在停因交接处返回。`max_steps` 缺省 **32**（`PILOT_DEFAULT_MAX_STEPS`）；
   它是一次**驾驶段**的预算，不是整轮 run 的上限——用满走 `continue`（见下）。
   `timeout_ms` **不再被任何会话 op 接受**（`wait_for` 的 poll window 除外）：一次 `drive` 会一直
   跑到停因；引擎静默超阈由桥的看门狗判 `engine_unresponsive`（真故障，不是预算）。
   `driver:"agent"` = 每步等 `drive_command{cmd:"resume",hint}` 点名（零模型票），便于本地零模型验收。
+  `expect_arrival` = **声明式到站**：只比 URL 的 host+path（写到路径层，如 `"/maps"`；query/fragment 拒绝），
+  命中即停、**不付模型票**；停因仍是 `low_confidence` + arrival-suspected——到站 ≠ 完成，完成只认
+  `final_signal`（到站停的 `what_would_unblock` 会给可照抄的信号形状）。与 `expect_url` 分工：
+  后者是"偏离即停"的护栏，前者是"到达即停"的契约。
 - `{"op":"drive_command","cmd":"resume"|"continue"|"redirect"|"finish"|"abort"|"answer","signal?":{…},"hint?","value?","target?","skip?","extend_steps?","goal?","url?","note?","consult_id?","answer?","reason?"}`：
   `continue` 只在 `stop_code:"budget_exceeded"` 的交接上可用：追加 `extend_steps` 步（缺省 32、
   单次 1..200、累计上限 400）并**接上同一驾驶段**（步史/禁选/账本/trace/record 全保留，不是新 run）；
