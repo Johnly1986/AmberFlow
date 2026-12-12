@@ -10,14 +10,41 @@ import type { Elem, ElemPool } from "./elem-model.ts";
 const ACTIONABLE_TAGS = new Set(["button", "a", "input", "select", "textarea", "label", "summary", "option"]);
 
 /**
- * 只留可行动行：文本节点（span/div）在池里是**行内容**，不是可投票目标——模型一票只能给
+ * 题面可投票的**显式 ARIA 角色**（小写；与 surface 的"准入角色"是两回事，别合并）。
+ * 引擎自己承认可点的控件（`div[role=button]`、`g-menu-item[role=menuitem]`）按 tag 认不出来，
+ * 只能按 role 认。**不收** `listbox` / `menulist`：复合容器的交互单元是内部的 option 行
+ * （语料 2 个 listbox 行各带 5 个 option 行）。
+ */
+const ACTIONABLE_ROLES = new Set([
+  "button", "link", "checkbox", "radio", "switch", "tab", "menuitem", "menuitemcheckbox",
+  "menuitemradio", "option", "combobox", "textbox", "searchbox", "spinbutton", "slider",
+]);
+
+/**
+ * 行是否**可投票**：原生控件（`ACTIONABLE_TAGS`）或显式 ARIA 角色（`ACTIONABLE_ROLES`；
+ * role 是空白分隔的 token 列表，任一命中即算，大小写不敏感）。tag 不额外归一——池 tag 恒小写。
+ *
+ * 命名刻意避开 "actionable"：执行器侧 `executor-actionability` 的 actionable 是命中测试语义
+ * （遮挡/零尺寸/祖衔接管），这里只回答"题面上值不值得让模型投这一票"，两者不是一回事。
+ */
+export function isVotable(e: Elem): boolean {
+  if (ACTIONABLE_TAGS.has(String(e.tag ?? ""))) return true;
+  const tokens = String(e.role ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  return tokens.some((t) => ACTIONABLE_ROLES.has(t));
+}
+
+/**
+ * 只留可投票行：文本节点（span/div）在池里是**行内容**，不是可投票目标——模型一票只能给
  * 能点的东西。实测一页 109 行里 73 行是文本节点（62 span + 11 div），却吃掉 65.7% 的概率质量，
- * 导致 top1 落到「粤菜馆」这类不可点的标签上。池里全是文本节点时（纯文本页）不裁剪：
- * 那时它们就是仅有的可投票目标。
+ * 导致 top1 落到「粤菜馆」这类不可点的标签上。
+ *
+ * 早退语义：池里**一行可投票的都没有**时才全保留——纯文本页的文本行是仅有的可投票目标，
+ * 裁掉它们等于让这一步无选项。可投票 = 原生控件 ∪ 显式 ARIA 角色，所以只要池里有任意一个
+ * role 控件，文本行就照裁；全保留只留给"连一个可投票行都没有"的纯文本池。
  */
 export function keepActionableOnly(crit: Record<string, string>, elems: ElemPool): void {
   const refs = Object.keys(crit);
-  const actionable = refs.filter((r) => ACTIONABLE_TAGS.has(String(elems[r]?.tag ?? "")));
+  const actionable = refs.filter((r) => isVotable(elems[r]));
   if (actionable.length === 0) return;
   const keep = new Set(actionable);
   for (const ref of refs) {
