@@ -1504,8 +1504,15 @@ async function scenarioSecondSegment(env: NodeJS.ProcessEnv, origin: string): Pr
     assert.equal(drifted["stop_code"], "off_task_page");
     assert.equal(drifted["status"], "handoff");
     assert.equal(drifted["steps"], 2, "停因不改变本段已执行步数");
-    for (const name of ["handoff-s2-2.png", "handoff-s2-2.dom.html", "handoff-s2-2.pool.json", "handoff-s2-2.observe.json"]) {
-      assert.ok(fs.existsSync(path.join(pilotOutDir, name)), `⑤ 新段交接证据按段命名：${name}`);
+    // 交接四件套：**回执声明的文件真的存在** + 命名契约（段标签/step 仍在、交接序号是数字）。
+    // 不写死序号：`-h<N>` 的 N 是本 run 第几次交接，属于运行时事实，抄进断言就是猜。
+    const driftRefs = (drifted["handoff"] as Record<string, unknown>)["evidence_refs"] as Record<string, string>;
+    assert.deepEqual(Object.keys(driftRefs).sort(), ["dom", "observe", "pool_snapshot", "screenshot"],
+      "⑤ 新段交接声明四件套齐全");
+    for (const [kind, file] of Object.entries(driftRefs)) {
+      assert.ok(fs.existsSync(file), `⑤ 新段交接证据 ${kind} 指向的文件真的存在：${file}`);
+      assert.ok(file.startsWith(pilotOutDir + path.sep), `⑤ 新段证据落在本 run 目录：${file}`);
+      assert.match(path.basename(file), /^handoff-s2-2-h\d+\./, `⑤ 交接证据命名契约（段/step/数字序号）：${file}`);
     }
 
     // redirect = 同段换目标：解除交接、不清步账、段号不变。

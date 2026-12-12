@@ -562,7 +562,7 @@ export interface PilotOptions {
   /**
    * 证据文件名标签（attach 会话的内部 seam；CLI 无对应 flag）：多段驾驶在同一 `outDir`
    * 下按段隔离 `handoff-<tag>-*` / `pilot-end-<tag>.json` / `states/<tag>-*` 文件名。
-   * 缺省 = 旧文件名逐字节不变；只改落盘名，不改任何驾驶语义。
+   * 缺省 = 不带段前缀（交接证据名照常带 `-h<N>` 交接序号）；只改落盘名，不改任何驾驶语义。
    */
   artifactTag?: string;
   /** 驾驶者（缺省 model = 决策模型投票；agent = 每步等 Agent `resume{hint}` 点名，零模型票——消融对照臂）。 */

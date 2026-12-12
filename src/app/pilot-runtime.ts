@@ -161,9 +161,9 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
    */
   private async evidenceRefs(page: AnyPage): Promise<PilotHandoff["evidence_refs"]> {
     return await handoffEvidence({
-      page, outDir: this.outDir, stepCount: this.stepCount,
+      page, outDir: this.outDir, stepCount: this.stepCount, handoffCount: this.handoffCount,
       lastPool: this.lastPool, observe: (o) => this.ctx().observe(o),
-      // 多段会话：同一 outDir 下按段隔离现场证据文件名（首段 = 旧名）。
+      // 多段会话：同一 outDir 下按段隔离现场证据文件名（首段 = 不带段前缀）。
       ...(this.opts.artifactTag === undefined ? {} : { artifactTag: this.opts.artifactTag }),
     });
   }

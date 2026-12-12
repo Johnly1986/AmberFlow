@@ -533,6 +533,62 @@ async function scenarioResumeHintMissed(origin: string): Promise<void> {
   }
 }
 
+/** 一条轨迹的交接证据名：每条交接四件套的 stem（同一 stem 内四件套各自独立）。 */
+function handoffStemNames(events: SinkEvent[]): string[] {
+  return events.filter((e) => e["type"] === "handoff").map((e) => {
+    const refs = (e["handoff"] as Record<string, unknown>)["evidence_refs"] as Record<string, string>;
+    assert.deepEqual(Object.keys(refs).sort(), ["dom", "observe", "pool_snapshot", "screenshot"],
+      "every handoff materialises the four evidence files");
+    const stems = new Set(Object.values(refs).map((p) =>
+      path.basename(p).replace(/\.(png|dom\.html|pool\.json|observe\.json)$/, "")));
+    assert.equal(stems.size, 1, "the four files of one handoff share one stem");
+    for (const p of Object.values(refs)) assert.ok(fs.existsSync(p), `a ref points at its own file: ${p}`);
+    return [...stems][0]!;
+  });
+}
+
+/**
+ * 交接证据名去碰撞：一个 step 可以交接多次（`redirect` 换目标不换步），只按 step 命名会让
+ * 后一次覆盖前一次——`evidence_refs` 于是指向别的目标的现场（同一步的多次交接全落到
+ * `handoff-11.*`）。
+ * 断言四件事：同一 run 内每次交接的文件名两两不重复且各自指向自己的文件；交接序号从 1 递增；
+ * 同一输入两次跑出的名字序列逐字节相同；有段标签时段/step/序号三层仍可区分。
+ */
+async function scenarioHandoffEvidenceNames(origin: string): Promise<void> {
+  // 同一输入连跑两遍（各自全新 outDir）：needs_value 交接 → resume 点名落空 → 同一 step 再交接。
+  const runOnce = async (artifactTag?: string): Promise<string[]> => {
+    const { rt, events } = await boot({
+      url: `${origin}/home.html`, goal: "Search term",
+      finalSignal: { css_value_equals: ["#q", "amber"] }, maxSteps: 4,
+      ...(artifactTag === undefined ? {} : { artifactTag }),
+    });
+    try {
+      assert.equal(await rt.drive(), "needs_value");
+      assert.equal(await rt.handleLine('{"cmd":"resume","hint":"#nope"}'), "drive");
+      assert.equal(await rt.drive(), "needs_value");
+      assert.equal(await rt.handleLine('{"cmd":"resume","hint":"#nope2"}'), "drive");
+      assert.equal(await rt.drive(), "needs_value");
+      assert.equal(rt.stepCount, 0, "three handoffs land on the same step (step_id does not move)");
+    } finally {
+      await rt.closeBrowser();
+    }
+    return handoffStemNames(events);
+  };
+
+  const first = await runOnce();
+  assert.equal(first.length, 3, "the loop hands off three times at step 0");
+  assert.equal(new Set(first).size, first.length, `handoff evidence names are pairwise distinct: ${first.join(", ")}`);
+  assert.deepEqual(first, ["handoff-0-h1", "handoff-0-h2", "handoff-0-h3"],
+    "the run-wide handoff sequence is appended to the step suffix (no clobbering)");
+
+  const second = await runOnce();
+  assert.deepEqual(second, first, "the same input twice produces a byte-identical name sequence (no clock/random)");
+
+  const tagged = await runOnce("s2");
+  assert.deepEqual(tagged, ["handoff-s2-0-h1", "handoff-s2-0-h2", "handoff-s2-0-h3"],
+    "an artifact tag keeps the segment separable (segment / step / handoff index)");
+}
+
 /**
  * 期望页可见性：`--expect-url` 声明后，交接块顶层必须给出同一份值——
  * `off_task_page` 的解锁建议说「偏离 --expect-url」，不给值 Agent 无从判断偏离了多少。
@@ -2951,6 +3007,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["needs_value→裸字符串值绑定目标键", scenarioNeedsValueString],
   ["needs_value→hint+值跟随 hint 目标", scenarioNeedsValueHintTarget],
   ["hint 落空→下次交接 missed 证据", scenarioResumeHintMissed],
+  ["交接证据名去碰撞：同步序不覆盖/两次跑同名/分段可分辨", scenarioHandoffEvidenceNames],
   ["值键推导纯函数（空 label/空键/签名）", scenarioValueKeyPure],
   ["值键漂移纯函数（稳定身份/别名/回放/不粘）", scenarioValueDriftPure],
   ["值键漂移：label 丢失后裸字符串值仍落地", scenarioNeedsValueKeyDrift],

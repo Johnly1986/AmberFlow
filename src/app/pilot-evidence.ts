@@ -374,14 +374,18 @@ export async function handoffEvidence(a: {
   page: AnyPage;
   outDir: string;
   stepCount: number;
+  /** 本 run 内第几次交接（运行时的 `handoffCount`，唯一出处；与 `pilot-end.handoffs` 同源）。 */
+  handoffCount: number;
   lastPool: ElemPool | null;
   observe: PilotObserve;
-  /** 多段会话的段标签：文件名前缀 `handoff-<tag>-<step>`；缺省 = 旧名。 */
+  /** 多段会话的段标签：文件名前缀 `handoff-<tag>-<step>-h<N>`；缺省 = 不带段前缀。 */
   artifactTag?: string;
 }): Promise<PilotHandoff["evidence_refs"]> {
-  const { page, outDir, stepCount, lastPool, observe } = a;
+  const { page, outDir, stepCount, handoffCount, lastPool, observe } = a;
   const tag = a.artifactTag === undefined || a.artifactTag === "" ? "" : `${a.artifactTag}-`;
-  const stem = `handoff-${tag}${stepCount}`;
+  // 序号取交接计数而不是 step：`redirect` 换目标不换步，一个 step 可以交接多次，只按 step
+  // 命名会让后一次覆盖前一次，`evidence_refs` 于是指向别的目标的现场。
+  const stem = `handoff-${tag}${stepCount}-h${handoffCount}`;
   const refs: PilotHandoff["evidence_refs"] = {};
   try {
     const shot = path.join(outDir, `${stem}.png`);
