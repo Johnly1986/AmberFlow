@@ -38,9 +38,13 @@ import {
   abstainVoteOf, handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts,
   topPicksOf, topStopFacts, weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
-import { BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, identityLabelOf } from "../src/app/pilot-tree.ts";
 import {
-  TREE_EXIT, TREE_STATE_KINDS, validateTree, walkTree, type DecisionTree, type StateOutcome, type TreeStateEvent,
+  BROWSER_STATE_IDS, BROWSER_TREE, askViewOf, checkedStopCode, handoffOutcome, identityLabelOf,
+  type DriveBoard,
+} from "../src/app/pilot-tree.ts";
+import {
+  TREE_EXIT, TREE_STATE_KINDS, validateTree, walkTree,
+  type DecisionTree, type StateOutcome, type TreeEdge, type TreeStateEvent,
 } from "../src/engine/decision-tree.ts";
 import { DEFAULT_CONF_FLOOR } from "../src/support/config-schema.ts";
 import { projectHandoff } from "../src/app/session-driver.ts";
@@ -1888,6 +1892,74 @@ async function scenarioTreeContract(_origin: string): Promise<void> {
 }
 
 /**
+ * 停因闭集 fail-closed：状态路由到交接叶却**没写 stopCode**（或写了闭集外的码）时，
+ * 必须抛出并走调用方的未预期错误路径（`stuck_inert` + `internal_error` 原文进交接证据），
+ * 不能静默兜底成 `stuck_inert`——后者会把"实现漏写"伪装成"连续动作无变化"。
+ *
+ * 合成树只钉接线（状态 → handoff）；真实树临时把 `select --picked` 改指 handoff，
+ * 钉的是生产 `driveOnce` 里交接叶的绑定本身，不是本场景另写的一个处理器。
+ */
+async function scenarioStopCodeGate(origin: string): Promise<void> {
+  const board = { page: {}, urlNow: "http://fake.invalid/", goal: "g" } as unknown as DriveBoard;
+  const forgetful: DecisionTree = {
+    name: "forgetful-stop", entry: "work",
+    states: [{ id: "work", kind: "select-tool" }, { id: "handoff", kind: "handoff" }],
+    edges: [
+      { from: "work", result: "picked", to: "handoff" },
+      { from: "work", result: "below-floor", to: TREE_EXIT },
+      { from: "work", result: "abstain", to: TREE_EXIT },
+      { from: "work", result: "no-model", to: TREE_EXIT },
+      { from: "work", result: "ambiguous", to: TREE_EXIT },
+    ],
+  };
+  assert.deepEqual(validateTree(forgetful), [], "the synthetic tree passes the load-time checks");
+  await assert.rejects(
+    walkTree(forgetful, { work: async () => ({ result: "picked" }), handoff: handoffOutcome }, board),
+    /handoff 叶没有 stopCode/,
+    "a state that routes to handoff without a stop code is rejected, not defaulted to stuck_inert",
+  );
+  // 闭集外的码：闸门抛出且原值可见（不 `as` 强转）；闭集内每个码逐个放行。
+  await assert.rejects(handoffOutcome({ ...board, stopCode: "made_up_code" as never }), /made_up_code/,
+    "an unknown stop code keeps its raw value in the failure");
+  assert.throws(() => checkedStopCode("made_up_code", "决策树出口"), /made_up_code/,
+    "the tree exit checks the closed set instead of casting");
+  for (const code of PILOT_STOP_CODES) {
+    assert.equal(checkedStopCode(code, "决策树出口"), code, `every declared stop code passes the gate: ${code}`);
+  }
+
+  // 真实树 + 真实 driveOnce：把 `select --picked` 临时改指交接叶（选点状态本来不写 stopCode）。
+  const { rt, events } = await boot({ url: `${origin}/home.html`, goal: "Open the detail page", maxSteps: 2 });
+  const realEdges = BROWSER_TREE.edges;
+  (BROWSER_TREE as { edges: readonly TreeEdge[] }).edges = realEdges.map((e) => (
+    e.from === "select" && e.result === "picked" ? { ...e, to: "handoff" } : e
+  ));
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "stuck_inert", "the caller's documented unexpected-error fallback still owns the stop");
+    assert.equal(rt.stepCount, 0, "no action is billed: the failure is a wiring assertion, not a driving attempt");
+    const internal = String(lastHandoffEvidence(events)["internal_error"] ?? "");
+    assert.match(internal, /handoff 叶没有 stopCode/,
+      `the original assertion reaches the handoff evidence (got ${JSON.stringify(internal)})`);
+    assert.equal(internal.includes("stuck_inert"), false, "the leaf itself never fabricates stuck_inert");
+  } finally {
+    (BROWSER_TREE as { edges: readonly TreeEdge[] }).edges = realEdges;
+  }
+  try {
+    // 未知码走同一条 catch：证据里必须留着原值，而不是只留一个"卡住了"。
+    (rt as unknown as { driveOnce: () => Promise<unknown> }).driveOnce = async () => {
+      throw checkedStopCode("made_up_stop", "决策树出口");
+    };
+    const stop2 = await rt.drive();
+    assert.equal(stop2, "stuck_inert", "the unknown code reaches the same unexpected-error fallback");
+    const internal = String(lastHandoffEvidence(events)["internal_error"] ?? "");
+    assert.ok(internal.includes("made_up_stop"),
+      `the raw unknown code is preserved as evidence (got ${JSON.stringify(internal)})`);
+  } finally {
+    await rt.closeBrowser();
+  }
+}
+
+/**
  * 停因专属事实的纯函数面：`stopFactsOf` 按停因装配、`topStopFacts` 有界投影、
  * `handoffWhyEvidence` 的 evidence 形状不变、`projectHandoff` 的顶层键集与取值。
  *
@@ -3377,6 +3449,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["驾驶上文：已执行+outcome/当前页/期望页", scenarioContextText],
   ["结束态可见性：weak_picks 筛选 + conf_floor", scenarioWeakPicksPure],
   ["决策树契约：加载期校验 + walker 按数据路由", scenarioTreeContract],
+  ["停因闭集 fail-closed：漏写/未知 stopCode 不静默兜底（合成树 + 真实交接叶）", scenarioStopCodeGate],
   ["空标签身份兜底：只补空标签且不制造新分配", scenarioAskIdentityFallback],
   ["决策源降级一次就停（403/不可达都不伪装成低置信）", scenarioProviderDownStopsOnce],
   ["本地模型工件缺失 → config_error 降级", scenarioConfigErrorDegraded],

@@ -15,14 +15,16 @@
  *   ② 路由是数据：改路由 = 改下面的 edges；新增可放置状态（如重述题面）= 加状态 + 改边。
  *   ③ 终态两种：动作叶收尾（`@exit`）或交接叶（`handoff`，停因由调用方闭集裁决）。
  */
-import { TREE_EXIT, validateTree, type DecisionTree } from "../engine/decision-tree.ts";
+import {
+  TREE_EXIT, validateTree, type DecisionTree, type StateOutcome,
+} from "../engine/decision-tree.ts";
 import { allowLoginWall, pageRouteOf, routeEligible, routeOf, type RouteClass } from "./pilot-route.ts";
 import type { AnyPage } from "../engine/executor.ts";
 import type { Elem, ElemPool } from "../engine/elem-model.ts";
 import type { ValueNeed } from "./pilot-value-need.ts";
 import { PilotLedger } from "./pilot-ledger.ts";
 import { affordanceRule, navRule } from "../engine/rules.ts";
-import type { PilotEffectivePolicy, PilotPolicy } from "./pilot-contract.ts";
+import { PILOT_STOP_CODES, type PilotEffectivePolicy, type PilotPolicy, type PilotStopCode } from "./pilot-contract.ts";
 
 /** 池内票面事实（低置信 `weak_picks` 的取数口；不参与驾驶问句/裁决）。 */
 export interface PickEvidence {
@@ -81,7 +83,7 @@ export interface DriveBoard {
   };
   step?: DrivingStep;
   urlAfter?: string;
-  stopCode?: string;
+  stopCode?: PilotStopCode;
 }
 
 /**
@@ -183,6 +185,30 @@ export function ruleEligibleRefs(classes: ReadonlyMap<string, RouteClass>): Read
  */
 export const BROWSER_STATE_IDS = ["select", "resolve", "invoke", "verify", "handoff"] as const;
 export type BrowserStateId = (typeof BROWSER_STATE_IDS)[number];
+
+/**
+ * 停因闭集闸门（唯一出处 = `pilot-contract.PILOT_STOP_CODES`）：树出口与交接叶共用。
+ *
+ * 未知值一律抛出（不 `as` 强转、不兜底）：调用方的未预期错误路径会把原值写进交接证据。
+ * 静默兜底成 `stuck_inert` 会把"实现漏写停因"伪装成"连续动作无变化"——归因面最危险的假事实。
+ */
+export function checkedStopCode(raw: string, where: string): PilotStopCode {
+  if (!(PILOT_STOP_CODES as readonly string[]).includes(raw)) {
+    throw new Error(`${where} 返回停因闭集之外的停因：${JSON.stringify(raw)}`);
+  }
+  return raw as PilotStopCode;
+}
+
+/**
+ * 交接叶：树只声明"这里交出去"，**停因必须由某个状态显式写进黑板**。
+ * 缺失 = 接线错误（没有可交接的原因），抛出而不是替调用方挑一个码。
+ */
+export async function handoffOutcome(b: DriveBoard): Promise<StateOutcome> {
+  if (b.stopCode === undefined) {
+    throw new Error("handoff 叶没有 stopCode：交接必须由状态显式写停因（缺省不兜底）");
+  }
+  return { stop: checkedStopCode(b.stopCode, "handoff 叶") };
+}
 
 export const BROWSER_TREE: DecisionTree = {
   name: "browser",

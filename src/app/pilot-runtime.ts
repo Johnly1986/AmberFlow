@@ -41,8 +41,8 @@ import {
 import { errMsg, isDeadPageError } from "./session-runtime-contract.ts";
 import { walkTree, type StateOutcome, type TreeHandler } from "../engine/decision-tree.ts";
 import {
-  applyPick, BROWSER_TREE, pageWallBlocked, ruleEligibleRefs, ruleRefOf,
-  type BrowserStateId, type DriveBoard, type DrivingStep, type PickAuthority, type PickEvidence,
+  applyPick, BROWSER_TREE, checkedStopCode, handoffOutcome, pageWallBlocked, ruleEligibleRefs,
+  ruleRefOf, type BrowserStateId, type DriveBoard, type DrivingStep, type PickAuthority, type PickEvidence,
 } from "./pilot-tree.ts";
 import {
   allowLoginWall, classifyPool, expectArrivalHit, matchFace, pageRouteOf, routeEligible,
@@ -183,7 +183,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     const handlers: Record<BrowserStateId, TreeHandler<DriveBoard>> = {
       select: (b) => this.selectTool(b), resolve: (b) => this.resolveParam(b),
       invoke: (b) => this.invokeAction(b), verify: (b) => this.verifyStep(b),
-      handoff: async (b) => ({ stop: b.stopCode ?? "stuck_inert" }),
+      handoff: handoffOutcome,
     };
     const out = await walkTree(BROWSER_TREE, handlers, board, {
       // 预算边界钉在调用方：一次 walk 一次动作尝试（状态再多也不通胀）。
@@ -191,7 +191,8 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       onState: this.onState,
     });
     if (out.kind === "suspend") return out.reason === "await-consult" ? PILOT_AWAIT_CONSULT : PILOT_AWAIT_PICK;
-    if (out.kind === "stop") return out.code as PilotStopCode;
+    // 出口按停因闭集校验：未知码抛出（调用方的未预期错误路径会把它写进交接证据），不强转。
+    if (out.kind === "stop") return checkedStopCode(out.code, "决策树出口");
     return null;
   }
   private async selectTool(b: DriveBoard): Promise<StateOutcome> {
