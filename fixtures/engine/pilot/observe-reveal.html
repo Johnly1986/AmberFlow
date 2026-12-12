@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>observe reveal</title></head>
+<body>
+  <main>
+    <h1>Reveal target page</h1>
+    <p>The filter control is hidden at pool time and appears a few seconds later.</p>
+    <button id="help" type="button">Help</button>
+    <div id="panel" style="display: none">
+      <button id="filters" type="button"
+        onclick="document.getElementById('state').textContent = 'filtered'">Apply filters</button>
+    </div>
+    <p id="state">idle</p>
+  </main>
+  <script>
+    // 目标在抽池之后才出现：观察等待必须靠"目标本身变得可见"提前退出，而不是通用加载判据。
+    setTimeout(function () { document.getElementById('panel').style.display = 'block'; }, 5000);
+  </script>
+</body>
+</html>

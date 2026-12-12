@@ -1652,6 +1652,27 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
     'stuck_inert @ step 5 — dead target: "Retry" driven 3 time(s) without the signal holding',
     "the dead-target suffix is unchanged",
   );
+  // ⑦ 观察等待（抽池时目标不可见）：方向句压过弃权的"先核对是否达成"，指向页面呈现；
+  //    解锁建议第一条同样指向动画/iframe/换入口——题面再换也不会让被 CSS 藏住的目标出现。
+  const waitFact = { trigger: "hidden-target", waited_ms: 7000, polls: 14, found: false, probe: "hidden" } as const;
+  const waitSummary = whyStuckSummary({
+    stop: "low_confidence", step: 3, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
+    loopTrip: null, modelAbstained: true, observeWait: waitFact,
+  });
+  assert.ok(waitSummary.includes("已等 7000 ms") && waitSummary.includes("不要调题面"),
+    `观察等待摘要指向页面呈现（got ${waitSummary}）`);
+  assert.ok(!waitSummary.includes("模型明确弃权"),
+    `观察等待的方向句压过通用弃权方向（got ${waitSummary}）`);
+  const waitHints = unblockHintsFor("low_confidence", { modelAbstained: true, observeWait: waitFact });
+  assert.ok(waitHints[0]!.includes("动画/iframe") && !waitHints.join(" ").includes("换更具体的总目标"),
+    `观察等待的第一条解锁建议指向动画/iframe/换入口（got ${waitHints[0]!}）`);
+  const waitFoundSummary = whyStuckSummary({
+    stop: "low_confidence", step: 3, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
+    loopTrip: null, modelAbstained: true, observeWait: { ...waitFact, found: true },
+  });
+  assert.ok(waitFoundSummary.includes("隐藏目标已可见") && waitFoundSummary.includes("先核对是否已达成"),
+    `等待后已可见的摘要回到"核对达成"（got ${waitFoundSummary}）`);
+  assert.ok(waitSummary.length <= 300, `观察等待摘要仍 ≤300 字符（got ${waitSummary.length}）`);
 }
 
 /**
@@ -2260,6 +2281,46 @@ async function startDecisionStub(answer: Record<string, unknown> | null): Promis
   const port = (server.address() as { port: number }).port;
   return {
     origin: `http://127.0.0.1:${port}/v1/decisions`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+/**
+ * 观察等待场景的决策桩（OpenAI Decisions 协议）：题面里有目标行才投票，否则明确弃权。
+ * 两臂由**同一个桩按题面事实**回答——首问时目标还藏着（题面没有它）→ 弃权；等待后重问时
+ * 目标已可见 → 命中。不是按请求序号预设答案，因此"首问就看见目标"会让断言响亮失败。
+ */
+async function startGoalDecisionStub(target: string): Promise<{ origin: string; asks: () => number; close(): Promise<void> }> {
+  let asks = 0;
+  const server = http.createServer((req, res) => {
+    let buf = "";
+    req.on("data", (c) => { buf += c; });
+    req.on("end", () => {
+      asks += 1;
+      let body: Record<string, unknown> = {};
+      try { body = JSON.parse(buf) as Record<string, unknown>; } catch { /* 坏请求按弃权回 */ }
+      const questions = Array.isArray(body["questions"]) ? body["questions"] as Array<Record<string, unknown>> : [];
+      const act = (questions.find((q) => q["name"] === "act") ?? {}) as Record<string, unknown>;
+      const choices = Array.isArray(act["choices"]) ? act["choices"] as Array<Record<string, unknown>> : [];
+      const hit = choices.find((c) => String(c["description"] ?? "").toLowerCase().includes(target));
+      const ref = typeof hit?.["value"] === "string" ? hit["value"] as string : "";
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ answers: [{
+        type: "choice", name: "act",
+        choice: ref === "" ? "none" : ref,
+        confidence: ref === "" ? 0.98 : 0.9,
+        probabilities: ref === "" ? [{ value: "<none>", probability: 0.98 }] : [{ value: ref, probability: 0.9 }],
+      }] }));
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const port = (server.address() as { port: number }).port;
+  return {
+    origin: `http://127.0.0.1:${port}/v1/decisions`,
+    asks: () => asks,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -3102,6 +3163,76 @@ async function scenarioClobberedPoolStops(_origin: string): Promise<void> {
   }
 }
 
+/**
+ * 观察等待（正臂）：抽池时目标在 DOM 里但不可见 → 模型弃权 → 有界等待到目标出现 →
+ * 重抽引入新身份 → 重问一次模型 → 动作执行。等待不耗 `stepCount`（一次 walk 仍按动作计费）。
+ */
+async function scenarioObserveWaitReveal(origin: string): Promise<void> {
+  const stub = await startGoalDecisionStub("apply filters");
+  const { rt, events } = await boot({
+    url: `${origin}/observe-reveal.html`, goal: "Apply filters", maxSteps: 1,
+  }, stub.origin);
+  try {
+    const stop = await rt.drive();
+    assert.equal(stop, "budget_exceeded", `one executed step fills the step budget (got ${String(stop)})`);
+    assert.equal(rt.stepCount, 1, "the wait itself bills zero steps");
+    assert.ok(stub.asks() >= 2, `the model is asked again only after the target becomes visible (got ${String(stub.asks())})`);
+    const drives = drivesOf(events);
+    assert.equal(drives.length, 1, "exactly one action row");
+    assert.equal(drives[0]!["ok"], true, "the revealed target action runs");
+    assert.ok(String(drives[0]!["target"]).toLowerCase().includes("apply filters"),
+      `the action target is the revealed button (got ${String(drives[0]!["target"])})`);
+    const fact = lastHandoffEvidence(events)["observe_wait"] as Record<string, unknown> | undefined;
+    assert.ok(fact !== undefined, "the wait reaches the handoff evidence block");
+    assert.equal(fact!["trigger"], "hidden-target", "the trigger names the hidden-target case");
+    assert.equal(fact!["found"], true, "the target became visible inside the bounded window");
+    assert.equal(fact!["probe"], "hidden", "the probe verdict is the hidden side that triggered the wait");
+    assert.ok(Number(fact!["polls"]) >= 1, "the wait polls at least once");
+    const waited = Number(fact!["waited_ms"]);
+    assert.ok(waited > 0 && waited <= 7_000, `the wait is capped by PILOT_OBSERVE_WAIT_MS (got ${String(waited)})`);
+  } finally {
+    await rt.closeBrowser();
+    await stub.close();
+  }
+}
+
+/**
+ * 观察等待（负臂）：目标被永久藏住（结构性缺失，不是时间不够）→ 等满有界窗口 → 重抽没有
+ * 新身份 → 不重问 → **显式**停 `low_confidence`（绝不落进 handoff 叶的 stuck_inert 兜底），
+ * 证据把"等过、没等到、探测面仍判定隐藏"如实留下。
+ */
+async function scenarioObserveWaitTimeout(origin: string): Promise<void> {
+  const stub = await startDecisionStub({
+    type: "choice", name: "act", choice: "none", confidence: 0.98,
+    probabilities: [{ value: "<none>", probability: 0.98 }],
+  });
+  const { rt, events } = await boot({
+    url: `${origin}/observe-hidden.html`, goal: "Apply filters", maxSteps: 2,
+  }, stub.origin);
+  try {
+    assert.equal(await rt.drive(), "low_confidence", "a hidden target that never appears still stops low_confidence");
+    assert.equal(rt.stepCount, 0, "no action is billed while waiting");
+    const handoff = lastHandoff(events);
+    assert.equal(handoff["stop_code"], "low_confidence", "the stop code is written explicitly, never the stuck_inert fallback");
+    const fact = lastHandoffEvidence(events)["observe_wait"] as Record<string, unknown> | undefined;
+    assert.ok(fact !== undefined, "the timed-out wait is kept as evidence");
+    assert.equal(fact!["found"], false, "the wait reports honestly that it did not find a visible target");
+    assert.equal(fact!["probe"], "hidden", "the probe side is the hidden target (the target is still in the DOM)");
+    assert.ok(Number(fact!["polls"]) >= 2, "the wait polls repeatedly inside the window");
+    const waited = Number(fact!["waited_ms"]);
+    assert.ok(waited >= 6_500 && waited <= 10_000, `the wait uses the bounded window (got ${String(waited)} ms)`);
+    const summary = String((handoff["why_stuck"] as Record<string, unknown>)["summary"]);
+    assert.ok(summary.includes("隐藏目标仍未可见") && summary.includes("不要调题面"),
+      `the summary points at the page, not the question (got ${summary})`);
+    const hints = handoff["what_would_unblock"] as string[];
+    assert.ok(hints[0]!.includes("动画/iframe") && !hints.join(" ").includes("换更具体的总目标"),
+      `the first unblock hint points at animation/iframe/entry (got ${hints[0]!})`);
+  } finally {
+    await rt.closeBrowser();
+    await stub.close();
+  }
+}
+
 const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["arrival(rules 零模型到达)", scenarioArrival],
   ["proof：agent 现场 finish 只算 attested", scenarioAgentDeclaredProof],
@@ -3175,6 +3306,8 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["离屏目标：滚入视口再点（不交接）", scenarioOffscreenRescue],
   ["逐状态证据：state 行有界且不改变回执/record 映射", scenarioStateTrace],
   ["抽池 0 行 + 主帧内建被换 → page_builtins_clobbered 零动作停（合成面）", scenarioClobberedPoolStops],
+  ["观察等待：抽池时隐藏的目标出现后重问并执行（有界、不耗步）", scenarioObserveWaitReveal],
+  ["观察等待：目标永久不可见 → 有界等待后显式 low_confidence + 证据", scenarioObserveWaitTimeout],
 ];
 
 async function main(): Promise<number> {

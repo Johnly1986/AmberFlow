@@ -56,6 +56,25 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 - `verify:decision-headers` 增补闭集与题面规模断言（池内题面外 → null、题面内照收、
   `askChoice` 同纪律、`decision.options` = 题面行数）。
 
+### Added — 驾驶面：抽池时隐藏的目标（观察等待）
+
+- **触发判据两侧都判**：`hiddenHit`（ADMIT_SEL 里不可见且目标词命中 `goalRelevant`）∧
+  `¬visibleHit`（驾驶池里无目标相关候选——池内元素按构造可见）。只判"页面上有隐藏控件"会把
+  Maps 首页 100% 误判；目标词只取发起方**原始 goal**（驾驶问句含当前页/步史，把做过什么喂进
+  匹配面会把历史当意图）。可见性口径与抽池逐字一致（`checkVisibility` CSS +
+  `getClientRects()` 任一非零盒），单次只读 evaluate、隐藏行 ≤24。
+- **有界等待**：`PILOT_OBSERVE_WAIT_MS=7000` / `PILOT_OBSERVE_POLL_MS=500` / run 级总预算
+  `PILOT_OBSERVE_BUDGET_MS=14000`；`remaining = min(窗口, 预算 − 本 run 已用)`，`≤0` 直接走
+  原路径；每 leg 至多一次（`redirectReset` 只清 leg 标记，不清 run 累计）。轮询循环单源化为
+  `support/poll.pollUntil`（`ctx.waitFor` / `ctx.waitForTarget` 行为零变化）。
+- **等待后**：重抽一次池（与驾驶面同一实现），只有 `introducesNewIdentity` 为真才重问一次
+  模型；重问仍弃权 = 如实 `low_confidence`（不新增停因码，不落 `stuck_inert` 兜底）。
+- **证据与归因**：`why_stuck.evidence` 增可选 `observe_wait = {trigger,waited_ms,polls,found,
+  probe}`（不加顶层键、不动桥 cap 表）；`whyStuckSummary` 的观察等待方向句压过通用弃权方向，
+  `what_would_unblock` 的 `low_confidence` 第一条指向动画/iframe/换入口，而不是调题面。
+- **lane**：`verify:pilot` 74/74（新增两场景：隐藏目标出现后重问并执行 / 永久不可见时有界
+  等待后显式 `low_confidence` + 证据）；场景页为本地静态 fixture。
+
 ### 已知问题（非本批引入）
 
 - **`verify:walk-r1` 的 A4 是既有红（基线同红）**：`A4 运行期页面死亡仍应归 browser_dead（拿到

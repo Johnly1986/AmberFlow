@@ -61,6 +61,7 @@ import { buildHandoff } from "./pilot-handoff.ts";
 import { denyByPolicy } from "./pilot-deny.ts";
 import { resumePickOf } from "./pilot-resume.ts";
 import { poolForDriveOf } from "./pilot-pool.ts";
+import { observeAfterAbstain } from "./pilot-observe.ts";
 import { verifyStepApplied } from "./pilot-verify.ts";
 import { runAttachStart } from "./pilot-attach.ts";
 import { evaluateIntent } from "./pilot-intent.ts";
@@ -249,11 +250,16 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     if (ruleRef !== null) return this.picked(b, elems, ruleRef, "rule", null, poolSize, classes);
     // agent 驾驶（消融对照臂）：决策权交还 Agent，不发模型票。
     if (this.driverMode === "agent") return { suspend: "await-pick" };
-    const vote = await modelVote({
+    let vote = await modelVote({
       mw: this.mw(), page: b.page, goal: b.goal, elems, forbidden: this.forbidden,
       notes: this.ledger.notesFor(elems), confFloor: this.confFloor, hosts: this.hosts,
       ask: this.askAdapter,
     });
+    // 抽池时目标在 DOM 但不可见（模型因此弃权）：有界观察等待 + 条件重问（实现见 pilot-observe）。
+    if (vote.kind === "low_confidence" && vote.abstained === true) {
+      const seen = await observeAfterAbstain(this, b, elems, vote, { mw: this.mw(), confFloor: this.confFloor, ask: this.askAdapter });
+      if (seen !== null) vote = seen;
+    }
     if (vote.kind === "no_model_runtime") { b.stopCode = "no_model_runtime"; return { result: "no-model" }; }
     this.modelAsks += vote.asked;
     if (vote.pool !== null) this.lastPool = vote.pool;
