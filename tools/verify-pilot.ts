@@ -293,6 +293,57 @@ async function scenarioResumeActionsPure(): Promise<void> {
   assert.deepEqual(resumeActionsFor({
     stop: "low_confidence", kind: "model-unsure", pool: { e0: aggPool!.e0 }, forbidden: new Set(), signal: null,
   }), [], "只剩聚合容器时不给 resume_actions（不给注定零变化的 hint）");
+  // 弃权后 probs 排的是"模型刚否掉的候选"（实测 top-1 多是 #ucc-1/Menu/Done 这类 chrome）：
+  // 目标相关行必须排在无关 chrome 之前；goalRelevant 只是排序先验，不是许可。
+  const abstainPool = {
+    e0: { ref: "e0", tag: "button", label: "Menu", full_label: "Menu" },
+    e1: { ref: "e1", tag: "a", label: "Sign in", full_label: "Sign in", href: "/signin" },
+    e2: { ref: "e2", tag: "a", label: "Open the pricing page", full_label: "Open the pricing page", href: "/pricing" },
+    e3: { ref: "e3", tag: "a", label: "Pricing plans", full_label: "Pricing plans", href: "/pricing/plans" },
+  } as unknown as Parameters<typeof resumeActionsFor>[0]["pool"];
+  const abstainProbs = { e0: 0.9, e1: 0.05, e2: 0.01, e3: 0.5 };
+  const abstainActs = resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: abstainPool, forbidden: new Set(),
+    signal: { probs: abstainProbs }, modelAbstained: true, goal: "Open the pricing page",
+  });
+  const firstAbstainRef = hintMatch(abstainActs[0]!.args.hint!, abstainPool!);
+  assert.equal(firstAbstainRef, "e3",
+    `弃权时 resume_actions[0] 是 goalRelevant 命中行（probs 最高的 e0=Menu 是无关 chrome）：${JSON.stringify(abstainActs)}`);
+  assert.ok(goalRelevant(abstainPool![firstAbstainRef!]!, "Open the pricing page"), "第一条确实命中目标词面");
+  const abstainForbidden = resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: abstainPool, forbidden: new Set(["e3"]),
+    signal: { probs: abstainProbs }, modelAbstained: true, goal: "Open the pricing page",
+  });
+  const firstForbiddenRef = hintMatch(abstainForbidden[0]!.args.hint!, abstainPool!);
+  assert.equal(firstForbiddenRef, "e2", "被禁选的目标相关行不出现在 resume_actions[0]，下一条命中行顶上");
+  assert.equal(abstainForbidden.filter((a) => typeof a.args.hint === "string")
+    .map((a) => hintMatch(a.args.hint!, abstainPool!)).includes("e3"), false,
+  "禁选 ref 一个都不给");
+  // 命中数 >3（先验分不开谁是谁）：只给 skip，不拿模型刚否掉的候选当线索。
+  const manyPool = {
+    e0: { ref: "e0", tag: "button", label: "Menu", full_label: "Menu" },
+    e1: { ref: "e1", tag: "a", label: "Pricing overview", full_label: "Pricing overview", href: "/pricing" },
+    e2: { ref: "e2", tag: "a", label: "Pricing plans", full_label: "Pricing plans", href: "/pricing/plans" },
+    e3: { ref: "e3", tag: "a", label: "Pricing FAQ", full_label: "Pricing FAQ", href: "/pricing/faq" },
+    e4: { ref: "e4", tag: "a", label: "Pricing contact", full_label: "Pricing contact", href: "/pricing/contact" },
+  } as unknown as Parameters<typeof resumeActionsFor>[0]["pool"];
+  assert.deepEqual(resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: manyPool, forbidden: new Set(),
+    signal: { probs: { e0: 0.9, e1: 0.2, e2: 0.1, e3: 0.05, e4: 0.01 } },
+    modelAbstained: true, goal: "Open the pricing page",
+  }), [{ cmd: "resume", args: { skip: true } }], "goalRelevant 命中数 >max 时只给 skip");
+  // 非弃权路径逐字节不变：纯 probs 排序，加不加 goal/modelAbstained=false 都不动。
+  const plain = resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: abstainPool, forbidden: new Set(),
+    signal: { probs: abstainProbs },
+  });
+  assert.deepEqual(plain.filter((x) => typeof x.args.hint === "string").map((x) => hintMatch(x.args.hint!, abstainPool!)),
+    ["e0", "e3", "e1"], "非弃权路径保持 probs 排序（0.9 > 0.5 > 0.05），目标相关行不插队");
+  assert.equal(plain[plain.length - 1]!.args.skip, true, "skip 兜底仍在末位");
+  assert.deepEqual(resumeActionsFor({
+    stop: "low_confidence", kind: "model-unsure", pool: abstainPool, forbidden: new Set(),
+    signal: { probs: abstainProbs }, modelAbstained: false, goal: "Open the pricing page",
+  }), plain, "modelAbstained=false 与不带 goal 的输出逐字节相同");
 }
 
 /**

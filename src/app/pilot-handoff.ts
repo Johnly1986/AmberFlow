@@ -16,6 +16,7 @@ import {
   topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
 } from "./pilot-evidence.ts";
 import { attributionFacts } from "./pilot-attribution.ts";
+import { goalRelevant } from "./pilot-verify.ts";
 import { pageRouteOf } from "./pilot-route.ts";
 import { unblockHintsFor } from "./pilot-contract.ts";
 import type { FrameExclusion, PilotHandoff, PilotPolicyRefused, PilotResumeAction, PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
@@ -81,6 +82,12 @@ function wallFaceOf(face: string): { host: string; path: string } {
  * all-forbidden 给了也会被账本挡，arrival/账号墙不属于这一类。
  * hint 由 `suggestHints` 自证唯一（`hintMatch` + `hintCandidates` 双证）；池在 resume 前
  * 过期时，消费端走既有 `missedHint` fail-closed 路径，不会误点。
+ *
+ * 模型弃权后按 `(goalRelevant desc, probs desc)` 排序：`probs` 此时排的是**模型刚否掉的候选**
+ * （实测 top-1 多是 `#ucc-1`/`Menu`/`Done`/`See more` 这类 chrome），按它点名等于把否决票再点一遍。
+ * `goalRelevant` 在复合目标上噪声大（泛词命中一大片）——它只是排序先验，**不是许可**：
+ * 命中数超过 `max` 说明这一页上先验分不开谁是谁，此时只给 `skip`，不拿候选当线索。
+ * 非弃权路径保持纯 probs 排序（正常交接的行为不变）。
  */
 export function resumeActionsFor(a: {
   stop: PilotStopCode;
@@ -89,12 +96,31 @@ export function resumeActionsFor(a: {
   forbidden: ReadonlySet<string>;
   signal: { probs?: Record<string, number> } | null | undefined;
   max?: number;
+  /** 模型显式弃权（`model_abstain` 事实或概率头 argmax 落在保留弃权槽）；只有它启用目标相关性排序。 */
+  modelAbstained?: boolean;
+  /** 原始总目标（`PilotOptions.goal`；不是驾驶问句那种拼了当前页/步史的文本）。 */
+  goal?: string;
 }): PilotResumeAction[] {
   if (a.stop !== "low_confidence" || a.kind !== "model-unsure" || a.pool === null) return [];
   const max = a.max ?? 3;
   const refs = Object.keys(a.pool).filter((ref) => !a.forbidden.has(ref));
   if (refs.length === 0) return [];
-  refs.sort((x, y) => (a.signal?.probs?.[y] ?? 0) - (a.signal?.probs?.[x] ?? 0));
+  const prob = (ref: string): number => a.signal?.probs?.[ref] ?? 0;
+  const byGoal = a.modelAbstained === true && a.goal !== undefined && a.goal !== "";
+  if (byGoal) {
+    const goal = a.goal ?? "";
+    const hit = (ref: string): boolean => {
+      const el = a.pool?.[ref];
+      return el !== undefined && !PilotLedger.aggregateContainer(el) && goalRelevant(el, goal);
+    };
+    // 命中数按**可给 hint 的候选**计（未禁选、非聚合容器）：先验要排序的正是这一批。
+    const hits = refs.filter(hit);
+    if (hits.length > max) return [{ cmd: "resume", args: { skip: true } }];
+    const hitRefs = new Set(hits);
+    refs.sort((x, y) => (hitRefs.has(y) ? 1 : 0) - (hitRefs.has(x) ? 1 : 0) || prob(y) - prob(x));
+  } else {
+    refs.sort((x, y) => prob(y) - prob(x));
+  }
   const out: PilotResumeAction[] = [];
   const seen = new Set<string>();
   for (const ref of refs) {
@@ -151,6 +177,8 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     : ("account-wall" as const);
   const wall = a.wallFace === null || a.wallFace === undefined ? null : wallFaceOf(a.wallFace);
   // 停驶恢复动作：model-unsure 用池内自证串；target_ambiguous 用歧义现场给的自证串（都 ≤2 + skip）。
+  // 弃权时传 `modelAbstained` + **原始总目标**（`HandoffContext.goal` 来自 `PilotOptions.goal`；
+  // 驾驶问句那种拼了当前页/步史的文本会把"做过什么"当"要做什么"，不能拿来排序）。
   const ambiguityResume: PilotResumeAction[] = (() => {
     if (a.stop !== "target_ambiguous") return [];
     const pool = a.lastPool;
@@ -183,6 +211,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
           stop: a.stop,
           kind: observation === undefined ? null : lowConfidenceKindOf(observation),
           pool: a.lastPool, forbidden: a.forbidden, signal: a.signal, max: 3,
+          modelAbstained, goal: a.goal,
         });
         return actions.length === 0 ? null : actions;
       })();
