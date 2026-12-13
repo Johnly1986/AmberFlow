@@ -64,12 +64,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { REPO } from "../src/support/paths.ts";
 import { parseHint } from "../src/engine/hint.ts";
+import { illegalHintShape } from "../src/engine/hint-shape.ts";
 import { SIGNAL_OPS } from "../src/engine/signal-ops.ts";
 import {
   HINT_SHAPES, HINT_FRAME_SUFFIX, SIGNAL_OP_PROMPT, ATTR_MATCH_MODEL_TEXT,
   CANDIDATE_WINDOW_TEXT, HINT_CLOSED_SET_TEXT, hintPromptTokens, signalPromptLines,
 } from "../src/engine/grammar-prompt.ts";
-import { PLAN_PLAYBOOK_TEXT, FAILURE_SIGNS_TEXT, PLAN_PLAYBOOK_SHORT, STOP_ESCALATION_TEXT, STOP_NEXT, EXEMPT_NEXT, nextForStop } from "../src/engine/planning-playbook.ts";
+import { PLAN_PLAYBOOK_TEXT, FAILURE_SIGNS_TEXT, PLAN_PLAYBOOK_SHORT, STOP_ESCALATION_TEXT, STOP_NEXT, EXEMPT_NEXT, nextForStop, STEP_TIMEOUT_RUN_BOTH, STEP_TIMEOUT_RUN_DONE, STEP_TIMEOUT_RUN_LOOP, STEP_TIMEOUT_RUN_OTHER } from "../src/engine/planning-playbook.ts";
 import { hintMatch } from "../src/engine/rules.ts";
 import { validateSignalSpec } from "../src/engine/signals.ts";
 import {
@@ -153,13 +154,34 @@ for (const { hint, elems, want } of pools) {
   const got = hintMatch(hint, elems as never);
   if (got !== want) problems.push(`pool: 示例 '${hint}' 命中 ${JSON.stringify(got)}，预期 '${want}'（示例必须恰好命中一个元素）`);
 }
-// 防御性反例：容器/后代 CSS 不是语法错误，但必须永不命中（宁缺勿错，不猜）。
+// 防御性反例：容器/后代 CSS 不是闭集形状，必须永不命中（宁缺勿错，不猜）——
+// 同时由 `illegalHintShape` 确定性点名（见下方形状非法断言），两条一起守住"永不命中 + 说得清"。
 const wide = pool({
   e0: { tag: "div", label: "outer", id: "outer" },
   e1: { tag: "input", label: "", id: "inner-input" },
 });
 if (hintMatch("#outer input", wide as never) !== null) {
   problems.push("pool: 反例 '#outer input' 命中了候选——容器/后代 CSS 必须永不命中");
+}
+// 形状非法（确定性词法判别）必须与"元素不存在"可区分：闭集表达不了的 CSS 构造逐个判出，
+// 且诊断带"解析成了什么"；合法形状（含带引号的值）零误报。判据不看命中结果。
+const ILLEGAL_SHAPES = [
+  "button[role=tab][aria-label^='Reviews for']", "#outer input", "div.foo",
+  "button:hover", "button:nth-child(2)", "a[href$='.pdf']", "a[href*='x']", "button, a",
+];
+for (const bad of ILLEGAL_SHAPES) {
+  const p = illegalHintShape(bad);
+  if (p === null) problems.push(`pool: '${bad}' 是闭集表达不了的 CSS 构造，必须出形状非法诊断`);
+  else if (!p.reason.includes("形状非法") || !p.reason.includes("解析为")) {
+    problems.push(`pool: '${bad}' 的诊断必须点名"形状非法"并带解析结果（拿到 ${JSON.stringify(p.reason.slice(0, 60))}）`);
+  }
+}
+const LEGAL_SHAPES = [
+  "#id", "button[data-test=x]", "a[href~Alan]", "a[href~=\"maps.google\"]", "div~token",
+  "button", "Search", "button[aria-label=\"a][b\"]", "#nope", "Mr. Smith", "10:30", "A, B",
+];
+for (const good of LEGAL_SHAPES) {
+  if (illegalHintShape(good) !== null) problems.push(`pool: 合法形状 '${good}' 不得出形状非法诊断`);
 }
 // 歧义反例：token 不全等命中任何 label，但**词级**命中多个候选——宁缺勿错返回 null。
 // （"Travel" 全等 label 会被 whole-label 档先命中，构造歧义必须避开全等档。）
@@ -199,7 +221,8 @@ function bridgeGenerated(): string {
   const note =
     `A hint is a STABLE-HANDLE CLOSED SET of ${tokens.length} shapes (${tokens.join(" | ")}; `
     + `only test=data-test, type and aria-label attribute names take part in matching), NOT arbitrary CSS - `
-    + `container/descendant selectors (e.g. "#outer input") parse but can never match (target_not_found).`;
+    + `container/descendant selectors (e.g. "#outer input") parse into a shape that can never match, and the `
+    + `failure receipt names it as an illegal hint shape (NOT "element missing") with what it parsed as.`;
   const playbookShort = PLAN_PLAYBOOK_SHORT;
   // 求援 agent_hint（en 面）的生成投影：三键 fact/recommended_action/stop_condition
   // 按既有条目同款形状导出（RESCUE_AGENT_HINTS）。渲染面（zh）留在引擎侧，
@@ -1042,6 +1065,11 @@ const clarityTexts: Array<[string, string]> = [
   ["grammar.hint_closed_set", HINT_CLOSED_SET_TEXT],
   ...Object.entries(STOP_NEXT).map(([k, v]) => [`stop_next.${k}`, v] as [string, string]),
   ...Object.entries(EXEMPT_NEXT).map(([k, v]) => [`exempt.${k}`, v] as [string, string]),
+  // 报告面的 step_timeout 分流建议（按本 run 构成取其一）：与静态条目同一条清晰度纪律。
+  ["stop_next.step_timeout.run_done", STEP_TIMEOUT_RUN_DONE],
+  ["stop_next.step_timeout.run_loop", STEP_TIMEOUT_RUN_LOOP],
+  ["stop_next.step_timeout.run_both", STEP_TIMEOUT_RUN_BOTH],
+  ["stop_next.step_timeout.run_other", STEP_TIMEOUT_RUN_OTHER],
 ];
 for (const [label, text] of clarityTexts) clarityCheck(label, text);
 if (!OVERVIEW_TEXT.includes("什么时候用") || !OVERVIEW_TEXT.includes("从哪开始")) {

@@ -37,6 +37,41 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
   `max` 时只给 `skip`，而不是把 `#ucc-1`/`Menu`/`Done`/`See more` 这类 chrome 候选当线索递出去
   （按 `probs` 排序时 top-1 正是模型刚否掉的那一批）。不写成"提升了 resume 质量"。
 
+### Changed — hint「形状非法」与「元素不存在」在失败回执里可区分
+
+- **旧行为**：闭集表达不了的 CSS 构造（后代 `#outer input`、双属性谓词
+  `button[role=tab][aria-label^='Reviews for']`、类选择器 `div.foo`、伪类 `button:hover`、
+  逗号分组 `button, a`、属性操作符 `a[href$='.pdf']`）照常解析成一个**永不命中的形状**，
+  落空与「页面上没有这个元素」报同一种失败（`target_not_found` / 会话 act 零命中 + 裸 DRF
+  `total=0`）。实测代价：子代理写出双属性 + `^=` 的 hint 被并成
+  `attrEq(role="tab][aria-label^='reviews for'")`，花 2 次运行才定位到是 hint 写错而不是 DOM 里没有。
+- **新行为**：新增 `src/engine/hint-shape.ts` 的 `illegalHintShape`——**确定性词法判别**，判据只来自
+  这串 hint 自己的结构（引号/方括号掩码后的结构位），**不靠「没命中」反推**（那是元素不存在）。
+  命中时落空回执写明「hint 形状非法（不是页面上没有这个元素）」+ **解析成了什么** + 6 形状清单：
+  run 面 = `executor-pure.actMissDiagnostics` 的 `shape_problem`（reason/suggestion，经既有
+  `actMissDiscrimination` 与会话/桥的 `shape_problem` 透传）；声明面 = `apps check` 的
+  `hintLint: hint 形状非法` 行（stderr-only，不进 problems/VALID/exit）；pilot 面 = 交接
+  `why_stuck.evidence.resume_hint_shape`（落空的 resume 点名是闭集外写法时才出现；合法形状落空不带）。
+- **为什么不新增停因码**：`PILOT_STOP_CODES` 13 码被三处钉死，`abstain_reason` 与
+  `shape_problem.kind` 闭集（`session-contract.ts` 的 `miss.shapeProblemKinds`，桥按它过滤）同理——
+  新增类别会被桥面**静默丢掉**，诊断反而更不可见。因此复用既有的 `selector-syntax` /
+  `css-attr-operator` 两个 kind，停因仍是 `target_not_found` / miss，只把**归因**说清楚。
+- **不误伤合法形状**：`#id` / `tag[attr=value]` / `tag[attr~substr]` / `tag~token` / 角色词 / 裸词
+  解析结果逐字节不变、零形状非法诊断；引号内的值不参与结构判别（`button[aria-label="a][b"]`
+  仍合法），`~=` 仍是闭集操作符；裸词里的 `.`/`:`/`,` 只在整串构成 CSS 选择器构造时才判
+  （`Mr. Smith` / `10:30` / `A, B` 不动）。`div span` 这类「标签 + 文本」仍由落空后的启发式
+  `hintShapeProblem` 点名（合法裸词，不升级成形状非法）。尾缀被整组回退（`within:`/`frame:`/
+  `in-row:`/`row-index:` 重复或值非法）时不做形状判别——那是 `describe*SuffixRejection` 的地盘。
+- **文档同步**：`docs/APP_SCRIPT_AUTHORING.md` 语法闭集条、`docs/AGENT_INTERFACE.md` 的 `target`
+  与 `resume` 条、`docs/INTERACTIVE_SESSION.md` 同步为新归因口径。`prompt-hit` 的 pool 组新增
+  形状非法/合法形状断言（进 `npm run check`），桥 `HINT_LEARN_NOTE` 改为「失败回执点名非法形状 +
+  解析结果」（`grammar.generated.ts` 经 `npm run prompt-hit -- --fix` 重新生成，桥运行时产物同步重建）。
+- **未做（待评审）**：`grammar-prompt.ts` 的 `HINT_CLOSED_SET_TEXT` 尾句「容器/后代 CSS…报
+  matches nothing 而非语法错误」**本批没有改写**——该串进 `tools/golden/decision-run-parity/cases.json`
+  的 `$.stop.reason`（`rules-only-hint-unmatched` 场景），而该 lane 的 golden **按设计拒绝被检实现自录**
+  （`--record` 拒绝），评审换基 `--rebase-reviewed` 的允许差异路径闭集只有 `$.asks[<i>].goal`。
+  放宽闭集 / 手改 golden 属于门禁纪律变更，须先评审；拟改文案已备好，改动后需同步该 golden。
+
 ### 验证
 
 - `verify:pilot` 77/77：新增断言——弃权 + 无遮挡 → `unblock_actions` = `[{cmd:"finish",args:{}}]`
@@ -48,6 +83,25 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
   与不声明那次逐字节一致；声明 `expect_arrival` → 不带警告）。
 - `verify:app-stop-context` 29 项断言全绿；`bridge:test` 64/64；`bridge:drift` ok（4 个生成物 /
   82 个常量；本批未改桥源码，无需重建）；`npm run check` exit 0。
+
+### Fixed — `step_timeout` 的报告建议不再与 reason 矛盾
+
+- 同一句无效建议的**第二处**：`stop_reason` 已按本 run 实测构成拼装（零轮不再说宽扫/升级循环
+  还在搜索），但报告的「下一步建议」仍取 `planning-playbook` 的**静态条目**，无条件先说
+  「放宽该步 timeoutMs」——done 永不成立时它必然无效，reason 自己就写了这一条。同一 run 里
+  `stop_reason` 说对了、报告说错了。
+- 报告面（`runNextHint` → report.md / report.html / stdout）现在按本 run 的实测构成分流：
+  零宽扫/升级轮（时间花在等 done 信号上）⇒ 指向 done 信号/选择器或动作；有轮 ⇒ 才提放宽
+  `timeoutMs` / 收窄该步 / 拆步；两段构成两段都给。分流事实来自 `stepTimeoutNextArms`
+  （`step-timeout-reason.ts`：整段常量包含 + 账本轮数，与 reason 同源），零轮时宽扫/升级那段
+  **恒不给**；读不出本 run 账本（reason 缺席或非本引擎拼装）时回落静态契约条目，不编归因。
+- 静态条目 `STOP_NEXT.step_timeout`（无上下文的契约面 `amber schema ctx`）改为「先读 stop_reason
+  的实测构成」的分支说法；其它停因码逐字节不变，不新增停因码、不新增 result 键、不动执行器。
+  时间账**仍未结构化落盘**（它只在执行器 `run()` 闭包内活着，唯一出口是 reason 字符串）——
+  结构化落盘要改 `executor.ts`，本批未做。
+- `verify:app-stop-context` 新增 ⑦ 组（66 项全绿，原 45 项 PASS 行逐字节不变）：轮数回环、
+  零轮/有轮/两段/动作主导四构成的报告建议、reason 与建议不矛盾、报告面接线、其它三码逐字节不变。
+- `docs/APP_SCRIPT_AUTHORING.md` §10 `step_timeout` 行同步为按构成分流。
 
 ## [Unreleased] — explore 只读结构测量（会话面）
 

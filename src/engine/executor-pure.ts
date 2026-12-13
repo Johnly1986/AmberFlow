@@ -12,6 +12,7 @@ import { WIDE_POOL_ELEMENTS, actionCapabilities, elemFamily, urlOf, type ActionC
 import { WIDE_SCAN_POOL_ELEMENTS_MAX } from "../support/tuning.ts";
 import type { CommandDecl } from "./actions.ts";
 import { hintShapeProblem, parseHint, type HintShapeProblem } from "./hint.ts";
+import { illegalHintShape } from "./hint-shape.ts";   // 形状非法（确定性）先于落空后的可疑形态启发式
 import { FILLER_TOKENS, ROLE_TOKENS, STOP_TOKENS, hintCandidates, type HintMatchCandidate, type HintMatchOptions, type HintMatchOthersDiag } from "./rules.ts";
 import { installNativeSnapshot } from "./page-transport.ts";
 
@@ -382,8 +383,7 @@ export function actMissDiagnostics(input: {
 }): ActMissDiagnostics {
   const hint = String(input.target ?? "");
   const parsed = parseHint(hint);
-  // 闭集里裸词收一切，所以只有零命中时才判"这串是不是根本不是一种形状"。
-  const shape = hintShapeProblem(hint);
+  const shape = illegalHintShape(hint) ?? hintShapeProblem(hint);
   const cand = hintCandidates(hint, input.pool, { ...(input.hintOpts ?? {}), diag: false });
   const candidates: ActMissRow[] = [];
   if (cand !== null) {

@@ -29,6 +29,7 @@
  *     （inspect/observe 面该字段在场 = 重复组成员），非重复组元素恒落空（fail-closed）。
  */
 import { describeFrameSuffixRejection, describeRowIndexSuffixRejection, describeRowSuffixRejection, parseHint } from "../engine/hint.ts";
+import { describeIllegalHintShape } from "../engine/hint-shape.ts";
 import { urlInHostsEnvelope } from "../engine/host-envelope.ts";
 import { poolFieldFor } from "../engine/rules.ts";
 import { type DeclarationScan, type DeclSite } from "./declaration-scan.ts";
@@ -86,6 +87,19 @@ export interface HintLintOptions {
   hosts?: readonly string[] | null;
 }
 
+/**
+ * hint 形状**非法**的独立提醒通道（确定性词法判别——闭集表达不了的 CSS 选择器构造：
+ * 双属性谓词 / 后代 / 类选择器 / 伪类 / 逗号分组 / 属性操作符）。与"页面上没有这个元素"
+ * 是两种失败，这里在**声明期**就点名，免得作者跑到运行期才靠零命中反推。
+ * 同一通道纪律：只产 stderr 人话行、不进 problems、不改 VALID/exit。
+ */
+export interface HintIllegalShapeFinding {
+  hint: string;
+  /** 为什么（可行动：解析成了什么 + 6 形状清单）。 */
+  reason: string;
+  locations: Array<{ file: string; line: number }>;
+}
+
 export interface HintLintResult {
   findings: HintLintFinding[];
   /** 检视的静态字符串 hint 实参总数（含三类之外的健康形状——口径计数）。 */
@@ -94,6 +108,8 @@ export interface HintLintResult {
   frameFindings: HintFrameLintFinding[];
   /** F82/F83 批 2 遗留收编：行锚尾缀提醒（独立 stderr 通道；不参与 findings/scanned 口径）。 */
   rowAnchorFindings: HintRowAnchorLintFinding[];
+  /** 形状非法提醒（独立 stderr 通道；不参与 findings/scanned 口径）。 */
+  illegalFindings: HintIllegalShapeFinding[];
 }
 
 /** 一个调用点的哪个实参位是 hint 语义字符串（唯一出处：ctx 的参数签名）。 */
@@ -138,12 +154,18 @@ export function lintHintSemantics(
   const findings = new Map<string, HintLintFinding>();
   const frameFindings = new Map<string, HintFrameLintFinding>();
   const rowAnchorFindings = new Map<string, HintRowAnchorLintFinding>();
+  const illegalFindings = new Map<string, HintIllegalShapeFinding>();
   let scanned = 0;
   const addFrameFinding = (kind: HintFrameLintKind, hint: string, reason: string, line: number): void => {
     const key = `${kind}\u0000${hint}`;
     const f = frameFindings.get(key) ?? { kind, hint, reason, locations: [] };
     f.locations.push({ file, line });
     frameFindings.set(key, f);
+  };
+  const addIllegalFinding = (hint: string, reason: string, line: number): void => {
+    const f = illegalFindings.get(hint) ?? { hint, reason, locations: [] };
+    f.locations.push({ file, line });
+    illegalFindings.set(hint, f);
   };
   const addRowAnchorFinding = (kind: HintRowAnchorLintKind, hint: string, reason: string, line: number): void => {
     const key = `${kind}\u0000${hint}`;
@@ -157,6 +179,10 @@ export function lintHintSemantics(
       if (arg === undefined || !arg.static || typeof arg.value !== "string") continue;
       scanned++;
       const parsed = parseHint(arg.value);
+      // 形状非法（确定性词法事实）：先于一切"匹配口径"提醒——写法不在闭集里时，
+      // 下面三类（bare/nearToken/labelSubstr）怎么匹配都是白说。
+      const illegal = describeIllegalHintShape(arg.value);
+      if (illegal !== null) addIllegalFinding(arg.value, illegal, site.line);
       // C 批（N10）：frame: 尾缀提醒——值形状必被拒绝 / origin hostname 不在 meta.hosts。
       // 放在三类形状判定之前（不影响它们：下面只读同一个 parsed，不改 findings/scanned 口径）。
       const rejection = describeFrameSuffixRejection(arg.value);
@@ -199,6 +225,7 @@ export function lintHintSemantics(
     scanned,
     frameFindings: [...frameFindings.values()],
     rowAnchorFindings: [...rowAnchorFindings.values()],
+    illegalFindings: [...illegalFindings.values()],
   };
 }
 
@@ -227,6 +254,17 @@ export function renderHintLintLines(result: HintLintResult): string[] {
   if (result.findings.length > 0) {
     lines.push(`hintLint: 检视 ${result.scanned} 个静态 hint 声明 — ${counts}`
       + "（仅静态提醒，不影响 VALID/exit）");
+  }
+  // 形状非法（独立 stderr 行；clean 应用零输出，三类 lint 的判定/计数不变）。
+  for (const f of result.illegalFindings.slice(0, 3)) {
+    const locs = f.locations.slice(0, 3).map((l) => `${l.file}:${l.line}`).join("、");
+    const rest = f.locations.length > 3 ? `（另 ${f.locations.length - 3} 处略）` : "";
+    lines.push(`hintLint: hint 形状非法 — ${locs}${rest} ${JSON.stringify(f.hint)} —— ${f.reason}`
+      + "（仅静态提醒，不影响 VALID/exit）");
+  }
+  if (result.illegalFindings.length > 3) {
+    lines.push(`hintLint: hint 形状非法另有 ${result.illegalFindings.length - 3} 处提醒（只列前 3；`
+      + "仅静态提醒，不影响 VALID/exit）");
   }
   // C 批（N10）：frame: 尾缀提醒（独立 stderr 行；clean 应用零输出，三类 lint 的判定/计数不变）。
   for (const f of result.frameFindings.slice(0, 3)) {

@@ -590,6 +590,23 @@ async function scenarioResumeHintMissed(origin: string): Promise<void> {
       { hint: "#nope", missed: true }, "the session projection keeps the same shape");
     assert.deepEqual((handoff["needs_value"] as Record<string, unknown>)["key"], "Search term",
       "the value need rides along on the same handoff");
+    // 合法形状只是落空（`#nope`）：不得带形状判别——"页面上没有这个元素"与"hint 写错"必须可区分。
+    assert.equal("resume_hint_shape" in ev, false,
+      "a legal hint that simply misses carries no shape verdict");
+
+    // 形状非法（确定性词法判别）：点名本身不在 6 形状闭集里（双属性谓词 + `^=`）时，落空证据
+    // 要点名"形状非法 + 解析成了什么"，不能只说"落空了"——那读起来像页面上没有这个元素。
+    const illegalHint = "button[role=tab][aria-label^='Reviews']";
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "resume", hint: illegalHint })), "drive");
+    assert.equal(await rt.drive(), "needs_value", "an illegal hint misses the same way and falls back");
+    const shapeEv = lastHandoffEvidence(events);
+    assert.deepEqual(shapeEv["resume_hint"], { hint: illegalHint, missed: true },
+      "the illegal hint is still reported as missed (stop code / fact shape unchanged)");
+    const shapeText = String(shapeEv["resume_hint_shape"] ?? "");
+    assert.ok(shapeText.includes("形状非法") && shapeText.includes("不是\"页面上没有这个元素\""),
+      `the miss evidence names an illegal hint shape (got ${JSON.stringify(shapeText.slice(0, 120))})`);
+    assert.ok(shapeText.includes("解析为 attrEq") && shapeText.includes("6 种合法形状"),
+      `the shape verdict carries what it parsed as + the legal shape list (got ${JSON.stringify(shapeText.slice(0, 160))})`);
   } finally {
     await rt.closeBrowser();
   }

@@ -202,7 +202,7 @@ amber session --url https://books.toscrape.com/ --hint-memory on
 
 `target` 用的是**同一套 hint 语法**（`#id`、`tag[attr=value]`、`tag[attr~substr]`、`tag~token`、
 角色词、裸词——6 形状闭集）。第一次观察最容易照抄的写法：取 `observe` 返回元素的
-`hint_candidates`，而不是自己发明 CSS（容器/后代 CSS 解析得出但永不命中）。
+`hint_candidates`，而不是自己发明 CSS（容器/后代 CSS 解析得出但永不命中——落空回执会明确报「hint 形状非法（不是页面上没有这个元素）」并给出解析结果与 6 形状清单）。
 
 ### act 的歧义回显（task-34）
 

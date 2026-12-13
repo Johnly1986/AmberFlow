@@ -680,8 +680,8 @@ function hasUnclosedBracket(s: string): boolean {
 
 /* ------------------------------------------------ 落空时的形状判别（invalid_hint 语义） */
 
-/** 元素标签词（`tag + 文本` 误写形态的第一词判定；不是语法的一部分）。 */
-const TAG_WORDS = new Set([
+/** 元素标签词（`tag + 文本` 误写形态的第一词判定；不是语法的一部分；`hint-shape.ts` 的选择器头判定共用）。 */
+export const TAG_WORDS = new Set([
   "a", "button", "input", "textarea", "select", "label", "div", "span", "li", "td", "th", "tr",
   "img", "form", "nav", "header", "footer", "main", "section", "article", "dialog", "iframe",
   "option", "ul", "ol", "table", "h1", "h2", "h3", "h4", "h5", "h6", "p", "em", "strong", "svg",

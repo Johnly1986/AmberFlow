@@ -23,7 +23,7 @@ import { resolveLocalCheckpoint } from "../model/checkpoint.ts";
 import { activeProviderInfo, applySpecToRuntime, resolveProviderSpec } from "../model/decision-provider.ts";
 import { createHintMemory, type HintMemoryLike } from "../model/hint-memory.ts";
 import { installLayaRuntime } from "../model/model.ts";
-import { nextForStop, STOP_ESCALATION_TEXT } from "../engine/planning-playbook.ts";
+import { nextForStop, nextForStepTimeoutReason, STOP_ESCALATION_TEXT } from "../engine/planning-playbook.ts";
 import { appReportMarkdown, appReportHtml } from "./app-report-view.ts";
 import type { AppRunResult, ScriptRunOptions } from "./app-runner.ts";
 import {
@@ -518,6 +518,9 @@ function writeRunArtifacts(result: AppRunResult, outDir: string, quiet: boolean)
  * run 失败时的一行「下一步建议」（planning-playbook.nextForStop）：flow 级停因优先
  * （`ctx.fail` 的 code / 预算），其次第一个带 stop_code 的步，再退到第一个失败步的
  * `result.stopCode`。命中不了映射表就返回 null——宁可不建议，不给泛泛而谈。
+ *
+ * `step_timeout` 例外：报告面手里有本次 run 的停因文案，按它的实测构成分流
+ * （`nextForStepTimeoutReason`）——静态条目是无上下文的契约面，报告不许给与 reason 矛盾的通用建议。
  */
 export function runNextHint(r: AppRunResult): string | null {
   if (r.ok) return null;
@@ -526,7 +529,29 @@ export function runNextHint(r: AppRunResult): string | null {
     ?? (r.step_traces ?? [])
       .map((t) => (t.result as { stopCode?: unknown } | undefined)?.stopCode)
       .find((c) => typeof c === "string" && c !== "");
-  return typeof code === "string" && code !== "" ? nextForStop(code) : null;
+  if (typeof code !== "string" || code === "") return null;
+  return code === "step_timeout" ? nextForStepTimeoutReason(stopReasonText(r, code)) : nextForStop(code);
+}
+
+/**
+ * 该停因对应的**引擎停因文案**（`step_timeout` 分流要读它的实测构成；找不到返回 null）。
+ * 步级 `result.reason` 优先——脚本可能给自己的 `ctx.fail` reason 加前缀（如餐厅名），
+ * 步级那份是执行器原样透出的；都没有再退到 script 级与声明式 blocked 子目标的 obstacle。
+ */
+function stopReasonText(r: AppRunResult, code: string): string | null {
+  for (const t of r.step_traces ?? []) {
+    if (t.stop_code !== code) continue;
+    const reason = (t.result as { reason?: unknown } | undefined)?.reason;
+    if (typeof reason === "string" && reason !== "") return reason;
+  }
+  const scriptReason = r.script?.stop_reason;
+  if (typeof scriptReason === "string" && scriptReason !== "") return scriptReason;
+  for (const sg of r.subgoals) {
+    if (sg["status"] !== "blocked") continue;
+    const obstacle = sg["obstacle"];
+    if (typeof obstacle === "string" && obstacle !== "") return obstacle;
+  }
+  return null;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

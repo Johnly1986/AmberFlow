@@ -17,6 +17,9 @@
  *   ⑤ declared 形状回归：规则命中正常完成 → result **不含**该键。
  *   ⑥ `step_timeout` 停因文案按实测构成拼（纯函数；零浏览器）：零轮不许说宽扫/升级循环还在搜索、
  *      必须点名时间实际花在哪；建议按主耗时桶分流；整步帽说明仍在。
+ *   ⑦ 报告面（`runNextHint` → report.md/html 与 stdout）的 `step_timeout`「下一步建议」与本 run
+ *      构成一致：零轮指向 done 信号/动作、不把放宽 `timeoutMs` 当首要建议；有轮才提；与同一次
+ *      run 的 `stop_reason` 不矛盾；其它停因码的报告建议逐字节不变。
  *
  * 隔离纪律：临时 `AMBERFLOW_HOME` + 全部产物/轨迹/计划落 `mkdtemp(os.tmpdir())` 下；
  * 不写仓库、不读仓库夹具（HTML 由本工具的本地服务就地提供）。默认跑完删除临时目录，
@@ -37,8 +40,14 @@ import { applySpecToRuntime, resolveProviderSpec } from "../src/model/decision-p
 import type { DecisionLayerReceipt } from "../src/engine/decision-ask-contract.ts";
 import {
   STEP_TIMEOUT_CAP_NOTE, STEP_TIMEOUT_NEXT_DONE, STEP_TIMEOUT_NEXT_LOOP,
-  countLadderRounds, stepTimeoutReason,
+  countLadderRounds, stepTimeoutNextArms, stepTimeoutReason,
 } from "../src/engine/step-timeout-reason.ts";
+import {
+  STOP_NEXT, STEP_TIMEOUT_RUN_BOTH, STEP_TIMEOUT_RUN_DONE, STEP_TIMEOUT_RUN_LOOP,
+  STEP_TIMEOUT_RUN_OTHER, nextForStepTimeoutReason,
+} from "../src/engine/planning-playbook.ts";
+import { runNextHint } from "../src/app/app-runner-cli.ts";
+import type { AppRunResult } from "../src/app/app-runner-types.ts";
 import type { TraceStep } from "../src/engine/audit.ts";
 
 const USAGE = "usage: node --experimental-strip-types tools/verify-app-stop-context.ts [--keep]";
@@ -322,6 +331,75 @@ function assertStepTimeoutReason(): void {
   console.log(`  ⑥ step_timeout 零轮文案 = ${zero.slice(zero.indexOf("this run's ledger"))}`);
 }
 
+/** 合成一个"报告面手里有的"结果：只带 runNextHint 会读的那几个键（其余字段与本组无关）。 */
+function fakeResult(code: string, reason?: string): AppRunResult {
+  return {
+    ok: false,
+    script: { mode: "flow", stop_code: code, ...(reason === undefined ? {} : { stop_reason: reason }) },
+    subgoals: [],
+    step_traces: [{ index: 0, id: "s", desc: "d", status: "failed", hows: [], descs: [], methods: [],
+      stop_code: code, ...(reason === undefined ? {} : { result: { reason } }) }],
+  } as unknown as AppRunResult;
+}
+
+/**
+ * ⑦ 报告面的 `step_timeout`「下一步建议」与本 run 的实测构成一致（纯函数 + 合成 result；零浏览器）。
+ *
+ * 钉的是：零轮 run 的建议指向 done 信号/动作，不把「放宽 timeoutMs」当首要建议；有轮才提；
+ * 报告建议与同一次 run 的 `stop_reason` 不矛盾；其它停因码的报告建议逐字节不变。
+ */
+function assertStepTimeoutReportAdvice(): void {
+  const base = { stepNo: 2, timeoutMs: 20000, elapsedMs: 21207, doneTimeoutMs: 20000 };
+  const zero = stepTimeoutReason({ ...base, donePollMs: 20003, decideMs: 180, actionMs: 300, settleMs: 120, reobserve: 0, escalate: 0 });
+  const loop = stepTimeoutReason({ ...base, donePollMs: 4000, decideMs: 15000, actionMs: 600, settleMs: 200, reobserve: 1, escalate: 1 });
+  const both = stepTimeoutReason({ ...base, donePollMs: 16000, decideMs: 4000, actionMs: 600, settleMs: 200, reobserve: 1, escalate: 0 });
+  const actionLed = stepTimeoutReason({ ...base, donePollMs: 2000, decideMs: 1500, actionMs: 15000, settleMs: 200, reobserve: 0, escalate: 0 });
+
+  // 账本轮数回环：报告面读到的轮数就是 reason 点名的那本账。
+  eq("⑦ 轮数回环（零轮）", stepTimeoutNextArms(zero).rounds, 0);
+  eq("⑦ 轮数回环（有轮）", stepTimeoutNextArms(loop).rounds, 2);
+  eq("⑦ 轮数回环（两段构成）", stepTimeoutNextArms(both).rounds, 1);
+  eq("⑦ 轮数回环（动作主导零轮）", stepTimeoutNextArms(actionLed).rounds, 0);
+
+  const zeroAdvice = nextForStepTimeoutReason(zero);
+  ok("⑦ 零轮：报告建议指向 done 信号", zeroAdvice.includes("done 信号"), zeroAdvice);
+  ok("⑦ 零轮：报告建议不以放宽 timeoutMs 为首要建议",
+    zeroAdvice.indexOf("done 信号") < zeroAdvice.indexOf("放宽 timeoutMs")
+    && !zeroAdvice.includes("放宽该步 timeoutMs"), zeroAdvice);
+  ok("⑦ 零轮：报告建议与 reason 不矛盾（reason 给的是 done 那段）",
+    zero.includes(STEP_TIMEOUT_NEXT_DONE) && !zero.includes(STEP_TIMEOUT_NEXT_LOOP), zero);
+  eq("⑦ 零轮：报告建议取 done 那段", zeroAdvice, STEP_TIMEOUT_RUN_DONE);
+
+  const loopAdvice = nextForStepTimeoutReason(loop);
+  ok("⑦ 有轮：报告建议可以提放宽 timeoutMs", loopAdvice.includes("放宽该步 timeoutMs"), loopAdvice);
+  eq("⑦ 有轮：报告建议取宽扫/升级那段", loopAdvice, STEP_TIMEOUT_RUN_LOOP);
+
+  eq("⑦ 两段构成：两段建议都给", nextForStepTimeoutReason(both), STEP_TIMEOUT_RUN_BOTH);
+  const otherAdvice = nextForStepTimeoutReason(actionLed);
+  eq("⑦ 动作主导零轮：不给宽扫/升级那段", otherAdvice, STEP_TIMEOUT_RUN_OTHER);
+  ok("⑦ 动作主导零轮：不以放宽 timeoutMs 为首要建议", !otherAdvice.includes("放宽该步 timeoutMs"), otherAdvice);
+
+  // 读不出本 run 账本（reason 缺席 / 不是执行器按构成拼的那条）⇒ 回落静态契约条目，不编归因。
+  eq("⑦ reason 缺席：回落静态契约条目", nextForStepTimeoutReason(null), STOP_NEXT["step_timeout"]);
+  eq("⑦ reason 非本引擎构成：回落静态契约条目", nextForStepTimeoutReason("脚本自写的停因说明"), STOP_NEXT["step_timeout"]);
+
+  // 报告面接线：runNextHint 真的按构成取建议（不是只在 playbook 里对）。
+  eq("⑦ 报告面接线（零轮 run）", runNextHint(fakeResult("step_timeout", zero)), STEP_TIMEOUT_RUN_DONE);
+  eq("⑦ 报告面接线（有轮 run）", runNextHint(fakeResult("step_timeout", loop)), STEP_TIMEOUT_RUN_LOOP);
+  eq("⑦ 报告面接线（reason 缺席）", runNextHint(fakeResult("step_timeout")), STOP_NEXT["step_timeout"]);
+
+  // 其它停因码的报告建议逐字节不变（抽样三码，钉字面量）。
+  eq("⑦ done_not_held 报告建议逐字节不变", runNextHint(fakeResult("done_not_held")),
+    "命令闭集已走完但 done 未成立：检查 done 信号是否真的会在动作后成立");
+  eq("⑦ target_not_found 报告建议逐字节不变", runNextHint(fakeResult("target_not_found")),
+    "目标零命中：按 reason 的六形状闭集提示改 hint；先 inspect 拿验证过的 hint_candidates（别自创选择器）");
+  eq("⑦ budget_exceeded 报告建议逐字节不变", runNextHint(fakeResult("budget_exceeded")),
+    "ctx.step 预算用满（status=partial、verified=false）：调高 --max-steps，或按六步法② 用 drive 走查收窄流程（分块/找等价路径）");
+
+  console.log(`  ⑦ 零轮报告建议 = ${zeroAdvice}`);
+  console.log(`  ⑦ 有轮报告建议 = ${loopAdvice}`);
+}
+
 async function installDecision(mock: MockDecision): Promise<void> {
   process.env.AMBERFLOW_DECISION_BASE_URL = mock.origin;
   process.env.AMBERFLOW_DECISION_MODEL = "capture";
@@ -425,6 +503,7 @@ async function main(argv: string[]): Promise<number> {
   let mock: MockDecision | null = null;
   try {
     assertStepTimeoutReason();
+    assertStepTimeoutReportAdvice();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-app-stop-context-"));
     const home = path.join(tmp, "home");
     fs.mkdirSync(home, { recursive: true });

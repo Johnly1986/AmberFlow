@@ -10,6 +10,8 @@
  *      单柄越界 reason **逐字节不变**（`SINGLE_RANGE_REASON` 是改动前的原文）。
  *   A3 CSS 属性操作符（`*=`/`^=`/`$=`/`|=`）出 `css-attr-operator` 形态诊断；
  *      `~=`（含带引号写法）是合法闭集操作符、不得误报；`#outer input` 仍是 `selector-syntax`。
+ *      A3+ 形状**非法**（确定性词法判别）：闭集表达不了的 CSS 构造逐个点名"形状非法 + 解析成
+ *      了什么"，与"元素真的不存在"可区分；6 个合法形状解析结果逐字节不变、零误报。
  *   A4 无显示器时 headful 启动失败 = `config_error` + headless/xvfb 建议，**会话不终结**
  *      （后续 close 正常）；运行期被杀浏览器仍归 `browser_dead`。
  *   A5 `goto` 落地后路径形状被改写（丢段/空段）时回传 additive 三键 + reason 提示；
@@ -30,6 +32,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { parseHint, hintShapeProblem } from "../src/engine/hint.ts";
+import { describeParsedHint, illegalHintShape } from "../src/engine/hint-shape.ts";
+import { actMissDiagnostics, actMissDiscrimination } from "../src/engine/executor-pure.ts";
 import { landedPathShapeChanged } from "../src/app/session-runtime-contract.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -478,6 +482,56 @@ function assertHintShape(): void {
   check(hintShapeProblem("a[href=Alan_Turing]") === null, "A3 等值形状不得出形态诊断");
   check(hintShapeProblem("#outer input")?.kind === "selector-syntax",
     "A3 `#outer input` 仍应出 selector-syntax（既有诊断不回归）");
+
+  // ---- A3+ 形状非法（确定性词法判别）与"元素不存在"必须可区分 ----
+  const tinyPool = { "@e1": { tag: "button", label: "Go", full_label: "Go" } } as unknown as
+    Parameters<typeof actMissDiagnostics>[0]["pool"];
+  const missReason = (hint: string): string =>
+    actMissDiscrimination(actMissDiagnostics({ target: hint, pool: tinyPool, op: "click" }), tinyPool, "click");
+
+  const ILLEGAL: Array<[string, string]> = [
+    ["button[role=tab][aria-label^='Reviews for']", "attrEq"],
+    ["#outer input", "id"],
+    ["div.foo", "bare"],
+    ["button:hover", "bare"],
+    ["button:nth-child(2)", "bare"],
+    ["a[href$='.pdf']", "attrEq"],
+    ["button, a", "bare"],
+  ];
+  for (const [hint, kind] of ILLEGAL) {
+    const p = illegalHintShape(hint);
+    check(p !== null, `A3+ \`${hint}\` 是闭集表达不了的 CSS 构造，必须出形状非法诊断（拿到 null）`);
+    if (p === null) continue;
+    check(parseHint(hint).kind === kind, `A3+ \`${hint}\` 解析形状应为 ${kind}`);
+    check(p.reason.includes("形状非法") && p.reason.includes("不是\"页面上没有这个元素\""),
+      `A3+ \`${hint}\` 的诊断必须点名"形状非法（不是页面上没有这个元素）"（拿到 ${JSON.stringify(p.reason.slice(0, 60))}）`);
+    check(p.reason.includes(`解析为 ${describeParsedHint(parseHint(hint))}`),
+      `A3+ \`${hint}\` 的诊断必须带解析结果（拿到 ${JSON.stringify(p.reason.slice(0, 90))}）`);
+    check(p.suggestion.includes("6 种合法形状") && p.suggestion.includes("#id") && p.suggestion.includes("tag[attr~substr]"),
+      `A3+ \`${hint}\` 的建议必须列 6 形状清单`);
+    check(missReason(hint).includes("形状非法"),
+      `A3+ \`${hint}\` 落空回执必须归因形状非法（拿到 ${JSON.stringify(missReason(hint).slice(0, 60))}）`);
+  }
+
+  const LEGAL: Array<[string, unknown]> = [
+    ["#id", { kind: "id", value: "id" }],
+    ["button[data-test=x]", { kind: "attrEq", tag: "button", attr: "data-test", value: "x" }],
+    ["a[href~Alan]", { kind: "attrSubstr", tag: "a", attr: "href", value: "alan" }],
+    ["div~token", { kind: "nearToken", tag: "div", token: "token" }],
+    ["button", { kind: "tag", tag: "button" }],
+    ["Search", { kind: "bare", token: "search" }],
+  ];
+  for (const [hint, want] of LEGAL) {
+    check(JSON.stringify(parseHint(hint)) === JSON.stringify(want),
+      `A3+ 合法形状 \`${hint}\` 解析结果逐字节不变（拿到 ${JSON.stringify(parseHint(hint))}）`);
+    check(illegalHintShape(hint) === null, `A3+ 合法形状 \`${hint}\` 不得出形状非法诊断`);
+  }
+
+  // 元素真的不存在（合法形状零命中）：回执必须**不含**"形状非法"。
+  for (const hint of ["#nope", "音量", "Zzz missing", "button[aria-label=\"a][b\"]"]) {
+    check(!missReason(hint).includes("形状非法"),
+      `A3+ 合法形状 \`${hint}\` 落空不得归因形状非法（拿到 ${JSON.stringify(missReason(hint).slice(0, 80))}）`);
+  }
 }
 
 /* ------------------------------------------------------------------ A5 纯函数九例 */

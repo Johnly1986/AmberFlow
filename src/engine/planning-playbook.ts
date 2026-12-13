@@ -22,6 +22,7 @@
  */
 
 import { POOL_CAP_ELEMENTS, WIDE_SCAN_POOL_ELEMENTS } from "../support/tuning.ts";
+import { stepTimeoutNextArms } from "./step-timeout-reason.ts";
 
 /** 六步法 v2.2 全文（文档逐字嵌入 + apps new 骨架注释逐字插入，prompt-hit 校验）。 */
 export const PLAN_PLAYBOOK_TEXT = `高效规划六步法 v2.2（决策驾驶优先）
@@ -118,7 +119,7 @@ export const STOP_NEXT: Readonly<Record<string, string>> = {
   no_progress: "同一元素有效执行多次而信号从不成立：目标疑似死元素或信号永不成立——换目标/修 done 信号（inspect 实证）",
   done_preheld: "done 在动作前已成立（done_preheld=\"fail\" 才停）：换成动作后才出现的证据；确需先动作再判用步级 forceAct:true，或把 policy 改回 warn",
   false_done: "done 只读复核命中假绿（done_guard=\"fail\" 才停）：登录墙/跨出 hosts/否定式 done 零前进——加正向锚，如 all_of(not(...), 正向锚)；误报改回 warn",
-  step_timeout: "步级整步挂钟帽用完：放宽该步 timeoutMs、收窄 done/target，或把长流程拆步；脆弱页必须显式声明 timeoutMs",
+  step_timeout: "步级整步挂钟帽用完：先读 stop_reason 的实测构成——零宽扫/升级轮 ⇒ 修 done 信号/选择器或动作（放宽 timeoutMs 无效）；有轮 ⇒ 才放宽 timeoutMs、收窄该步或拆步",
   space_empty: "声明的命令空间在页面无任何可解析元素：先 inspect --wide --pool 实证页面；环境与声明严重不符时修声明",
   nominated_family_empty: "提名族在该页无候选：inspect 实证该族元素是否存在；修 roles/meta 提名或放宽提名",
   nominated_family_mismatch: "动作族与提名不符：按 inspect 实证改提名，或改用页面真实控件族",
@@ -145,4 +146,46 @@ export const STOP_ESCALATION_TEXT =
 
 export function nextForStop(code: string): string | null {
   return STOP_NEXT[code] ?? null;
+}
+
+/** `step_timeout` · 本 run 时间主要花在等 done 信号上（放宽 `timeoutMs` 不会让信号成立）。 */
+export const STEP_TIMEOUT_RUN_DONE =
+  "步级整步挂钟帽用完、时间主要花在等 done 信号上：修该步的 done 信号/选择器，或修本该让它成立的动作；"
+  + "放宽 timeoutMs 只会拉长同一段等待，不会让信号成立";
+
+/** `step_timeout` · 宽扫/升级轮还在搜索（此时放宽 `timeoutMs` / 收窄该步 / 拆步才有用）。 */
+export const STEP_TIMEOUT_RUN_LOOP =
+  "步级整步挂钟帽用完且宽扫/升级轮还在搜索：放宽该步 timeoutMs、收窄 done/target，或把长流程拆步；"
+  + "脆弱页必须显式声明 timeoutMs";
+
+/** `step_timeout` · 两段构成：两段建议如实都给（与 reason 的两段 `Next:` 同口径）。 */
+export const STEP_TIMEOUT_RUN_BOTH =
+  "步级整步挂钟帽用完：done 信号在窗口内从未成立（修 done 信号/选择器或动作），"
+  + "同时宽扫/升级轮还在搜索（放宽该步 timeoutMs、收窄该步或拆步）";
+
+/** `step_timeout` · 时间花在动作/静默等待等非 done 轮询段（放宽只在确需更久时才是解）。 */
+export const STEP_TIMEOUT_RUN_OTHER =
+  "步级整步挂钟帽用完、时间花在动作执行与静默等待上：先修该步的动作或收窄 done/target；"
+  + "这段工作确需更久才放宽 timeoutMs";
+
+/**
+ * `step_timeout` 的**本次 run** 建议（报告面）：按停因 reason 的实测构成分流。
+ *
+ * 报告面手里有本次 run 的停因文案，就不许再给与它矛盾的通用建议——done 永不成立时
+ * 「放宽 timeoutMs」必然无效（reason 自己就写了这一条）。构成分流的事实来自
+ * `stepTimeoutNextArms`（与 reason 同源的整段常量判定 + 账本轮数）；零轮时宽扫/升级那段
+ * 恒不给。
+ *
+ * 读不出本 run 账本（reason 缺席，或不是执行器按实测构成拼的那条）时回落静态契约条目
+ * `STOP_NEXT.step_timeout`——它只说"先读 stop_reason 的实测构成"，不给未经验证的归因。
+ */
+export function nextForStepTimeoutReason(reason: string | null | undefined): string {
+  const fallback = STOP_NEXT["step_timeout"]!;
+  if (typeof reason !== "string" || reason === "") return fallback;
+  const arms = stepTimeoutNextArms(reason);
+  if (arms.rounds === null) return fallback;
+  if (arms.done && arms.loop) return STEP_TIMEOUT_RUN_BOTH;
+  if (arms.done) return STEP_TIMEOUT_RUN_DONE;
+  if (arms.loop) return STEP_TIMEOUT_RUN_LOOP;
+  return STEP_TIMEOUT_RUN_OTHER;
 }

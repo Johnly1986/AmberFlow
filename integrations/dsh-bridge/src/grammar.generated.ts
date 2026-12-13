@@ -15,7 +15,7 @@ export const HINT_SHAPE_TOKENS: readonly string[] = [
   "bare-token"
 ];
 
-export const HINT_LEARN_NOTE = "A hint is a STABLE-HANDLE CLOSED SET of 6 shapes (#id | tag[attr~substr] | tag~token | tag[attr=value] | one role word (button OR link OR input OR textarea OR select) | bare-token; only test=data-test, type and aria-label attribute names take part in matching), NOT arbitrary CSS - container/descendant selectors (e.g. \"#outer input\") parse but can never match (target_not_found).";
+export const HINT_LEARN_NOTE = "A hint is a STABLE-HANDLE CLOSED SET of 6 shapes (#id | tag[attr~substr] | tag~token | tag[attr=value] | one role word (button OR link OR input OR textarea OR select) | bare-token; only test=data-test, type and aria-label attribute names take part in matching), NOT arbitrary CSS - container/descendant selectors (e.g. \"#outer input\") parse into a shape that can never match, and the failure receipt names it as an illegal hint shape (NOT \"element missing\") with what it parsed as.";
 
 export const PLAN_PLAYBOOK_SHORT = "高效规划六步法 v2.2（决策驾驶优先）。\n① inspect 先看：hint_candidates 照抄，核对 op 与词面在池。\n② 委托驾驶：开会话加 --record → 发 `drive` 驾驶 → 停驶 observe/act 补步再 resume → `session export --record <轨迹> --id <app>` 还原骨架（只出骨架）；决策源不可用才纯手工。\n③ 规划应用：done 正向锚、否定配 exists、多动作后判、状态前进自检；值只认 slot。\n④ `amber apps check <id> --slot k=v` 离线验分支，改掉裸 not / any 含 not(exists)。\n⑤ `amber run <id> --trace` 真跑，失败先看 stopCode/reason。\n⑥ 失败取证：分引擎缺陷/产品事实/任务口径，判别不了就上报。";
 

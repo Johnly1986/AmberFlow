@@ -93,6 +93,31 @@ export const STEP_TIMEOUT_NEXT_LOOP =
   "the wider re-look/escalation loop was still searching when the cap ran out — raise timeoutMs, "
   + "narrow this step's done/target, or split the flow";
 
+/** 本 run 账本轮数在 reason 里的写法（`stepTimeoutReason` 拼装；解析与产出同源）。 */
+const LEDGER_ROUNDS_RE = /reobserve (\d+), escalate (\d+)/;
+
+/**
+ * 报告面分流用的事实：**本次 run 的 reason 给了哪几段建议**。
+ *
+ * 为什么不直接读结构化账本：账本只在执行器 `run()` 闭包里活着，唯一出口是这条 reason 字符串
+ * （`step_timeout` 停因的 `stop_reason`），产物 JSON 里没有它的结构化投影。
+ *
+ * 判定口径：
+ *   - `rounds` = reason 里点名的账本轮数（解析不出来 ⇒ null ⇒ 视同"轮数不可证"）；
+ *   - `done`   = reason 是否给了 done 主导那段建议（整段常量包含，不解析散文）；
+ *   - `loop`   = reason 是否给了宽扫/升级那段建议 **且** 轮数 > 0——零轮时恒 false：
+ *     「放宽 timeoutMs」在 done 永不成立时必然无效，报告面不许在零轮 run 上给这段。
+ */
+export function stepTimeoutNextArms(reason: string): { rounds: number | null; done: boolean; loop: boolean } {
+  const found = LEDGER_ROUNDS_RE.exec(reason);
+  const rounds = found === null ? null : Number(found[1]) + Number(found[2]);
+  return {
+    rounds,
+    done: reason.includes(STEP_TIMEOUT_NEXT_DONE),
+    loop: rounds !== null && rounds > 0 && reason.includes(STEP_TIMEOUT_NEXT_LOOP),
+  };
+}
+
 /** 停因文案的输入事实（全部来自本次 run；无一项是推断）。 */
 export interface StepTimeoutReasonInput extends StepTimeLedger {
   stepNo: number;

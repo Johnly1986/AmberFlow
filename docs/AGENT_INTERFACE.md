@@ -777,7 +777,10 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `{value: <number>}` 或 `{percent: 0..100}` 二选一（`percent` 是区间比例，恒在值域内）。
 - **`target`**：hint 是六形状闭集（属性名只认 `test`→data-test / `type` / `aria-label` 等池字段，
   见 §3.2 与 `docs/APP_SCRIPT_AUTHORING.md` 的语法闭集条），**不是任意 CSS**——容器/后代选择器
-  （如 `#outer input`）能解析但永不命中（`target_not_found`）。`drive_command resume` 的 `target` =
+  （如 `#outer input`）能解析但永不命中（`target_not_found`）。这类闭集表达不了的写法（后代、
+  双属性谓词、类选择器、伪类、逗号分组、属性操作符）落空时，回执**不再只说"没命中"**：
+  `diagnostics.shape_problem` 的 reason 写明「hint 形状非法（不是页面上没有这个元素）」+ 解析成了什么
+  + 6 形状清单（判据是这串 hint 自己的词法结构，不靠零命中反推）；合法形状零命中（如 `#nope`）不带该判别。`drive_command resume` 的 `target` =
   字符串 `value` 的显式槽键（缺省 = 报 `needs_value` 的目标键，再兜底 `resumed`；优先用交接
   `needs_value` 证据里的键）。
 - **`selector`**（CSS 查询面，**不是** hint）：`act scroll` 的滚动容器、`read` 的元素、`extract` 的
@@ -1044,7 +1047,7 @@ stdin 兜底指令闭集（每行一个 JSON 对象；单行失败纪律与 sess
 
 | 指令 | 形状 | 语义 |
 |---|---|---|
-| `resume` | `{hint?, value?, target?, skip?}` | `value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
+| `resume` | `{hint?, value?, target?, skip?}` | `value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值；若点名本身是闭集表达不了的 CSS 构造，evidence 另带 `resume_hint_shape` 点名「形状非法 + 解析成了什么」——与「页面上没有这个元素」可区分；合法形状落空不带该键）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
 | `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot） |
 | `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（`kind:"attest"` 终点见证 / `kind:"login_wall"` 动作前登录墙）。`attest.approve` 仅把已成立的预声明信号落成终态，`reject`/超时保持 consult、不 `verified`；`login_wall.approve` 只搬一次性批准，下一轮按 esig 重定位执行（找不到 = `low_confidence`），`reject`/超时落 `account_wall_before`、零动作；无 consult 或 id 不匹配 = `config_error` |
 | `finish` | `{signal?}` | 声明最终信号（或复用预声明的 `--final-signal`）；`checkSignal` 验证成立才记 `final_signal_held`。**预声明成立优先**（记 `proof:"predeclared"`、`verified:true`）；预声明不成立而 Agent 信号成立 → `proof:"agent_declared"`；都不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开。`signal` 走 `drive_command` 白名单（`validateSignalSpec` 同一校验器） |

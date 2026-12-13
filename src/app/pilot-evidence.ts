@@ -15,6 +15,7 @@ import { frameGateOf } from "../engine/frame-scope.ts";
 import type { ObserveResult } from "../engine/observe.ts";
 import type { AnyPage } from "../engine/executor.ts";
 import { disallowedHost } from "../engine/host-envelope.ts";
+import { describeIllegalHintShape } from "../engine/hint-shape.ts";
 import type { ElemPool } from "../engine/elem-model.ts";
 import { sleep } from "../support/sleep.ts";
 import { isChromeErrorPage, pageNavError } from "../engine/nav-error.ts";
@@ -107,6 +108,9 @@ export function handoffWhyEvidence(a: {
   poolWindow?: PoolWindowFact | null;
 }): Record<string, unknown> {
   const facts = a.stopFacts ?? {};
+  // 落空点名的**形状**判别（确定性词法事实，与"页面上没有这个元素"分开）：只有点名本身
+  // 不在 6 形状闭集里才出现；合法形状落空（`#nope`）不带这个键。
+  const missedShape = a.missedHint === null ? null : describeIllegalHintShape(a.missedHint);
   return {
     inert_run: a.inertRun,
     forbidden: [...a.forbidden].slice(0, 40),
@@ -115,6 +119,7 @@ export function handoffWhyEvidence(a: {
     ...(a.expectUrl === null ? {} : { expect_url: a.expectUrl }),
     ...(a.valueNeed === null ? {} : { needs_value: a.valueNeed }),
     ...(a.missedHint === null ? {} : { resume_hint: { hint: a.missedHint, missed: true } }),
+    ...(missedShape === null ? {} : { resume_hint_shape: clipText(missedShape, HANDOFF_FACT_TEXT_MAX) }),
     ...(a.internalError === null || a.internalError === undefined ? {}
       : { internal_error: clipText(a.internalError, HANDOFF_FACT_TEXT_MAX) }),
     // 越界落地页：给"是哪一步走出信封的"事实，人才能判断是加 host 还是换入口。
