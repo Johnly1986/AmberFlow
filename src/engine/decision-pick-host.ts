@@ -25,6 +25,7 @@ import type { Elem, ElemFamily, ElemPool } from "./extraction.ts";
 import type { HintMatchOptions } from "./rules.ts";
 import type { BrowserMiddleware } from "./executor.ts";
 import type { DecisionAccounting } from "./decision-ask-contract.ts";
+import type { StepTimeLedger } from "./step-timeout-reason.ts";
 import type { ProviderCapabilities } from "../support/decision-provider-contract.ts";
 
 /** `run()` 侧的选择段实参面（run 面选择段 a-bag 逐字段同形；装配层与 parity lane 共用）。 */
@@ -62,6 +63,8 @@ export interface RunPickArgs {
   degradedReasonSuffix: () => string;
   choiceLimitReason: () => string | null;
   clearChoiceLimitReason: () => void;
+  /** 本 run 的时间账（可选；缺省 = 不记账）。选择段整段墙钟记进 `decideMs`。 */
+  timeLedger?: StepTimeLedger;
 }
 
 /**

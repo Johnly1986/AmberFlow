@@ -21,6 +21,7 @@ import { LOGIN_WALL_URL_RE, isWeakNegativeSignal } from "./signals.ts";
 import { admitSelectorWithJsFor } from "./surface.ts";
 import { THROTTLE_BODY_FLOOR, THROTTLE_COLLAPSE_RATIO, THROTTLE_POOL_HIGH_MIN } from "./throttle-signature.ts";
 import type { BrowserMiddleware } from "./executor.ts";
+import { timed, type StepTimeLedger } from "./step-timeout-reason.ts";
 import type { ActionPhaseResult, SetupPhase, RunReportTailCtx, RehydrateRescanFact } from "./executor.ts";
 
   /** 4d 阶段：动作准备（ActionAdapter 能力面/命令文案/DRY-RUN/needs_value 早停/pre-fill/风险闸门）；
@@ -43,7 +44,7 @@ export async function runActionPhase(mw: BrowserMiddleware, a: {
     domFallbackCleanup: () => Promise<void>; markDryRan: () => void;
     getPendingAfterIdx: () => number | null; warnings: string[];
     actionDeclEvidence: () => Record<string, unknown>; refCollision: () => Record<string, unknown>;
-    domFallbackEvidence: () => Record<string, unknown>;
+    domFallbackEvidence: () => Record<string, unknown>; timeLedger?: StepTimeLedger;
   }): Promise<ActionPhaseResult> {
     const { pg, stepNo, instruction, verbose, elems, ref, el, cmdPick, commandMode, commandValue, commandByValue,
       commandBindMissing, dryRun, force, effect, slots, values, candidatePriority, curHint, method, conf, mm,
@@ -188,14 +189,15 @@ export async function runActionPhase(mw: BrowserMiddleware, a: {
         return { control: "continue", ref, el, elems };
       }
     }
-    return runActionExecute(mw, {
+    // 时间账：动作执行段整段墙钟（stale 重试 + 分派 + 取证）经 timed 记进 actionMs。
+    return timed(a.timeLedger, "actionMs", () => runActionExecute(mw, {
       pg, stepNo, instruction, verbose, elems, ref, el, desc, cmdOpName, risky, confirmed, force, method, conf, mm,
       decisionKind, layaMargin, tierAsk, nominatedRepair, escalatedPick, prevented, noted, cmdPick, commandMode,
       commandValue, commandByValue, slots, values, candidatePriority, curHint, staleRetry, rehydrateRescanFact,
       targets, trace, cmdAttempts, blockedRetry, reAdmitted, forbidden, forbid, noteSkipped, pruneForbids,
       stop, stopReason, domFallbackCleanup, getPendingAfterIdx, warnings, actionDeclEvidence, refCollision,
       domFallbackEvidence,
-    });
+    }));
   }
 
   /** 4d 阶段：动作执行（stale 重试/分派/证据/trace.push）；返回 run 级回写字段。 */

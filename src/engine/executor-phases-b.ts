@@ -10,6 +10,7 @@ import { contextNavError, navErrorStopReason } from "./nav-error.ts";
 import { type AnyPage, type HintMemoryLike, type OutcomeMemoryLike, type StopCode } from "./executor-types.ts";
 import { type Elem, type ElemPool, esig, urlOf } from "./extraction.ts";
 import type { BrowserMiddleware, PostActionPhase } from "./executor.ts";
+import { timed, type StepTimeLedger } from "./step-timeout-reason.ts";
 
   /** 4d 阶段：动作后阶段（日志 → host/popup 信封复核 → learned-hint → done 评估/学习 →
    * SPA settle → manual → noul → 重复守卫 → inert/anti-repeat）。早停 stop()/日志已在此记账；
@@ -27,6 +28,8 @@ export async function runPostAction(mw: BrowserMiddleware, a: {
     doneTimeoutMs: number; donePollMs: number; stepStartUrl: string; stepStartTabs: number;
     stop: (code: StopCode, detail?: string, at?: number) => void; stopReason: () => string;
     isDone: (instruction: string, page: AnyPage) => Promise<number>;
+    /** 本 run 的时间账（可选；缺省 = 不记账）。动作后 done 轮询墙钟记进 `donePollMs`。 */
+    timeLedger?: StepTimeLedger;
   }): Promise<PostActionPhase> {
     const { pg, stepNo, verbose, instruction, elems, ref, el, desc, how, method, conf, inert, executed, mm, decisionKind, post,
       hostGate, trace, donePreheld, manualGoal, manualConfirmFn, goalSignalFn, goalHeld, cmdWalkComplete,
@@ -94,19 +97,22 @@ export async function runPostAction(mw: BrowserMiddleware, a: {
       // A1：闭集未走完时中间动作不进入 done 轮询（评估推迟到最后一个命令之后；单命令步不变）。
       // popup 复扫不 gate：它不是 done 评估，是导航信封的安全复扫，逐动作都该付。
       if (cmdWalkComplete()) {
-        const settleDeadline = Date.now() + Math.max(0, doneTimeoutMs);
-        let poll = 0;
-        while (Date.now() < settleDeadline) {
-          await sleep(Math.max(1, donePollMs));
-          poll++;
-          if (await goalHeld()) {
-            done = true;
-            flagSuspectedAsync();
-            stop("dom_goal_signal", "dom goal signal", stepNo);
-            if (verbose) console.log(`  step ${stepNo}: -> done (dom goal signal, settled after ${poll * Math.max(1, donePollMs)} ms)`);
-            break;
+        // 时间账：这段轮询就是「动作后等 done」的窗口（done_timeout_ms），经 timed 记进 donePollMs。
+        await timed(a.timeLedger, "donePollMs", async () => {
+          const settleDeadline = Date.now() + Math.max(0, doneTimeoutMs);
+          let poll = 0;
+          while (Date.now() < settleDeadline) {
+            await sleep(Math.max(1, donePollMs));
+            poll++;
+            if (await goalHeld()) {
+              done = true;
+              flagSuspectedAsync();
+              stop("dom_goal_signal", "dom goal signal", stepNo);
+              if (verbose) console.log(`  step ${stepNo}: -> done (dom goal signal, settled after ${poll * Math.max(1, donePollMs)} ms)`);
+              break;
+            }
           }
-        }
+        });
       }
       // Popup 可能在 action 之后几十/几百 ms 才 commit；done 轮询结束后再扫一次 context，
       if (hostGate && hostGate.length) {

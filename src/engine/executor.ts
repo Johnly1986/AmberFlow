@@ -216,6 +216,7 @@ import { runFrameGate, runPoolGate, runDeclaredTargets, runDeclaredHint } from "
 import { runPickPhase } from "./decision-pick-arm.ts";
 import { runPostAction } from "./executor-phases-b.ts";
 import { runActionPhase, runSetup, runTail, runReportTail } from "./executor-phases-c.ts";
+import { countLadderRounds, createStepTimeLedger, stepTimeoutReason } from "./step-timeout-reason.ts";
 export * from "./executor-pure.ts";
 
 import { firstLoc, fnv1aText, structDigest, describeActionError, sigEq, WIDER_ELEMENTS, WIDER_ELEMENTS_MAX, windowChainMissSuffix, type WindowChainFact, ALL_FAMILIES, DEFAULT_CONFIRM, bindingCandidateSummaries, declaredAllow, matchedOthersWarning, modelProjectionOf, poolRoleSummary, safeUrl, weakHintRejectedWarning, weakRejectedReason } from "./executor-pure.ts";
@@ -2017,6 +2018,8 @@ export class BrowserMiddleware {
       : null;
     const stepTimeoutLeft = (): number =>
       stepDeadline === null ? Number.POSITIVE_INFINITY : stepDeadline - Date.now();
+    // 本 run 的时间账（各阶段就地累加；只有 step_timeout 文案读它——文案按实测构成拼）。
+    const stepClock = createStepTimeLedger();
     // U1：步级显式值袋（与 slots 平行的作者声明面；只在决策路径的值请求里参与匹配）。
     const values: Record<string, unknown> = { ...(valuesIn ?? {}) };
     this.targetHints = (targetHints ?? []).filter((h) => !!h);
@@ -2132,14 +2135,9 @@ export class BrowserMiddleware {
         // F3：步级 timeoutMs 显式声明时，reobserve/升级循环的**每轮**受它约束——
         // 超时即结构化停（step_timeout），不再进入下一轮宽扫/模型改点。
         if (stepTimeoutLeft() <= 0) {
-          stop("step_timeout",
-            `step-level timeoutMs=${stepTimeoutMs} exhausted (step wall clock ~${Math.round(Date.now() - stepStartedAt)} ms) `
-            + `while the reobserve/escalation loop was still searching on step ${stepNo} — `
-            + `the loop no longer starts another round past the declared step deadline; `
-            + `timeoutMs is the WHOLE-STEP wall-clock cap (settle/reobserve/escalation/actions inside this step all share it), `
-            + `not a per-action timeout; `
-            + `raise timeoutMs, narrow the step's done/target, or split the flow`,
-            stepNo);
+          stop("step_timeout", stepTimeoutReason({ stepNo, timeoutMs: stepTimeoutMs!, doneTimeoutMs,
+            elapsedMs: Date.now() - stepStartedAt, ...stepClock, ...countLadderRounds(trace),
+            settleMs: stepClock.settleMs + (lastRehydrateRescanFact?.waited_ms ?? 0) }), stepNo);
           if (verbose) console.log(`  step ${stepNo}: ${acct.stopReason}`);
           break;
         }
@@ -2153,7 +2151,7 @@ export class BrowserMiddleware {
         clickxyHit = null;
         const pool = await runPoolGate(this, { pg, stepNo, candidatePriority, poolReady, poolReadyTimeoutMs,
           poolReadyPollMs, poolGate, verbose, observeState, trace, warnings, pendingAfterIdx, beforeFp,
-          lastPoolSize, lastPoolWaitedMs, lastReadiness, poolEmptyThisStep, readyEmptyWarned, stop });
+          lastPoolSize, lastPoolWaitedMs, lastReadiness, poolEmptyThisStep, readyEmptyWarned, stop, timeLedger: stepClock });
         // 闸门停（page_not_ready）也先把这批事实落账再 break：报告尾 diagnostics/收尾指纹读的就是它们。
         let { stepStartUrl, stepStartTabs, elems, gateSettle } = pool; ({ lastPoolSize, lastPoolWaitedMs, beforeFp,
           pendingAfterIdx, lastReadiness, poolEmptyThisStep, readyEmptyWarned } = pool); if (pool.stopped) break;
@@ -2699,7 +2697,7 @@ export class BrowserMiddleware {
         const pickPhase = await runPickPhase(this, {
           pg, stepNo, instruction, verbose, elems, ruleRef, curHint, commandMode, forbidden, noted, trace, targets, adjudicate, reobserve, escalateFn, expectedFamily,
           confFloor: this.confFloor, candidatePriority, tieredHint, rulesOnly: this.rulesOnly, decisionDegradedReasonClass: this.decisionDegraded?.reason_class ?? null, rejectedAskConfs: this._rejectedAskConfs, warnings,
-          reobserved, escalated, escalatedPick, windowChainFacts, decisionAccounting, contextCapability: () => this.decision?.capabilities.context ?? null, siteFactsNotes: () => this.siteFactsNotes, stepTimeoutLeft, stop, stopReason: () => acct.stopReason, pickElement: (g, page, pool, blocked, notes) => this.pickElement(g, page, pool, blocked, notes),
+          reobserved, escalated, escalatedPick, windowChainFacts, decisionAccounting, contextCapability: () => this.decision?.capabilities.context ?? null, siteFactsNotes: () => this.siteFactsNotes, stepTimeoutLeft, stop, stopReason: () => acct.stopReason, pickElement: (g, page, pool, blocked, notes) => this.pickElement(g, page, pool, blocked, notes), timeLedger: stepClock,
           orderedPool, settleBeforeExtract: (page) => this._settleBeforeExtract(page), pruneForbids, hintOpts: () => _hintOpts(this, ), frameHosts: this._frameHosts, stateTextFn: (page, instr) => stateText(page, instr, this.embedFn),
           rowAnchorNote, declaredTargets, goalHeld, goalSignalFn, isTyping: (el) => this._isTyping(el), modelLabel: () => this.modelLabel(), degradedReasonSuffix: () => this.degradedReasonSuffix(),
           choiceLimitReason: () => this._choiceLimitReason, clearChoiceLimitReason: () => { this._choiceLimitReason = null; },
@@ -2718,7 +2716,7 @@ export class BrowserMiddleware {
           decisionKind, layaMargin, tierAsk, nominatedRepair, escalatedPick, prevented, noted, staleRetry,
           rehydrateRescanFact, targets, trace, cmdAttempts, blockedRetry, reAdmitted, forbidden, forbid, noteSkipped,
           pruneForbids, stop, stopReason: () => acct.stopReason, domFallbackCleanup, markDryRan: () => { dryRan = true; },
-          getPendingAfterIdx: () => pendingAfterIdx, warnings, actionDeclEvidence, refCollision, domFallbackEvidence,
+          getPendingAfterIdx: () => pendingAfterIdx, warnings, actionDeclEvidence, refCollision, domFallbackEvidence, timeLedger: stepClock,
         });
         attachDecisionContext(trace, stepNo, pickPhase.context);
         ref = action.ref; el = action.el; elems = action.elems;
@@ -2734,7 +2732,7 @@ export class BrowserMiddleware {
           trace, setPendingAfterIdx: (idx) => { pendingAfterIdx = idx; }, done, manualDone, donePreheld, manualGoal,
           manualConfirmFn, goalSignalFn, goalHeld,
           cmdWalkComplete, flagSuspectedAsync: action.flagSuspectedAsync!, forbid, outcomeMemory, effectiveRuns, hintMemory, doneTimeoutMs, donePollMs,
-          stepStartUrl, stepStartTabs, stop, stopReason: () => acct.stopReason, isDone: (instr, page) => this.isDone(instr, page),
+          stepStartUrl, stepStartTabs, stop, stopReason: () => acct.stopReason, isDone: (instr, page) => this.isDone(instr, page), timeLedger: stepClock,
         });
         done = postPhase.done;
         manualDone = postPhase.manualDone;

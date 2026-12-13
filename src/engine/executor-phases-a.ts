@@ -14,6 +14,8 @@ import { type Elem, type ElemPool, frameGateOf, frameHintFailureEvidence, frames
 import { HINT_CLOSED_SET_TEXT } from "./grammar-prompt.ts";
 import { type HintMatchOptions, hintCandidates, hintMatch } from "./rules.ts";
 import { type SettleResult } from "./settle.ts";
+import type { StepTimeLedger } from "./step-timeout-reason.ts";
+import { addMs } from "./step-timeout-reason.ts";
 import { type SignalSpec, checkSignal } from "./signals.ts";
 import { type SurfacePolicy, admitSelectorWithJsFor } from "./surface.ts";
 import type { BrowserMiddleware } from "./executor.ts";
@@ -100,6 +102,8 @@ export async function runPoolGate(mw: BrowserMiddleware, a: {
     observeState: (elems: ElemPool | null) => Promise<StateFingerprint>; trace: TraceStep[]; warnings: string[];
     pendingAfterIdx: number | null; beforeFp: StateFingerprint | null; lastPoolSize: number; lastPoolWaitedMs: number;
     lastReadiness: Readiness | null; poolEmptyThisStep: boolean; readyEmptyWarned: boolean; stop: (code: StopCode, detail?: string, at?: number) => void;
+    /** 本 run 的时间账（可选；缺省 = 不记账，既有调用形状不变）。 */
+    timeLedger?: StepTimeLedger;
   }): Promise<PoolGatePhase> {
     const { pg, stepNo, candidatePriority, poolReady, poolReadyTimeoutMs, poolReadyPollMs, poolGate, verbose, observeState, trace, warnings } = a;
     let { pendingAfterIdx, beforeFp, lastPoolSize, lastPoolWaitedMs, lastReadiness, poolEmptyThisStep, readyEmptyWarned } = a;
@@ -108,25 +112,29 @@ export async function runPoolGate(mw: BrowserMiddleware, a: {
     // P0 pool ready gate：SPA 的 domcontentloaded 可能先于交互元素渲染；这里只做“pool 非空”，目标/可执行性由后面分支判断。
     let elems: ElemPool; let poolWaitedMs = 0;
     let gateSettle: SettleResult | null = null; let gateBudgetMs = 0;
+    // 时间账：每轮抽池附带的静默等待都记进 settle 桶（step_timeout 文案按实测构成拼）。
+    const noteSettle = (s: SettleResult | null): void => {
+      addMs(a.timeLedger, "settleMs", s === null ? 0 : s.waitedMs);
+    };
     if (poolReady) {
       const readyStarted = Date.now();
       gateBudgetMs = Math.max(0, poolReadyTimeoutMs);
       const readyDeadline = readyStarted + gateBudgetMs;
       // C8：每轮 settle 的 timeout 都被 _extractPoolSettled 钳到剩余预算 ⇒ 总等待有真上限。
       let ex = await mw._extractPoolSettled(pg, candidatePriority, readyDeadline);
-      elems = ex.elems; gateSettle = ex.settle;
+      elems = ex.elems; gateSettle = ex.settle; noteSettle(gateSettle);
       while (Object.keys(elems).length === 0 && Date.now() < readyDeadline) {
         const remaining = readyDeadline - Date.now();
         await sleep(Math.max(0, Math.min(poolReadyPollMs, remaining)));
         if (Date.now() >= readyDeadline) break;   // 预算耗尽：不再起一轮会越界的 settle
         ex = await mw._extractPoolSettled(pg, candidatePriority, readyDeadline);
-        elems = ex.elems; gateSettle = ex.settle;
+        elems = ex.elems; gateSettle = ex.settle; noteSettle(gateSettle);
       }
       poolWaitedMs = Date.now() - readyStarted;
     } else {
       // 步首 settle 结论保留——重扫自动触发的门控要用（settle timedOut 即触发）。
       const headExtract = await mw._extractPoolSettled(pg, candidatePriority);
-      elems = headExtract.elems; gateSettle = headExtract.settle;
+      elems = headExtract.elems; gateSettle = headExtract.settle; noteSettle(gateSettle);
     }
     lastPoolSize = Object.keys(elems).length;
     // task-11（B3）：会话池高峰基线——池大小本来就算好了，记账零成本。

@@ -15,6 +15,8 @@
  *   ④ declared 停因：`runApp` 的 journey 步无 target_hint（引擎决策）低置信停 → result 同样
  *      带该键（同一份回执键跨两条运行路径同形）。
  *   ⑤ declared 形状回归：规则命中正常完成 → result **不含**该键。
+ *   ⑥ `step_timeout` 停因文案按实测构成拼（纯函数；零浏览器）：零轮不许说宽扫/升级循环还在搜索、
+ *      必须点名时间实际花在哪；建议按主耗时桶分流；整步帽说明仍在。
  *
  * 隔离纪律：临时 `AMBERFLOW_HOME` + 全部产物/轨迹/计划落 `mkdtemp(os.tmpdir())` 下；
  * 不写仓库、不读仓库夹具（HTML 由本工具的本地服务就地提供）。默认跑完删除临时目录，
@@ -33,6 +35,11 @@ import { runApp } from "../src/app/app-runner-declared.ts";
 import type { AppPack } from "../src/app/app-pack.ts";
 import { applySpecToRuntime, resolveProviderSpec } from "../src/model/decision-provider.ts";
 import type { DecisionLayerReceipt } from "../src/engine/decision-ask-contract.ts";
+import {
+  STEP_TIMEOUT_CAP_NOTE, STEP_TIMEOUT_NEXT_DONE, STEP_TIMEOUT_NEXT_LOOP,
+  countLadderRounds, stepTimeoutReason,
+} from "../src/engine/step-timeout-reason.ts";
+import type { TraceStep } from "../src/engine/audit.ts";
 
 const USAGE = "usage: node --experimental-strip-types tools/verify-app-stop-context.ts [--keep]";
 const PROBE_GOAL = "decision plane probe";
@@ -270,6 +277,51 @@ interface Env {
   apps: Map<string, string>;
 }
 
+/**
+ * ⑥ `step_timeout` 停因文案按**实测构成**拼（纯函数断言；零浏览器、零网络）。
+ *
+ * 钉的是两件事：账本 `reobserve + escalate === 0` 时文案不许说「宽扫/升级循环还在搜索」，
+ * 必须点名时间实际花在哪；「下一步建议」按主耗时桶分流（done 轮询主导 ⇒ 指向 done 信号/
+ * 选择器，不得建议放宽 `timeoutMs`）。
+ */
+function assertStepTimeoutReason(): void {
+  const base = { stepNo: 2, timeoutMs: 20000, elapsedMs: 21207, doneTimeoutMs: 20000 };
+  const zero = stepTimeoutReason({ ...base, donePollMs: 20003, decideMs: 180, actionMs: 300, settleMs: 120, reobserve: 0, escalate: 0 });
+  const loop = stepTimeoutReason({ ...base, donePollMs: 4000, decideMs: 15000, actionMs: 600, settleMs: 200, reobserve: 1, escalate: 1 });
+  const both = stepTimeoutReason({ ...base, donePollMs: 16000, decideMs: 4000, actionMs: 600, settleMs: 200, reobserve: 1, escalate: 0 });
+  const actionLed = stepTimeoutReason({ ...base, donePollMs: 2000, decideMs: 1500, actionMs: 15000, settleMs: 200, reobserve: 0, escalate: 0 });
+
+  ok("⑥ 零轮：不出现 reobserve/escalation 归因", !/reobserve\/escalation/.test(zero), zero);
+  ok("⑥ 零轮：不出现 still searching 归因", !/still searching/.test(zero), zero);
+  ok("⑥ 零轮：点名本 run 账本轮数", zero.includes("reobserve 0, escalate 0"), zero);
+  ok("⑥ 零轮：点名时间花在动作后 done 轮询", zero.includes("post-action done polling ~20003 ms"), zero);
+  ok("⑥ 零轮：带出 done_timeout_ms 窗口", zero.includes("done_timeout_ms=20000 per action"), zero);
+  ok("⑥ 零轮：建议指向 done 信号/选择器", zero.includes(STEP_TIMEOUT_NEXT_DONE), zero);
+  ok("⑥ 零轮：不建议放宽 timeoutMs", !zero.includes(STEP_TIMEOUT_NEXT_LOOP) && !/raise timeoutMs/.test(zero), zero);
+
+  ok("⑥ 有轮：可以说宽扫/升级循环还在搜索", loop.includes("still searching") && loop.includes("reobserve 1, escalate 1"), loop);
+  ok("⑥ 有轮：时间主桶点名宽扫/升级轮", loop.includes("incl. the wider re-look/escalation rounds"), loop);
+  ok("⑥ 有轮：才建议放宽 timeoutMs / 收窄该步", loop.includes(STEP_TIMEOUT_NEXT_LOOP) && !loop.includes(STEP_TIMEOUT_NEXT_DONE), loop);
+
+  ok("⑥ 两段构成：两段建议如实都给", both.includes(STEP_TIMEOUT_NEXT_DONE) && both.includes(STEP_TIMEOUT_NEXT_LOOP), both);
+  ok("⑥ 动作主导且零轮：不给宽扫/升级建议", !actionLed.includes(STEP_TIMEOUT_NEXT_LOOP) && !actionLed.includes(STEP_TIMEOUT_NEXT_DONE), actionLed);
+
+  ok("⑥ 两种构成下「下一步建议」不同", zero.slice(zero.indexOf("Next: ")) !== loop.slice(loop.indexOf("Next: ")),
+    `${zero.slice(zero.indexOf("Next: "))} ≠ ${loop.slice(loop.indexOf("Next: "))}`);
+  ok("⑥ timeoutMs 是整步帽的说明仍在（两种构成）", zero.includes(STEP_TIMEOUT_CAP_NOTE) && loop.includes(STEP_TIMEOUT_CAP_NOTE), STEP_TIMEOUT_CAP_NOTE);
+
+  const trace: TraceStep[] = [
+    { method: "rule:match", decision_kind: "rule" },
+    { method: "decision-service:reobserve", decision_kind: "model" },
+    { method: "model:reobserve", decision_kind: "model" },
+    { method: "escalate", decision_kind: "escalate" },
+    { method: "laya:reobserve" },
+  ];
+  eq("⑥ 账本轮数与 app 层同口径（trace 行）", countLadderRounds(trace), { reobserve: 3, escalate: 1 });
+  eq("⑥ 空账本 = 零轮", countLadderRounds([]), { reobserve: 0, escalate: 0 });
+  console.log(`  ⑥ step_timeout 零轮文案 = ${zero.slice(zero.indexOf("this run's ledger"))}`);
+}
+
 async function installDecision(mock: MockDecision): Promise<void> {
   process.env.AMBERFLOW_DECISION_BASE_URL = mock.origin;
   process.env.AMBERFLOW_DECISION_MODEL = "capture";
@@ -372,6 +424,7 @@ async function main(argv: string[]): Promise<number> {
   let page: { origin: string; close(): Promise<void> } | null = null;
   let mock: MockDecision | null = null;
   try {
+    assertStepTimeoutReason();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-app-stop-context-"));
     const home = path.join(tmp, "home");
     fs.mkdirSync(home, { recursive: true });
