@@ -22,7 +22,7 @@ import { amberflowHome } from "../support/amberflow-home.ts";import type { AnyPa
 import { urlOf } from "../engine/extraction.ts";
 import {
   PILOT_AWAIT_ATTEST, PILOT_AWAIT_CONSULT, PILOT_AWAIT_PICK, PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING,
-  PILOT_DEFAULT_SUPERVISION, type PilotOptions, type PilotRecordLine, type PilotStopCode,
+  PILOT_DEFAULT_SUPERVISION, type PilotHandoff, type PilotOptions, type PilotRecordLine, type PilotStopCode,
 } from "./pilot-contract.ts";
 import { PilotRuntime } from "./pilot-runtime.ts";
 import { PILOT_CONSULT_STOP_CODES } from "./intervention-adapter.ts";
@@ -111,6 +111,8 @@ export class SessionPilotDriver {
   private lastStatusName = "idle";
   /** 最后一段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明）。 */
   private segmentFinalSignal: Record<string, unknown> | null = null;
+  /** 最后一段声明的到站锚点（`expect_arrival`；null = 未声明）。只用于「本段能否裁决完成」的警告。 */
+  private segmentExpectArrival: string | null = null;
 
   constructor(deps: SessionPilotDeps) {
     this.deps = deps;
@@ -196,6 +198,21 @@ export class SessionPilotDriver {
     }
   }
 
+  /**
+   * 本段是否**缺完成判据**（既无 `final_signal` 也无 `expect_arrival`）：只在交接投影的摘要尾句
+   * 显式警告「无法裁决完成」，不改执行、不新增键/停因。空对象 `final_signal` = 未声明（与
+   * `finalSignalHeldImpl` 同一口径）；`expect_arrival` 的形状由 `driveStartProblem` 先拒过。
+   */
+  private get completionUnjudged(): boolean {
+    const signal = this.segmentFinalSignal;
+    return (signal === null || Object.keys(signal).length === 0) && this.segmentExpectArrival === null;
+  }
+
+  /** 交接块投影（带本段的完成判据警告；声明面只读，不触发任何驾驶）。 */
+  private handoffView(h: PilotHandoff): Record<string, unknown> {
+    return projectHandoff(h, this.completionUnjudged);
+  }
+
   private statusBody(rt: PilotRuntime): Record<string, unknown> {
     return {
       status: this.statusName(),
@@ -211,7 +228,7 @@ export class SessionPilotDriver {
           proof: rt.proof,
         }),
       ...(rt.degraded === null ? {} : { degraded: rt.degraded }),
-      ...(rt.handoffOpen === null ? {} : { handoff_open: projectHandoff(rt.handoffOpen) }),
+      ...(rt.handoffOpen === null ? {} : { handoff_open: this.handoffView(rt.handoffOpen) }),
       ...(rt.attestConsult === null && rt.pendingConsult === null
         ? {} : { consult: rt.attestConsult ?? rt.pendingConsult }),
     };
@@ -274,7 +291,7 @@ export class SessionPilotDriver {
             ? null : PILOT_CONSULT_STOP_CODES[current.pendingConsult.kind] ?? null),
           // abort 不清 handoffOpen（driveStatus 形状不变），但用户主动放弃的交接**不是**被新段丢弃的：
           // aborted 时一律不回显 previous_handoff。
-          handoff: current.aborted || current.handoffOpen === null ? null : projectHandoff(current.handoffOpen),
+          handoff: current.aborted || current.handoffOpen === null ? null : this.handoffView(current.handoffOpen),
         };
         await this.retireSegment();
         this.segment += 1;
@@ -286,10 +303,11 @@ export class SessionPilotDriver {
       const session = await this.deps.session();
       const page = session.page as AnyPage;
       const url = urlOf(page) || "about:blank";
-      const sink = new CaptureSink(this.deps.emitProgress);
+      const sink = new CaptureSink(this.deps.emitProgress, () => this.completionUnjudged);
       this.sink = sink;
       // 段的声明信号随段一起换代：新段声明什么就记什么（复用活跃段时走上面的 early return，不重置）。
       this.segmentFinalSignal = isObj(req["final_signal"]) ? req["final_signal"] as Record<string, unknown> : null;
+      this.segmentExpectArrival = nonEmpty(req["expect_arrival"]) ? String(req["expect_arrival"]) : null;
       const opts: PilotOptions = {
         url,
         goal: String(req["goal"]).trim(),
@@ -429,7 +447,7 @@ export class SessionPilotDriver {
       steps: rt.stepCount,
       model_asks: askCountOf(rt),
       out_dir: rt.outDir,
-      ...(rt.handoffOpen === null ? {} : { handoff: projectHandoff(rt.handoffOpen) }),
+      ...(rt.handoffOpen === null ? {} : { handoff: this.handoffView(rt.handoffOpen) }),
       ...(stop === "budget_exceeded" ? this.budgetBody(rt) : {}),
       terminal: this.terminal,
       events: this.takeEvents(),

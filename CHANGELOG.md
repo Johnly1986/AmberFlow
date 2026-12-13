@@ -4,6 +4,51 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 弃权后的 `finish` 通道 + 未声明完成判据的显式警告（pilot / session drive）
+
+> 弃权语料里 40%（12/30）其实是"已到站"：正确动作是停，不是点任何元素。引擎机制早已齐备
+> （每轮先判 `finalSignalHeld()`；声明式 `expect_arrival` 命中即零模型停并归因 `arrival-suspected`），
+> 缺的是调用方没声明——30 条里 28 条无 `final_signal`、0 条有 `expect_arrival`。本批只补
+> "看得见"与"给对动作"两件事：不改引擎能力，不新增停因码、不新增 `abstain_reason` 值。
+
+### Added
+
+- **未声明完成判据的显式警告（零行为变化）**：一个 drive 段既没声明 `final_signal` 也没声明
+  `expect_arrival` 时**照常执行**（不是 `config_error`——现有调用多数不声明，硬校验会直接拒掉它们），
+  但交接块的 `why_stuck.summary` **尾句**追加一句可读警告：
+  `本段未声明 final_signal / expect_arrival：无法裁决完成（完成只认信号；声明 final_signal 后 finish 验信号才会 pass）`。
+  落点 = 引擎 `session-driver-projection.ts` 的 `projectHandoff(h, unjudged)`——顶层 `handoff` /
+  `handoff_open` / `previous_handoff` / `events[]` 里的交接块四处同源；**不新增交接键、不动
+  `SESSION_HANDOFF_CAP_TABLE`、不新增停因码**。带警告的摘要总长按交接表的 **bridge** 列（300）收窄，
+  保证警告句不被桥面裁掉（宁可截摘要本身）。声明了 `final_signal` 或 `expect_arrival` 的段不带该句；
+  空对象 `final_signal` 仍算未声明（与 `finalSignalHeldImpl` 同口径）。一次性 `amber pilot` 不经过
+  会话驾驶面，暂不带该警告。
+- **弃权时 `unblock_actions` 给 `finish`**（`pilot-attribution.ts` 的 `unblockActionsOf` abstain 分支）：
+  模型弃权（`no-valid-target` / `arrival-suspected`）且未命名遮挡时，交接顶层 `unblock_actions` 给
+  `{cmd:"finish", args:{}}`——语义是"若目标其实已达成：声明 final_signal 后 finish（完成只认信号）"，
+  与 `resume{value:"<键名>"}` 同一条人填占位通道（无信号直发 `finish` 会被结构化拒绝）。遮挡
+  （`precondition_named.name === "modal-blocking"`）**不给**：那一类目标没达成、是点不动，给 `finish`
+  会把"点不动"误导成"已完成"。复用既有键与形状，不新增停因码。
+
+### Changed — 文档定位纠正（`c554de5`）
+
+- `c554de5`（弃权后 `resume_actions` 按目标相关性排序）**实测零收益**：top-1 与人工 resume 的吻合率
+  1/4 → 1/4（n=4）。它的价值不是"更好的线索"，而是**不再给错的线索**：`goalRelevant` 命中数超过
+  `max` 时只给 `skip`，而不是把 `#ucc-1`/`Menu`/`Done`/`See more` 这类 chrome 候选当线索递出去
+  （按 `probs` 排序时 top-1 正是模型刚否掉的那一批）。不写成"提升了 resume 质量"。
+
+### 验证
+
+- `verify:pilot` 77/77：新增断言——弃权 + 无遮挡 → `unblock_actions` = `[{cmd:"finish",args:{}}]`
+  （池空 `no-valid-target` 与到站 `arrival-suspected` 两条端到端 + 纯函数五条）；弃权 +
+  `modal-blocking` → 不含 `finish`（纯函数与遮挡夹具端到端各一条）。既有 77 条 PASS 行改前/改后逐字节相同。
+- `verify:session-drive` 二十七场景（+1）：新增场景——纯投影面（警告是摘要尾句、键集不变、
+  600 字符长摘要下警告仍 ≤300 界内）+ 端到端三跑（不声明 → 顶层 `handoff` / `events[]` /
+  `handoff_open` 三处摘要都带警告；声明永不成立的 `final_signal` → 不带警告且停因/步数/动作指纹
+  与不声明那次逐字节一致；声明 `expect_arrival` → 不带警告）。
+- `verify:app-stop-context` 29 项断言全绿；`bridge:test` 64/64；`bridge:drift` ok（4 个生成物 /
+  82 个常量；本批未改桥源码，无需重建）；`npm run check` exit 0。
+
 ## [Unreleased] — explore 只读结构测量（会话面）
 
 > 页面结构未知时，Agent 不必先 `observe`/`act` 一次次摸：一次 `explore` 调用就是一次**只读**

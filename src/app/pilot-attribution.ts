@@ -78,10 +78,32 @@ export function abstainReasonOf(a: {
   return null;
 }
 
-/** `needs_value` 的结构化解锁动作：值位置只放键名占位，不发明值。 */
-export function unblockActionsOf(a: { stop: PilotStopCode; valueKey: string | null }): PilotUnblockAction[] {
-  if (a.stop !== "needs_value" || a.valueKey === null) return [];
-  return [{ cmd: "resume", args: { value: `<${a.valueKey}>` } }];
+/**
+ * 结构化解锁动作（复用既有键与形状，不新增停因码）。
+ *
+ * `needs_value`：`resume` 的值位置只放键名占位，不发明值。
+ * 模型弃权（`no-valid-target` / `arrival-suspected`）：目标很可能**已经达成**，给一条 `finish`——
+ * 它的语义是"若目标其实已达成：声明 final_signal 后 finish（完成只认信号）"，不是"直接 finish"
+ * （与 `resume{value:"<键名>"}` 同一条人填占位通道：无信号直发会被 `finish` 面结构化拒绝）。
+ * `args` 留空：投影只透 `value` 键，塞进去的别的东西到不了调用方，语义由
+ * `what_would_unblock` 的同义文字承载。
+ * 遮挡（`precondition_named.name === "modal-blocking"`）不给：那一类目标没达成、是点不动，
+ * 给 `finish` 会把"点不动"误导成"已完成"。
+ */
+export function unblockActionsOf(a: {
+  stop: PilotStopCode;
+  valueKey: string | null;
+  /** 弃权原因（缺省 = 不走弃权分支，旧形状逐字节不变）。 */
+  abstain?: PilotAbstainReason | null;
+  /** 已命名的前置条件（缺省 = 无）。 */
+  precondition?: PilotPreconditionNamed | null;
+}): PilotUnblockAction[] {
+  if (a.stop === "needs_value") {
+    return a.valueKey === null ? [] : [{ cmd: "resume", args: { value: `<${a.valueKey}>` } }];
+  }
+  const reached = a.abstain === "no-valid-target" || a.abstain === "arrival-suspected";
+  if (!reached || a.precondition?.name === "modal-blocking") return [];
+  return [{ cmd: "finish", args: {} }];
 }
 
 /** 交接顶层归因键：每个事实只在非空时出现；不给默认值。 */
@@ -103,7 +125,7 @@ export function attributionFacts(a: {
     stop: a.stop, observation: a.observation, modelAbstained: a.modelAbstained, hasPrecondition: precondition !== null,
     arrivalSuspected: a.arrivalSuspected === true,
   });
-  const unblock = unblockActionsOf({ stop: a.stop, valueKey: a.valueKey });
+  const unblock = unblockActionsOf({ stop: a.stop, valueKey: a.valueKey, abstain, precondition });
   return {
     ...(a.policy === null ? {} : { policy_refused: a.policy }),
     ...(precondition === null ? {} : { precondition_named: precondition }),

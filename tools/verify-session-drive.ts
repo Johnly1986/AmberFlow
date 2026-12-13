@@ -32,6 +32,7 @@ import {
   projectFrameExclusions, projectHandoff, projectStarted, type SessionPilotDriver,
 } from "../src/app/session-driver.ts";
 import type { PilotHandoff } from "../src/app/pilot-contract.ts";
+import { COMPLETION_UNJUDGED_WARNING } from "../src/app/session-driver-projection.ts";
 import { detectRecordKind, readRecord } from "../src/app/session-export.ts";
 import type { PilotRuntime } from "../src/app/pilot-runtime.ts";
 import { hintMatch } from "../src/engine/rules.ts";
@@ -1137,6 +1138,118 @@ async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Prom
     if (!closed) {
       try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
     }
+  }
+}
+
+/* ------------------------------------------------------------------ 场景 2b：未声明完成判据的显式警告 */
+
+/** 一次「声明面 → 停驶交接」的最小走法（agent 驾驶、零模型）；返回行为指纹与三处交接摘要。 */
+async function unjudgedRun(
+  env: NodeJS.ProcessEnv, origin: string, declare: Record<string, unknown>, runId: string,
+): Promise<{ stopCode: string; steps: number; fingerprint: string[]; summaries: string[] }> {
+  const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-unjudged-"));
+  const responses: Array<Record<string, unknown>> = [];
+  const sink: SessionSink = { respond: (o) => { responses.push(o); }, log: () => {} };
+  const homeUrl = `${origin}/home.html`;
+  const detailUrl = `${origin}/detail.html`;
+  const rt = new SessionRuntime({
+    url: homeUrl,
+    hosts: [new URL(homeUrl).hostname],
+    outDir: sessionOutDir,
+    quiet: true,
+    idleTimeoutMs: 0,
+    env,
+  }, sink, runId);
+  let closed = false;
+  try {
+    await rt.start();
+    const request = makeClient(rt, responses);
+    const drive = await request("drive", {
+      goal: "zerblonix frobnicate", driver: "agent", expect_url: "/home.html", max_steps: 4, ...declare,
+    });
+    assert.equal(drive["ok"], true, `drive must start: ${JSON.stringify(drive)}`);
+    assert.equal(drive["status"], "await_pick", "agent driving waits for a named pick");
+    // 同 host 改道到非任务页：驾驶前的 expect_url 守卫确定性停 off_task_page 并交接。
+    const drifted = await request("driveCommand", { cmd: "redirect", url: detailUrl });
+    assert.equal(drifted["ok"], true);
+    assert.equal(drifted["outcome"], "drive");
+    const handoff = drifted["handoff"] as Record<string, unknown> | undefined;
+    assert.ok(handoff !== undefined, "the stop projects a handoff block");
+    const summaries = [String((handoff["why_stuck"] as Record<string, unknown>)["summary"])];
+    const events = assertBoundedEvents(drifted["events"], "unjudged/drift");
+    const eventHandoff = events.find((e) => e["type"] === "handoff") as Record<string, unknown> | undefined;
+    assert.ok(eventHandoff !== undefined, "the handoff event is projected into events[]");
+    summaries.push(String(
+      ((eventHandoff["handoff"] as Record<string, unknown>)["why_stuck"] as Record<string, unknown>)["summary"]));
+    const status = await request("driveStatus");
+    const open = status["handoff_open"] as Record<string, unknown> | undefined;
+    assert.ok(open !== undefined, "status echoes the open handoff");
+    summaries.push(String((open["why_stuck"] as Record<string, unknown>)["summary"]));
+    // 行为指纹：只取动作面事实（类型/动作/目标/步/成败/落点），不含交接文本。
+    const fingerprint = events
+      .filter((e) => e["type"] !== "handoff")
+      .map((e) => JSON.stringify({
+        type: e["type"], op: e["op"], target: e["target"], step: e["step"], ok: e["ok"], url: e["url"],
+      }));
+    const stopCode = String(drifted["stop_code"]);
+    const steps = Number(drifted["steps"]);
+    closed = true;
+    assert.equal(await rt.handleLine(JSON.stringify({ id: 9300, type: "close" })), true);
+    return { stopCode, steps, fingerprint, summaries };
+  } finally {
+    if (!closed) {
+      try { await rt.finish("eof"); } catch { /* 收尾失败不掩盖断言 */ }
+    }
+  }
+}
+
+/**
+ * 未声明 `final_signal` / `expect_arrival` 的段：照常执行，但交接摘要尾句显式写明「无法裁决完成」；
+ * 声明面（`final_signal` 或 `expect_arrival`）不带该句。动作、停因、步数声明前后逐字节一致。
+ */
+async function scenarioCompletionUnjudged(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
+  // ---- 纯投影面：警告只进摘要文本，键集不变；长摘要时警告仍活到桥面 300 界内 ----
+  const base = {
+    stop_code: "low_confidence", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s".repeat(600), evidence: {} },
+    what_would_unblock: ["u"], evidence_refs: {}, url: "u",
+  } as unknown as PilotHandoff;
+  const plain = projectHandoff(base);
+  const warned = projectHandoff(base, true);
+  assert.equal(String((plain["why_stuck"] as Record<string, unknown>)["summary"]).includes("无法裁决完成"), false,
+    "缺省（不传声明面）= 旧形状逐字节不变");
+  const warnedSummary = String((warned["why_stuck"] as Record<string, unknown>)["summary"]);
+  assert.ok(warnedSummary.endsWith(COMPLETION_UNJUDGED_WARNING),
+    `警告是摘要尾句：${warnedSummary}`);
+  assert.ok(warnedSummary.length <= 300,
+    `警告句必须活到桥面 summary 界（300）内，实际 ${String(warnedSummary.length)}`);
+  assert.deepEqual(Object.keys(warned), Object.keys(plain), "警告不新增交接键（caps 表与顶层键集不动）");
+  assert.deepEqual(warned["what_would_unblock"], plain["what_would_unblock"], "除摘要外其余字段不变");
+  assert.deepEqual(warned["why_stuck"] !== undefined && (warned["why_stuck"] as Record<string, unknown>)["evidence"],
+    (plain["why_stuck"] as Record<string, unknown>)["evidence"], "evidence 不因警告改变");
+
+  // ---- 端到端：同一路径两次（不声明 vs 声明永不成立的 final_signal），行为必须一致 ----
+  const undeclared = await unjudgedRun(env, origin, {}, "verify-session-drive-unjudged-a");
+  const declared = await unjudgedRun(env, origin,
+    { final_signal: { url_contains: "/never-holds.html" } }, "verify-session-drive-unjudged-b");
+  for (const summary of undeclared.summaries) {
+    assert.ok(summary.includes("无法裁决完成"),
+      `未声明完成判据的交接（顶层 / events[] / handoff_open 三处）必须带警告：${summary}`);
+  }
+  for (const summary of declared.summaries) {
+    assert.equal(summary.includes("无法裁决完成"), false,
+      `声明了 final_signal 的段不带警告：${summary}`);
+  }
+  assert.equal(declared.stopCode, undeclared.stopCode, "声明前后停因一致");
+  assert.equal(declared.steps, undeclared.steps, "声明前后步数一致");
+  assert.deepEqual(declared.fingerprint, undeclared.fingerprint,
+    "声明前后动作逐字节一致（警告不改执行行为）");
+
+  // ---- expect_arrival 也是声明面：同样不带警告 ----
+  const arrival = await unjudgedRun(env, origin, { expect_arrival: "/detail.html" }, "verify-session-drive-unjudged-c");
+  for (const summary of arrival.summaries) {
+    assert.equal(summary.includes("无法裁决完成"), false,
+      `声明了 expect_arrival 的段不带警告：${summary}`);
   }
 }
 
@@ -2290,6 +2403,7 @@ async function main(): Promise<number> {
   await scenarioSessionLoginWall(env, server.origin);
   await scenarioSessionLoginWallConsult(env, server.origin);
     await scenarioHandoffPlay(env, server.origin);
+    await scenarioCompletionUnjudged(env, server.origin);
     await scenarioValidationBeforeBrowser(env);
     await scenarioBudgetTerminal(env, server.origin);
     await scenarioFrameExclusions(env);
@@ -2307,7 +2421,7 @@ async function main(): Promise<number> {
   } finally {
     await server.close();
   }
-  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）+ explore 只读测量（零动作/零步/零记录/同池/去重/登录墙/交接不退休）二十六场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
+  console.log("verify-session-drive: OK — 附着驾驶全链 + 交接期间 session 互证 + 校验先于浏览器 + 终态诊断 + 被排除 frame 两层可见性 + 滚动回退容器身份 + pilot 动作进会话 record + Agent finish 证明分层 + provider 降级可见 + 记账投影 + 终点见证 + 意图事实 + 账号墙授权 + 同会话多段驾驶（done/aborted/未决交接 + 新 goal = 新段，未决交接无 goal = handoff_open，4 段上限，driveClose/browser_dead 仍运行终态）+ explore 只读测量（零动作/零步/零记录/同池/去重/登录墙/交接不退休）+ 未声明完成判据的显式警告（摘要尾句、声明前后行为逐字节一致）二十七场景全过（零模型、同一 page、宿主浏览器不被 pilot 关闭）");
   return 0;
 }
 

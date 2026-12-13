@@ -7,7 +7,7 @@
  * 标记」而不是把大对象塞进响应；交接块 evidence 超限退化为键名清单（保现场定位键）。
  */
 import { clipText } from "../support/text.ts";
-import { PILOT_ABSTAIN_REASON_MAX_CHARS } from "../support/session-contract.ts";
+import { PILOT_ABSTAIN_REASON_MAX_CHARS, SESSION_HANDOFF_CAP_TABLE } from "../support/session-contract.ts";
 import { projectEffectivePolicy } from "./pilot-policy.ts";
 import { projectPilotIntent } from "./pilot-intent.ts";
 import { isObj, nonEmpty } from "./session-runtime-contract.ts";
@@ -28,6 +28,28 @@ const clip = (v: unknown, max = MAX_TEXT): string => {
   const text = typeof v === "string" ? v : String(v ?? "");
   return clipText(text, max);
 };
+
+/**
+ * 本段**既没声明 `final_signal` 也没声明 `expect_arrival`** 时的警告：这一段跑完也没有完成裁决
+ * （完成只认信号）。只进摘要文本——不新增键、不新增停因、不改执行行为。
+ */
+export const COMPLETION_UNJUDGED_WARNING =
+  "本段未声明 final_signal / expect_arrival：无法裁决完成（完成只认信号；声明 final_signal 后 finish 验信号才会 pass）";
+
+/**
+ * 带警告的摘要总长界 = 交接表 `why_stuck.summary` 的 **bridge** 列：警告句被桥面裁掉就到不了
+ * 调用方，所以宁可截摘要本身，不截警告（引擎列 400 仍是不裁剪的硬界）。
+ */
+const UNJUDGED_SUMMARY_MAX =
+  SESSION_HANDOFF_CAP_TABLE.find((row) => row.field === "why_stuck.summary")?.bridge ?? MAX_WHY;
+const UNJUDGED_SEPARATOR = " — ";
+
+/** 摘要尾句接警告：先给警告腾出界（截断标记 `…` 与分隔符都算进界内）。 */
+function summaryWithUnjudgedWarning(summary: string): string {
+  const room = UNJUDGED_SUMMARY_MAX - COMPLETION_UNJUDGED_WARNING.length - UNJUDGED_SEPARATOR.length;
+  const base = summary.length <= room ? summary : `${summary.slice(0, Math.max(0, room - 1))}…`;
+  return `${base}${UNJUDGED_SEPARATOR}${COMPLETION_UNJUDGED_WARNING}`;
+}
 
 /** pilot_end 摘要里值得回给会话的字段（其余键不进事件投影）。 */
 const PILOT_END_KEYS = [
@@ -150,8 +172,11 @@ function boundedEvidenceKeys(evidence: Record<string, unknown>): string[] {
  * 键名清单**保现场**：优先留能定位停驶原因的键（越界落地页 / 期望页 / 未决值 / 落空点名），
  * 其余按原序补足。纯按插入序截前 8 键会把越界落地 URL 这类现场事实切掉——键序是实现细节，
  * 停驶现场不是（`off_envelope` 在 evidence 里恰是第 9 个键）。
+ *
+ * `unjudged = true`（调用方声明面：本段既无 `final_signal` 也无 `expect_arrival`）时，摘要尾句
+ * 接 `COMPLETION_UNJUDGED_WARNING`；键集不变，其余字段逐字节不变。缺省 false = 旧形状。
  */
-export function projectHandoff(h: PilotHandoff): Record<string, unknown> {
+export function projectHandoff(h: PilotHandoff, unjudged = false): Record<string, unknown> {
   const why = h.why_stuck;
   const evidence = why.evidence ?? {};
   let boundedEvidence: Record<string, unknown> = evidence;
@@ -164,6 +189,7 @@ export function projectHandoff(h: PilotHandoff): Record<string, unknown> {
   }
   const refs = h.evidence_refs ?? {};
   const frames = projectFrameExclusions(h.frames_excluded);
+  const summary = clip(why.summary, MAX_WHY);
   return {
     stop_code: h.stop_code,
     ...(h.low_confidence_kind === undefined ? {} : { low_confidence_kind: h.low_confidence_kind }),
@@ -172,7 +198,10 @@ export function projectHandoff(h: PilotHandoff): Record<string, unknown> {
     ...(frames === undefined ? {} : { frames_excluded: frames }),
     step_id: h.step_id,
     goal_digest: clip(h.goal_digest),
-    why_stuck: { summary: clip(why.summary, MAX_WHY), evidence: boundedEvidence },
+    why_stuck: {
+      summary: unjudged ? summaryWithUnjudgedWarning(summary) : summary,
+      evidence: boundedEvidence,
+    },
     what_would_unblock: (h.what_would_unblock ?? []).slice(0, 3).map((s) => clip(s, MAX_WHY)),
     evidence_refs: {
       ...(refs.screenshot === undefined ? {} : { screenshot: clip(refs.screenshot, MAX_WHY) }),
@@ -257,15 +286,17 @@ function projectPilotEnd(obj: Record<string, unknown>): Record<string, unknown> 
 /**
  * 单条 pilot 事件 → 会话事件投影。三条硬约束：不回池/候选/槽值、每条带 `pilot:true`、
  * 超过单条上限时退化为「类型 + 截断标记」而不是把大对象塞进响应。
+ *
+ * `unjudged` 与 `projectHandoff` 的同名参数同义：事件里的交接块与顶层交接块必须是同一事实。
  */
-function projectEvent(obj: Record<string, unknown>): Record<string, unknown> {
+function projectEvent(obj: Record<string, unknown>, unjudged = false): Record<string, unknown> {
   const type = typeof obj["type"] === "string" ? obj["type"] : "event";
   let out: Record<string, unknown>;
   if (type === "handoff") {
     const handoff = obj["handoff"];
     out = {
       type, pilot: true, unsolicited: true,
-      ...(isObj(handoff) ? { handoff: projectHandoff(handoff as unknown as PilotHandoff) } : {}),
+      ...(isObj(handoff) ? { handoff: projectHandoff(handoff as unknown as PilotHandoff, unjudged) } : {}),
     };
   } else if (type === "step_request") {
     // agent 驾驶的候选投影：只回候选**条数**，明细留在 pilot 证据目录/会话 observe 面。
@@ -292,13 +323,15 @@ function projectEvent(obj: Record<string, unknown>): Record<string, unknown> {
 export class CaptureSink implements PilotSink {
   private readonly buffer: Array<Record<string, unknown>> = [];
   private readonly emit: ((line: Record<string, unknown>) => void) | undefined;
+  private readonly unjudged: (() => boolean) | undefined;
 
-  constructor(emit?: (line: Record<string, unknown>) => void) {
+  constructor(emit?: (line: Record<string, unknown>) => void, unjudged?: () => boolean) {
     this.emit = emit;
+    this.unjudged = unjudged;
   }
 
   respond(obj: Record<string, unknown>): void {
-    const projected = projectEvent(obj);
+    const projected = projectEvent(obj, this.unjudged?.() === true);
     this.buffer.push(projected);
     if (this.buffer.length > MAX_EVENT_COUNT) this.buffer.shift();
     // 进度行立即转出（缓冲照旧）：让桥/人看见"这一步走完了"，而不是等 drive 返回。

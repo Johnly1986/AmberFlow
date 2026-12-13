@@ -803,6 +803,8 @@ async function scenarioPickRejected(origin: string): Promise<void> {
     assert.ok(pre !== undefined, "the modal precondition is a top-level handoff fact");
     assert.equal(pre!["name"], "modal-blocking");
     assert.equal("abstain_reason" in block, false, "naming a precondition suppresses abstain_reason");
+    assert.equal("unblock_actions" in block, false,
+      "a covered target never offers finish: the goal is not reached, the click is blocked");
     assert.ok(String(pre!["evidence"]).startsWith("unhittable:covered"));
     assert.ok((PILOT_STOP_CODES as readonly string[]).includes(String(block["stop_code"])),
       "the stop code stays inside the frozen 13-code closed set");
@@ -1048,11 +1050,15 @@ async function scenarioAbstainNoTarget(origin: string): Promise<void> {
     assert.equal(stop, "low_confidence", "an empty pool stops honestly");
     const block = lastHandoff(events);
     assert.equal(block["abstain_reason"], "no-valid-target");
+    assert.deepEqual(block["unblock_actions"], [{ cmd: "finish", args: {} }],
+      "an abstain without a named precondition offers finish (declare a final_signal, then finish)");
     assert.equal(block["low_confidence_kind"], "observation-empty",
       "the low-confidence context and the engine abstain reason coexist");
     assert.equal("precondition_named" in block, false, "no precondition is named when the pool is empty");
     const view = projectHandoff(block as unknown as PilotHandoff);
     assert.equal(view["abstain_reason"], "no-valid-target", "the session projection keeps the abstain reason");
+    assert.deepEqual(view["unblock_actions"], [{ cmd: "finish", args: {} }],
+      "the session projection keeps the finish action (no invented args key)");
     await rt.finish(null);
     const end = events.find((e) => e["type"] === "pilot_end");
     assert.equal(end!["abstains"], 1, "the terminal summary counts the abstain");
@@ -1425,6 +1431,8 @@ async function scenarioExpectArrival(origin: string): Promise<void> {
     assert.equal(drives.length, 1, "exactly one action before arrival");
     const handoff = lastHandoff(events);
     assert.equal(handoff["abstain_reason"], "arrival-suspected", "attribution names the arrival");
+    assert.deepEqual(handoff["unblock_actions"], [{ cmd: "finish", args: {} }],
+      "an arrival stop offers finish: the goal is likely reached, completion still only follows the signal");
     const hints = (handoff["what_would_unblock"] as string[]).join(" ");
     assert.ok(hints.includes("--final-signal"), "unblock gives the copyable completion signal");
     assert.equal(hints.includes("调题面"), false, "arrival is not a wording problem");
@@ -2190,6 +2198,7 @@ async function scenarioStopFactsPure(_origin: string): Promise<void> {
   assert.equal((coveredFacts["precondition_named"] as { name: string }).name, "modal-blocking",
     "遮挡类动作失败归因 modal-blocking，不是 model-unsure");
   assert.equal("abstain_reason" in coveredFacts, false, "命名了前置条件就不给 abstain_reason");
+  assert.equal("unblock_actions" in coveredFacts, false, "遮挡（modal-blocking）不给 finish：目标没达成，是点不动");
   const coveredSummary = whyStuckSummary({
     stop: "low_confidence", step: 3, url: "http://fixture.local/x",
     observation: { pool_size: 3, forbidden: 0, empty_labels: 0 }, precondition: "modal-blocking",
@@ -2233,6 +2242,19 @@ async function scenarioStopFactsPure(_origin: string): Promise<void> {
   assert.deepEqual(unblockActionsOf({ stop: "needs_value", valueKey: "Search term" }),
     [{ cmd: "resume", args: { value: "<Search term>" } }]);
   assert.deepEqual(unblockActionsOf({ stop: "stuck_inert", valueKey: null }), []);
+  // 弃权（目标可能已达成）给 finish；遮挡不给（目标没达成，是点不动）；缺值仍走 resume 通道。
+  assert.deepEqual(unblockActionsOf({ stop: "low_confidence", valueKey: null, abstain: "no-valid-target" }),
+    [{ cmd: "finish", args: {} }], "弃权 + 无遮挡 → unblock_actions 给 finish（完成只认信号）");
+  assert.deepEqual(unblockActionsOf({ stop: "low_confidence", valueKey: null, abstain: "arrival-suspected" }),
+    [{ cmd: "finish", args: {} }], "到站停同样给 finish");
+  assert.deepEqual(unblockActionsOf({
+    stop: "low_confidence", valueKey: null, abstain: "no-valid-target",
+    precondition: { name: "modal-blocking", evidence: "unhittable:covered" },
+  }), [], "弃权 + modal-blocking → 不给 finish（遮挡是点不动，不是已达成）");
+  assert.deepEqual(unblockActionsOf({ stop: "low_confidence", valueKey: null, abstain: "needs-human-value" }), [],
+    "缺值不是'已达成'：不给 finish");
+  assert.deepEqual(unblockActionsOf({ stop: "low_confidence", valueKey: null }), [],
+    "不传弃权原因 = 旧形状逐字节不变");
   const pool = {
     "@e1": { tag: "input", label: "" } as Elem,
     "@e2": { tag: "button", label: "Go" } as Elem,
