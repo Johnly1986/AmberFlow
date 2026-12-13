@@ -34,7 +34,7 @@ import {
   type ObservationFacts, type PilotHandoff, type PilotOptions, type PilotStateRecord,
 } from "../src/app/pilot-contract.ts";
 import {
-  abstainVoteOf, handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, stopFactsOf, topHandoffFacts, topLocatorFacts,
+  abstainVoteOf, handoffWhyEvidence, lowConfidenceKindOf, observationFactsOf, poolWindowFactOf, stopFactsOf, topHandoffFacts, topLocatorFacts,
   topPicksOf, topStopFacts, weakPicksFrom, whyStuckSummary, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
 import {
@@ -46,6 +46,7 @@ import {
   type DecisionTree, type StateOutcome, type TreeEdge, type TreeStateEvent,
 } from "../src/engine/decision-tree.ts";
 import { DEFAULT_CONF_FLOOR } from "../src/support/config-schema.ts";
+import { POOL_CAP_ELEMENTS } from "../src/support/tuning.ts";
 import { projectHandoff } from "../src/app/session-driver.ts";
 import { detectRecordKind, readPilotTrace } from "../src/app/session-export.ts";
 import { recordRowFromPilotLine } from "../src/app/pilot-record.ts";
@@ -2519,6 +2520,15 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
     const view = projectHandoff(h as unknown as PilotHandoff);
     assert.deepEqual(view["model_abstain"], abstained, "the session projection passes the abstain fact through");
     assert.deepEqual(view["observation"], counts, "and the observation counts");
+    // 池窗口证据（evidence-only）：未触帽的池如实记 at_cap:false，且与 observation 同一份读数；
+    // 顶层键集不动（桥面只投影顶层，证据块不是新的可见面）。
+    const evidence = lastHandoffEvidence(voted.events);
+    assert.deepEqual(evidence["pool_window"], { cap: POOL_CAP_ELEMENTS, pool_size: counts.pool_size, at_cap: false },
+      "未触帽的池：证据里 at_cap:false，pool_size 与观测体检同一份读数");
+    assert.equal("pool_window" in h, false, "池窗口只进证据块，不进交接块顶层");
+    assert.equal("pool_window" in view, false, "会话投影的顶层键集同样不变");
+    assert.equal("evicted" in (evidence["pool_window"] as Record<string, unknown>), false,
+      "被逐出数不可得（抽取面不回传 slice 前的行数）⇒ 字段缺席，不拿近似值冒充");
     await voted.rt.finish(null);
     const end = voted.events.filter((e) => e["type"] === "pilot_end").pop();
     assert.ok(end !== undefined, "the terminal summary is emitted");
@@ -3474,6 +3484,57 @@ async function scenarioObserveNoTrigger(origin: string): Promise<void> {
   }
 }
 
+/**
+ * 池窗口证据（evidence-only，零行为变化）：交接的 `why_stuck.evidence.pool_window` 只记
+ * 「本步决策池的规模 vs 总帽」——未达帽 ⇒ 总帽不可能逐出任何候选（精确）；达帽 ⇒ 规模等于帽。
+ * 被逐出数**不可得**（抽取面只返回入选行，不回传 `slice(0, max)` 之前的行数），字段必须缺席，
+ * 不用"观察面行数 − 池行数"这类近似值冒充。顶层键集、caps 表、停因与摘要方向句全部不动。
+ */
+async function scenarioPoolWindowEvidence(origin: string): Promise<void> {
+  // ① 纯函数：未触帽的池只多出 pool_window，其余键与键序逐字节不变。
+  const base = {
+    inertRun: 2, forbidden: new Set(["e1"]), ledgerEvidence: { ledger: [] },
+    framesExcluded: [], expectUrl: "/maps", valueNeed: null, missedHint: null,
+  };
+  const before = handoffWhyEvidence({ ...base });
+  const pool31 = Object.fromEntries(Array.from({ length: 31 }, (_, i) =>
+    [`e${String(i)}`, { tag: "button", label: `Item ${String(i)}` } as Elem]));
+  const after = handoffWhyEvidence({ ...base, poolWindow: poolWindowFactOf(pool31) });
+  const { pool_window: windowFact, ...rest } = after;
+  assert.equal(JSON.stringify(rest), JSON.stringify(before),
+    "只多出 pool_window：证据块其余字段与键序逐字节不变");
+  assert.deepEqual(windowFact, { cap: POOL_CAP_ELEMENTS, pool_size: 31, at_cap: false },
+    "未触帽的池：at_cap:false，cap 取自总帽常量");
+  assert.equal("evicted" in (windowFact as Record<string, unknown>), false,
+    "被逐出数不可得 ⇒ 字段缺席（不拿近似值冒充精确值）");
+  assert.equal(handoffWhyEvidence({ ...base, poolWindow: poolWindowFactOf(null) })["pool_window"], undefined,
+    "无池 = 键不出现（不补零值）");
+  // ② 运行时触帽：>64 候选的夹具 + 模型显式弃权（窄问弃权即停、不付宽扫）⇒ 决策池就是 64 行的驾驶池。
+  const stub = await startDecisionStub({
+    type: "choice", name: "act", choice: "none", confidence: 0.98,
+    probabilities: [{ value: "<none>", probability: 0.98 }, { value: "e999", probability: 0.01 }],
+  });
+  const { rt, events } = await boot(
+    { url: `${origin}/pool-cap.html`, goal: "zerblonix frobnicate", maxSteps: 2 }, stub.origin,
+  );
+  try {
+    assert.equal(await rt.drive(), "low_confidence", "模型显式弃权 = 低置信停（不付宽扫，决策池仍是窄池）");
+    const h = lastHandoff(events);
+    const evidence = lastHandoffEvidence(events);
+    const fact = evidence["pool_window"] as Record<string, unknown>;
+    assert.deepEqual(fact, { cap: POOL_CAP_ELEMENTS, pool_size: POOL_CAP_ELEMENTS, at_cap: true },
+      `触帽的池：at_cap:true 且 pool_size 等于 cap（got ${JSON.stringify(fact)}）`);
+    assert.equal("evicted" in fact, false, "触帽样本同样不带被逐出数（不可得）");
+    assert.equal("pool_window" in h, false, "池窗口只进证据块，不进交接块顶层");
+    const counts = h["observation"] as { pool_size: number };
+    assert.equal(counts.pool_size, POOL_CAP_ELEMENTS, "观测体检的池大小与池窗口同一份读数");
+    assert.equal("pool_window" in projectHandoff(h as unknown as PilotHandoff), false, "会话投影顶层键集不变");
+  } finally {
+    await rt.closeBrowser();
+    await stub.close();
+  }
+}
+
 const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["arrival(rules 零模型到达)", scenarioArrival],
   ["proof：agent 现场 finish 只算 attested", scenarioAgentDeclaredProof],
@@ -3551,6 +3612,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["观察等待：抽池时隐藏的目标出现后重问并执行（有界、不耗步）", scenarioObserveWaitReveal],
   ["观察等待：目标永久不可见 → 有界等待后显式 low_confidence + 证据", scenarioObserveWaitTimeout],
   ["观察等待：不触发 = 零 observe_wait（目标词不命中隐藏元素；隐藏控件非目标不误判）", scenarioObserveNoTrigger],
+  ["池窗口证据：触帽/未触帽只进 evidence（被逐出数不可得即缺席）", scenarioPoolWindowEvidence],
 ];
 
 async function main(): Promise<number> {

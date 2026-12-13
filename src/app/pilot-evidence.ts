@@ -19,6 +19,7 @@ import type { ElemPool } from "../engine/elem-model.ts";
 import { sleep } from "../support/sleep.ts";
 import { isChromeErrorPage, pageNavError } from "../engine/nav-error.ts";
 import { DEFAULT_CONF_FLOOR } from "../support/config-schema.ts";
+import { POOL_CAP_ELEMENTS } from "../support/tuning.ts";
 import { checkSignal, type SignalSpec } from "../engine/signals.ts";
 import { clipText } from "../support/text.ts";
 import { bounded, isObj } from "./session-runtime-contract.ts";
@@ -60,6 +61,30 @@ export function frameExclusionsOf(page: AnyPage, hosts: string[] | null): FrameE
 }
 
 /**
+ * 池窗口事实（**只进 `why_stuck.evidence`**）：本步决策池的规模与总帽的关系。
+ *
+ * `at_cap` = `pool_size >= POOL_CAP_ELEMENTS`。总帽是抽取面 `slice(0, max)` 的硬界：未达帽
+ * ⇒ 顺延填充没有停，总帽**不可能**逐出任何候选（精确事实）；达帽只是"可能被截断"——
+ * 抽取面不回传 `slice` 之前的行数（`EXTRACT_JS` 只返回入选行），所以**被逐出数不可得**，
+ * 这里不带该字段：宁可缺字段，也不拿"观察面行数 − 池行数"这类近似值冒充精确值。
+ *
+ * 宽扫池（`WIDE_SCAN_POOL_ELEMENTS` 档）的规模本就可以超过总帽，此时 `at_cap` 读作
+ * "达到或超过总帽"，不是"被 64 帽截断"。
+ */
+export interface PoolWindowFact {
+  cap: number;
+  pool_size: number;
+  at_cap: boolean;
+}
+
+/** 池窗口事实的取数口（纯读）：无池 = null（调用方据此不出现该键）。 */
+export function poolWindowFactOf(pool: ElemPool | null): PoolWindowFact | null {
+  if (pool === null) return null;
+  const poolSize = Object.keys(pool).length;
+  return { cap: POOL_CAP_ELEMENTS, pool_size: poolSize, at_cap: poolSize >= POOL_CAP_ELEMENTS };
+}
+
+/**
  * 交接 evidence 的现场事实装配（inert/禁选/账本/frame/期望页/值需求/落空 hint/停因专属事实）。
  * 值需求只带 label/键/ref，**不带值**（与 resume.value 轨迹只留省略标记同一纪律）。
  * `stopFacts` 缺省 = 空：非对应停因的交接形状逐字节不变。
@@ -78,6 +103,8 @@ export function handoffWhyEvidence(a: {
   internalError?: string | null;
   /** 观察等待事实（抽池时目标不可见；只进证据块，不进顶层/桥 cap 表）。 */
   observeWait?: ObserveWaitFact | null;
+  /** 池窗口事实（触帽/规模；只进证据块，不进顶层/桥 cap 表）。null/缺省 = 键不出现。 */
+  poolWindow?: PoolWindowFact | null;
 }): Record<string, unknown> {
   const facts = a.stopFacts ?? {};
   return {
@@ -102,6 +129,8 @@ export function handoffWhyEvidence(a: {
     ...(facts.observation === undefined
       ? {}
       : { observation: facts.observation, low_confidence_kind: lowConfidenceKindOf(facts.observation) }),
+    // 池窗口：只进证据块（顶层键集与 caps 表不动）；追加在末尾，既有键的插入序不变。
+    ...(a.poolWindow === null || a.poolWindow === undefined ? {} : { pool_window: a.poolWindow }),
   };
 }
 

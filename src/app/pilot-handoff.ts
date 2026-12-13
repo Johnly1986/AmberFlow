@@ -12,7 +12,7 @@ import type { ElemPool } from "../engine/elem-model.ts";
 import { clipText } from "../support/text.ts";
 import type { EnvelopeStop } from "./pilot-evidence.ts";
 import {
-  abstainVoteOf, finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, stopFactsOf,
+  abstainVoteOf, finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, poolWindowFactOf, stopFactsOf,
   topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
 } from "./pilot-evidence.ts";
 import { attributionFacts, coveredFailureFromLedger } from "./pilot-attribution.ts";
@@ -237,6 +237,8 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         framesExcluded: a.excludedFrames, expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint,
         stopFacts: facts, internalError: a.stop === "stuck_inert" ? a.lastError : null,
         observeWait: a.observeWait ?? null,
+        // 池窗口事实取自**本步决策池**（`lastPool`），纯读、零页面往返：无池 = 键不出现。
+        poolWindow: poolWindowFactOf(a.lastPool),
       }),
     },
     what_would_unblock: unblockHintsFor(a.stop, {
