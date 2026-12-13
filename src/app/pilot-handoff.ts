@@ -15,7 +15,7 @@ import {
   abstainVoteOf, finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, stopFactsOf,
   topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
 } from "./pilot-evidence.ts";
-import { attributionFacts } from "./pilot-attribution.ts";
+import { attributionFacts, coveredFailureFromLedger } from "./pilot-attribution.ts";
 import { goalRelevant } from "./pilot-verify.ts";
 import { pageRouteOf } from "./pilot-route.ts";
 import { unblockHintsFor } from "./pilot-contract.ts";
@@ -161,12 +161,17 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     ? { top: abstainVote.top, abstain: abstainVote.abstain }
     : null;
   const weakPicks = weakPicksFrom([...a.history]);
+  // 账本证据单次取数：归因（遮挡失败现场）与 `why_stuck.evidence` 同源。
+  const ledgerEvidence = a.ledger.evidence();
+  // `needs_value` 的归因面不翻账本（那一支的现场是值需求，不是遮挡）。
+  const coveredFailure = a.stop === "needs_value" ? null : coveredFailureFromLedger(ledgerEvidence);
   const attribution = a.stop === "low_confidence" || a.stop === "stuck_inert" || a.stop === "needs_value"
     ? attributionFacts({
       policy: a.stop === "needs_value" ? null : a.policyRefused, observation,
       modal: a.stop === "needs_value" ? null : a.modalCovered,
       stop: a.stop, modelAbstained: facts["model_abstain"] !== undefined, valueKey: valueNeed?.key ?? null,
       arrivalSuspected: a.arrivalSuspected === true,
+      ...(a.stop === "needs_value" ? {} : { ledger: ledgerEvidence }),
     })
     : {};
   const precondition = (attribution["precondition_named"] as { name?: "all-forbidden" | "modal-blocking" } | undefined)?.name ?? null;
@@ -225,9 +230,10 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         precondition, loopTrip: a.ledger.loopTrip,
         routeKind, blockedBefore, arrivalSuspected: a.arrivalSuspected === true,
         modelAbstained, abstainScores, observeWait: a.observeWait ?? null,
+        coveredFailure,
       }),
       evidence: handoffWhyEvidence({
-        inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence: a.ledger.evidence(),
+        inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence,
         framesExcluded: a.excludedFrames, expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint,
         stopFacts: facts, internalError: a.stop === "stuck_inert" ? a.lastError : null,
         observeWait: a.observeWait ?? null,

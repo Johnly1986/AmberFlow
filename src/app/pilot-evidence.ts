@@ -358,6 +358,8 @@ export function whyStuckSummary(a: {
   abstainScores?: { top: number; abstain: number } | null;
   /** 观察等待事实（仅 `low_confidence` 用它的方向句：动画/iframe/换入口，不调题面）。 */
   observeWait?: ObserveWaitFact | null;
+  /** 账本里"动作失败于被遮挡"的现场：摘要据此点名目标与已试次数（点了点不动 ≠ 模型不敢选）。 */
+  coveredFailure?: { desc: string; tries: number; outcome: string } | null;
 }): string {
   const where = `${a.stop} @ step ${a.step}${a.url === "" ? "" : ` (${clipText(a.url, 120)})`}`;
   const routeDirection = a.routeKind !== "account-wall" && a.routeKind !== "off-site"
@@ -388,7 +390,10 @@ export function whyStuckSummary(a: {
       : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKindOf(a.observation)](a.observation)}`;
   const trip = a.loopTrip === null ? "" : ` — dead target: "${clipText(a.loopTrip.desc, 40)}"`
     + ` driven ${String(a.loopTrip.tries)} time(s) without the signal holding`;
-  return `${where}${direction}${trip}`;
+  const covered = a.coveredFailure === null || a.coveredFailure === undefined ? ""
+    : ` — 目标 "${clipText(a.coveredFailure.desc, 40)}" 已试 ${String(a.coveredFailure.tries)} 次、`
+      + `outcome=${a.coveredFailure.outcome}（点了点不动，不是模型不敢选）`;
+  return `${where}${direction}${trip}${covered}`;
 }
 
 /** 停驶现场四件套：各自独立落盘、独立失败、独立缺字段。 */

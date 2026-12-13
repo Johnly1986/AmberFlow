@@ -58,7 +58,7 @@ import { driveStartProblem } from "../src/app/session-runtime-contract.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
 import { formatRowFacts, rowFactsSpecProblem, type RowFactsSpec } from "../src/app/row-facts-spec.ts";
 import {
-  abstainReasonOf, allForbiddenPrecondition, attributionFacts, modalPreconditionFromRejection, policyRefusedFor, unblockActionsOf,
+  abstainReasonOf, allForbiddenPrecondition, attributionFacts, coveredFailureFromLedger, modalPreconditionFromRejection, policyRefusedFor, unblockActionsOf,
 } from "../src/app/pilot-attribution.ts";
 import {
   bindValueFor, countValueTargetId, findPoolRefBySig, slotKeyFor, valueAliasKeyOf,
@@ -2169,6 +2169,38 @@ async function scenarioStopFactsPure(_origin: string): Promise<void> {
   assert.deepEqual(modalPreconditionFromRejection("unhittable:covered"),
     { name: "modal-blocking", evidence: "unhittable:covered" });
   assert.equal(modalPreconditionFromRejection("stale_ref"), null);
+  // 动作真发出后失败于被遮挡（执行器 `not-actionable-or-covered`）：同一闭集值 modal-blocking，
+  // 不是"模型没把握"——调用方照 abstain_reason 去改问句是无效动作。
+  assert.deepEqual(modalPreconditionFromRejection("failed:not-actionable-or-covered"),
+    { name: "modal-blocking", evidence: "failed:not-actionable-or-covered" });
+  const coveredLedger = { ledger: [{ desc: "All filters", tries: 2, last_outcome: "failed:not-actionable-or-covered" }] };
+  const covered = coveredFailureFromLedger(coveredLedger);
+  assert.ok(covered !== null, "账本里的遮挡失败现场可取");
+  assert.equal(covered.tries, 2);
+  assert.ok(covered.text.includes("已试 2 次") && covered.text.includes("outcome=failed:not-actionable-or-covered")
+    && covered.text.includes("All filters"), `证据点名目标/次数/outcome：${covered.text}`);
+  assert.equal(coveredFailureFromLedger({ ledger: [{ desc: "X", tries: 1, last_outcome: "unhittable:covered" }] }), null,
+    "动作前拒绝的瞬时事实不翻账本（那一条由 runtime 的 modalCovered 事实承载）");
+  assert.equal(coveredFailureFromLedger(undefined), null, "无账本 = 无遮挡事实");
+  const coveredFacts = attributionFacts({
+    policy: null, observation: { pool_size: 3, forbidden: 0, empty_labels: 0 }, modal: null,
+    stop: "low_confidence", modelAbstained: true, valueKey: null, ledger: coveredLedger,
+  });
+  assert.equal((coveredFacts["precondition_named"] as { name: string }).name, "modal-blocking",
+    "遮挡类动作失败归因 modal-blocking，不是 model-unsure");
+  assert.equal("abstain_reason" in coveredFacts, false, "命名了前置条件就不给 abstain_reason");
+  const coveredSummary = whyStuckSummary({
+    stop: "low_confidence", step: 3, url: "http://fixture.local/x",
+    observation: { pool_size: 3, forbidden: 0, empty_labels: 0 }, precondition: "modal-blocking",
+    loopTrip: null, coveredFailure: covered,
+  });
+  assert.ok(coveredSummary.includes("遮挡") && coveredSummary.includes("已试 2 次")
+    && coveredSummary.includes("outcome=failed:not-actionable-or-covered"), `摘要点名遮挡现场：${coveredSummary}`);
+  assert.equal(whyStuckSummary({
+    stop: "low_confidence", step: 3, url: "http://fixture.local/x",
+    observation: { pool_size: 3, forbidden: 0, empty_labels: 0 }, precondition: null,
+    loopTrip: null, coveredFailure: null,
+  }).includes("已试"), false, "无遮挡现场时摘要不带该子句（旧形状不变）");
   assert.deepEqual(allForbiddenPrecondition({ pool_size: 3, forbidden: 3, empty_labels: 0 }),
     { name: "all-forbidden", evidence: "3/3 candidates forbidden" });
   assert.equal(allForbiddenPrecondition({ pool_size: 3, forbidden: 2, empty_labels: 0 }), null);
