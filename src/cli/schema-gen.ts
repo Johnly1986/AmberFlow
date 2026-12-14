@@ -251,7 +251,7 @@ const DRY = {
  *  导出供 prompt-hit coverage 组做 STOP_NEXT ⊆ 键集闭环校验）。 */
 export const STOPCODE_MEANING: Readonly<Record<string, string>> = {
   config_error: "脚本声明/运行配置错——改声明，不要重试",
-  unreachable: "站点不可达（DNS/连接/导航超时）——验证可达后重试/放宽 --timeout，不是声明错",
+  unreachable: "站点不可达（DNS/连接/导航超时）——验证可达后重试/换入口；导航超时是固定窗口，放宽 --timeout 无效；不是声明错",
   host_not_allowed: "目标主机不在 meta.hosts 信封内",
   navigation_forbidden: "meta.policy.navigation:\"entry-only\" 下入口之外的直接 URL 导航被拦——导航须经由页面元素完成；确需直达就移除该 policy",
   budget_exceeded: "步预算/截止时间用完",
@@ -287,7 +287,7 @@ export const STOPCODE_MEANING: Readonly<Record<string, string>> = {
   space_empty: "声明的命令空间在页面无任何可解析元素",
   nominated_family_empty: "提名族软先验在该页无候选（S2③）",
   nominated_family_mismatch: "动作族与提名不符且有界修复未解出（S2③）",
-  page_builtins_clobbered: "页面把 JS 内建换成非原生实现且拿不到可用的原生快照；池/观察 0 行，引擎零动作——改 --cdp attach 或让页面在引导后恢复原生内建",
+  page_builtins_clobbered: "页面把 JS 内建换成非原生实现且拿不到可用的原生快照；池/观察 0 行，引擎零动作——让页面在引导后恢复原生内建后重试（直连只在 amber record --cdp / amberflow_learn.cdp）",
 };
 
 /**

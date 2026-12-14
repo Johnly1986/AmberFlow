@@ -88,7 +88,7 @@ export abstract class PilotRuntimeState {
   protected lastOnRouteUrl: string | null = null;
   /** 被否决/撞上的账号墙入口（host+path，剥 query）。 */
   protected wallFace: string | null = null;
-  /** 声明式到站锚点（`expect_arrival`；null = 未声明，本版不承诺到站即停）。 */
+  /** 声明式到站锚点（`expect_arrival`；null = 未声明 ⇒ 不做任何到站推断——旧词面启发式已删）。 */
   protected readonly expectArrival: string | null;
   protected preconditionCount = 0;
   protected readonly effectivePolicy: import("./pilot-contract.ts").PilotEffectivePolicy | null;

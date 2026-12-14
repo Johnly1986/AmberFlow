@@ -166,3 +166,31 @@ export function describeIllegalHintShape(hint: string): string | null {
   const p = illegalHintShape(hint);
   return p === null ? null : `${p.reason}——${p.suggestion}`;
 }
+
+/** 命令空间里「非法 target」与「合法 target」的分拣结果（`pendingUnresolved` 逐条判）。 */
+export interface IllegalCommandTargets {
+  /** 逐条点名"command id target …：形状非法…"（已含解析结果与 6 形状清单）。 */
+  notes: string[];
+  /** 形状合法的未解命令 id——"页面上没有词面匹配"的判别只对它们成立。 */
+  legal: string[];
+}
+
+/**
+ * 命令空间未解 target 的形状分拣（唯一出处）：非法形状逐条出声，合法形状留给
+ * `cmdDiscrimination` 的"页面上不存在词面匹配"判别——同一份 reason 不说相反的话。
+ * 形状判别只认 target 自己的词法结构，不看匹配结果。
+ */
+export function splitIllegalCommandTargets(
+  cmdSpace: readonly { id: string; target?: string }[],
+  pending: readonly string[],
+): IllegalCommandTargets {
+  const notes: string[] = [];
+  const legal: string[] = [];
+  for (const id of pending) {
+    const target = cmdSpace.find((c) => c.id === id)?.target ?? "";
+    const illegal = target === "" ? null : describeIllegalHintShape(target);
+    if (illegal === null) legal.push(id);
+    else notes.push(`command ${JSON.stringify(id)} target ${JSON.stringify(target)}：${illegal}`);
+  }
+  return { notes, legal };
+}

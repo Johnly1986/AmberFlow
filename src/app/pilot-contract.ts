@@ -50,7 +50,7 @@ export const PILOT_STOP_CODES = [
   "host_not_allowed",  // 当前 URL 越出 hosts 信封（与 run 面 hostGate / session 同一判定）
   "unreachable",       // 落在 Chrome 错误页且原文是连接/DNS/超时类（站点此刻不可达，不是越界）
   "config_error",      // 导航失败的其余归因（端口被拒/畸形 URL/原文不可得）——改声明，不重试
-  "low_confidence",    // 模型 pick 低于闸门且 reobserve 更宽后仍低（run 同序）
+  "low_confidence",    // 模型 pick 低于闸门/显式弃权/声明式到站/观察等待后重问仍不过闸（run 同序）
   "target_ambiguous",  // 解析命中多个不同候选（run 命令步同一歧义谓词）
   "needs_value",       // fill/select 决策步缺值（绝不猜；Agent 兜底给值）
   "stuck_inert",       // 连续动作无变化（anti-repeat 同参数口径）

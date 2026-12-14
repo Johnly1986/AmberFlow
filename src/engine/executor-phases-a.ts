@@ -12,6 +12,7 @@ import { type AnyPage, type Readiness, type RunOptions, type Sig, type SkippedAc
 import { declaresRowAnchor } from "./executor.ts";
 import { type Elem, type ElemPool, frameGateOf, frameHintFailureEvidence, framesScopedPage, hintLookup, probeExcludedHint, urlOf, viewportUnderload } from "./extraction.ts";
 import { HINT_CLOSED_SET_TEXT } from "./grammar-prompt.ts";
+import { splitIllegalCommandTargets } from "./hint-shape.ts";
 import { type HintMatchOptions, hintCandidates, hintMatch } from "./rules.ts";
 import { type SettleResult } from "./settle.ts";
 import type { StepTimeLedger } from "./step-timeout-reason.ts";
@@ -377,10 +378,14 @@ export async function runDeclaredTargets(mw: BrowserMiddleware, a: {
             .map((id) => cmdSpace.find((c) => c.id === id)?.target)
             .filter((t): t is string => typeof t === "string" && t !== "");
           const frameNote = frameHintFailureEvidence(pg, frameHosts, frameTargets, elems);
+          // 形状非法（确定性词法判别）与"元素不存在"分开报：非法 target 逐条点名解析结果与
+          // 6 形状清单，并从"页面上不存在词面匹配"判别里剔除——同一份 reason 不说相反的话。
+          const { notes: shapeNotes, legal: legalPending } = splitIllegalCommandTargets(cmdSpace, pendingUnresolved);
           stop("target_not_found",
             `command space matches nothing on this page — pending unresolved: ${pendingUnresolved.join(", ") || "-"} (unresolvable candidates are OUT; the space never falls back to the full pool) on step ${stepNo}. `
             + HINT_CLOSED_SET_TEXT
-            + cmdDiscrimination(cmdSpace, pendingUnresolved, elems)
+            + (shapeNotes.length === 0 ? "" : `。${shapeNotes.join("；")}`)
+            + cmdDiscrimination(cmdSpace, legalPending, elems)
             + identityHiddenSuffix(targets.identityHidden)
             + declaredHiddenSuffix(targets.getDeclaredHidden())
             + declaredMissSuffix(targets.declaredMiss)

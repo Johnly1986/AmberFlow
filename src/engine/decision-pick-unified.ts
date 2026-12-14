@@ -16,11 +16,24 @@ import { runWindowEscalationRung } from "./window-escalation.ts";
 import { type ElemPool, WIDE_QUOTAS, elemFamily, filterElemsByFamily, lexicalOverlap } from "./extraction.ts";
 import { introducesNewIdentity } from "./elem-model.ts";
 import { HINT_CLOSED_SET_TEXT } from "./grammar-prompt.ts";
+import { describeIllegalHintShape } from "./hint-shape.ts";
 import { affordanceRule, hintCandidates, navRule } from "./rules.ts";
 import type { BrowserMiddleware, ModelPickPhase } from "./executor.ts";
 import { askGoalOf, askPick, carryKeptRef, forbiddenOf, runRecoveryLadder } from "./decision-ask.ts";
 
 import type { GateRecovery, PickAcc, RunPickCtx, RunPickHost } from "./decision-pick-types.ts";
+
+/**
+ * 规则未命中 `target_hint` 时的追加说明：形状非法（确定性词法判别）时点名解析结果与 6 形状
+ * 清单——与 act 面同纪律，读回执的人不必再猜"是选择器写错还是页面上没有"。
+ * 合法形状落空不额外说话（形状判别只认 hint 自己的结构，不靠"没命中"反推）。
+ */
+export function hintMissNote(curHint: string): string {
+  const shape = describeIllegalHintShape(curHint);
+  return ` — target_hint "${curHint}" 未被规则命中，`
+    + (shape === null ? "" : `${shape}；`)
+    + HINT_CLOSED_SET_TEXT;
+}
 
 /** 阶梯入口：规则 → 窄问 → 停因/闸门 → R2b → 族修复；返回值即 `ModelPickPhase`。 */
 export async function runDecisionPickUnified(host: RunPickHost, ctx: RunPickCtx): Promise<ModelPickPhase> {
@@ -158,7 +171,7 @@ export async function stopOnNoRef(host: RunPickHost, ctx: RunPickCtx, _st: PickA
       `no model runtime: this step needs a model pick (rules-only mode) on step ${ctx.stepNo}`
       // 规划引导：计划点了名、规则没解出来、模型又不在/弃权——当场送闭集。
       + (ctx.curHint !== null && ctx.ruleRef === null
-          ? ` — target_hint "${ctx.curHint}" 未被规则命中，${HINT_CLOSED_SET_TEXT}`
+          ? hintMissNote(ctx.curHint)
           : "")
       // provider 是抛错降级（而非本来就没装）时，把 HTTP 事实带上——排查不必再猜。
       + host.degradedReasonSuffix() + identityHiddenSuffix(ctx.targets.identityHidden)
@@ -168,7 +181,7 @@ export async function stopOnNoRef(host: RunPickHost, ctx: RunPickCtx, _st: PickA
     host.stop("action_space_exhausted",
       `action space exhausted on step ${ctx.stepNo}`
       + (ctx.curHint !== null && ctx.ruleRef === null
-          ? ` — target_hint "${ctx.curHint}" 未被规则命中，${HINT_CLOSED_SET_TEXT}`
+          ? hintMissNote(ctx.curHint)
           : "") + identityHiddenSuffix(ctx.targets.identityHidden)
       + host.rowAnchorNote(host.declaredTargets()), ctx.stepNo);
   }
@@ -212,7 +225,7 @@ export async function floorGate(host: RunPickHost, ctx: RunPickCtx, st: PickAcc,
       `no model runtime: this step needs a model pick (rules-only mode) on step ${ctx.stepNo}`
       // 同 low_confidence：hint 被点名却没解出来时，当场送闭集（规划引导）。
       + (ctx.curHint !== null && ctx.ruleRef === null
-          ? ` — target_hint "${ctx.curHint}" 未被规则命中，${HINT_CLOSED_SET_TEXT}`
+          ? hintMissNote(ctx.curHint)
           : "")
       // 同上——降级原因（HTTP 状态码 + 服务错误关键句）随停因透出。
       + host.degradedReasonSuffix(), ctx.stepNo);
@@ -268,7 +281,7 @@ export function adjudicatePick(host: RunPickHost, ctx: RunPickCtx, st: PickAcc, 
       `low confidence ${st.conf.toFixed(2)} < floor ${floor.toFixed(2)} on step ${ctx.stepNo}`
       // 规划引导：计划点了名、规则却没解出来——当场把闭集送给作者，省一次读源码确诊
       + (ctx.curHint !== null && ctx.ruleRef === null
-          ? ` — target_hint "${ctx.curHint}" 未被规则命中，${HINT_CLOSED_SET_TEXT}`
+          ? hintMissNote(ctx.curHint)
           : "")
       // eval3 曝光面：observe 是会话内的免费侦察通道
       + `；用 ctx.observe() 在会话内看准入面与 why_not_admitted`

@@ -457,7 +457,10 @@ export const ATTR_MATCH_MODEL_TEXT =
 export const HINT_CLOSED_SET_TEXT =
   `hint 语法是 ${HINT_SHAPES.length} 形状闭集（${HINT_TOKEN_LINE_CN}；`
   + `${ATTR_MATCH_MODEL_TEXT}）——`
-  + `容器/后代 CSS（如 "#outer input"）会被当成一个永不命中的形状，报"matches nothing"而非语法错误`;
+  // 措辞刻意不含"形状非法"四字：这句会接在**所有**落空 reason 后（含合法形状），
+  // 若也带该判词，"回执说了形状非法"就不再能区分"选择器写错"与"页面上没有"。
+  + `闭集表达不了的 CSS 构造（后代 / 双谓词 / 类 / 伪类 / 逗号分组 / 属性操作符）不在闭集内——`
+  + `若 target 是这类写法，落空回执会在前面点名"解析成了什么"并列出 6 形状清单`;
 
 /**
  * A2 候选窗口/可寻址的权威表述（规划引导与作者文档共用；docs/APP_SCRIPT_AUTHORING.md

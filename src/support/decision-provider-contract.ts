@@ -173,13 +173,13 @@ export interface ClosedSetRequest {
   goal: string;
   /** 给模型的指令。措辞影响行为——由调用方提供它测过的那一版，不在 provider 里硬编码。 */
   instructions: string;
-  /** 闭集选项：ref → 描述。返回值保证在池内（池外答案一律当没答）。 */
+  /** 闭集选项：ref → 描述。返回值保证在**题面**内（`criteria` 键之外的答案一律当没答——本协议不依赖页面元素池）。 */
   criteria: Record<string, string>;
   /** 可选：额外的 state 字段（运行期提名器可以把当次页面状态带上；缺省只有 goal）。 */
   state?: Record<string, unknown>;
 }
 
-/** 闭集选择结果。`ref` 已做闭集校验（池外 → null）。 */
+/** 闭集选择结果。`ref` 已做闭集校验（题面 `criteria` 之外 → null）。 */
 export interface ClosedSetChoice {
   ref: string | null;
   /** 把握数，含义由 `ProviderCapabilities.score_kind` 解释。 */
@@ -194,7 +194,7 @@ export interface DecisionProvider extends ProviderInfo {
   /**
    * 能力：对**调用方给定的闭集**做一次 choice（S2 ③ 提名）。
    * 不实现 = 该 provider 不能做提名窄问；梯级按"③ 弃权"往下走（fail closed，不猜）。
-   * 实现方必须自己保证返回的 ref 在 `criteria` 内（池外答案 → null）。
+   * 实现方必须自己保证返回的 ref 在 `criteria` 内（题面外答案 → null）。
    */
   askChoice?(req: ClosedSetRequest): Promise<ClosedSetChoice | null>;
   /** `capabilities.risk` 为真时才会被调用。返回 `[0,1]` 的风险概率。 */

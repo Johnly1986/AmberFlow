@@ -162,7 +162,8 @@ amber session --url https://books.toscrape.com/ --hint-memory on
   `cache`，异常路径另带 `code/reason`；
   交接块另有 `policy_refused`/`precondition_named`/`abstain_reason`/`unblock_actions`（有界；
   `precondition_named` 命名后不再带 `low_confidence_kind`/`abstain_reason`；`needs_value` 的
-  `unblock_actions` 值位只放键名占位）；桥面 `drive_close.summary` 同一白名单投影，另保留 `failed_asks`/`expect_url`/`last_error`，
+  `unblock_actions` 值位只放键名占位；弃权且未命名遮挡时给 `{cmd:"finish",args:{}}`——args 为空 =
+  人填占位，语义是"若目标已达成先声明 final_signal 再 finish"，无信号直发会被拒）；桥面 `drive_close.summary` 同一白名单投影，另保留 `failed_asks`/`expect_url`/`last_error`，
   `cache` 只留 `hits`/`misses`；未拿到摘要时显式 `null`）。
 - 单行失败纪律与 session 同源：`{ok:false,code,reason}` 不杀会话（驾驶面状态保留）；参数形状错
   在消费驾驶面**之前**拒绝。

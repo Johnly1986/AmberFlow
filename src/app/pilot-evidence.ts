@@ -64,13 +64,20 @@ export function frameExclusionsOf(page: AnyPage, hosts: string[] | null): FrameE
 /**
  * 池窗口事实（**只进 `why_stuck.evidence`**）：本步决策池的规模与总帽的关系。
  *
- * `at_cap` = `pool_size >= POOL_CAP_ELEMENTS`。总帽是抽取面 `slice(0, max)` 的硬界：未达帽
- * ⇒ 顺延填充没有停，总帽**不可能**逐出任何候选（精确事实）；达帽只是"可能被截断"——
- * 抽取面不回传 `slice` 之前的行数（`EXTRACT_JS` 只返回入选行），所以**被逐出数不可得**，
- * 这里不带该字段：宁可缺字段，也不拿"观察面行数 − 池行数"这类近似值冒充精确值。
+ * `at_cap` = `pool_size >= POOL_CAP_ELEMENTS`，**恒等变形，不含额外信息**——真正有信息量的
+ * 是 `pool_size` 与"本步用的是哪个帽"。三条边界必须一起读：
  *
- * 宽扫池（`WIDE_SCAN_POOL_ELEMENTS` 档）的规模本就可以超过总帽，此时 `at_cap` 读作
- * "达到或超过总帽"，不是"被 64 帽截断"。
+ * 1. **窄问弃权路径**（`executionPool=null` ⇒ `lastPool` 留原始池）：未达帽 ⇒ 顺延填充没停，
+ *    总帽不可能逐出候选；达帽 ⇒ "可能被截断"。
+ * 2. **模型票路径**：`lastPool` 是 `host.filter(原始池)`（剔聚合容器）——原始池 64 触帽后再剔掉
+ *    几行 ⇒ `pool_size=50, at_cap:false`，**而帽确实逐出过候选**。所以这里 `at_cap:false`
+ *    **不能**证明没被逐出。
+ * 3. **宽扫池**（`WIDE_SCAN_POOL_ELEMENTS` 档）规模本就可以超过总帽，而 `cap` 恒报 64——
+ *    对宽扫池它是错误事实，`at_cap:true` 读作"≥ 窄帽"，不是"被 64 帽截断"。
+ *
+ * 被逐出数**不可得**（`EXTRACT_JS` 只返回入选行，不回传 `slice` 之前的行数）：宁可缺字段，
+ * 也不拿"观察面行数 − 池行数"这类近似值冒充精确值。要真可行动，得让 `PilotVote` 携带
+ * 本步实际用的帽（当前不带），届时再加 `wide` / `narrow_cap` 判别。
  */
 export interface PoolWindowFact {
   cap: number;

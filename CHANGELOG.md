@@ -4,6 +4,28 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — hint 形状判别覆盖三个面 + 护栏/提示词纠偏
+
+- **hint 形状判别补齐两个面**：`15416cf` 只接了 act / session-act 面，**命令空间面**（`runDeclaredTargets`
+  的 `target_not_found`）与 **rules-only 面**（`decision-pick-unified` 的 `target_hint 未被规则命中`）
+  仍只报 "matches nothing"。现在两面同样点名"hint 形状非法（不是页面上没有这个元素）"并给出解析结果与
+  6 形状清单；非法 target 从"页面上不存在词面匹配"判别里**剔除**（`splitIllegalCommandTargets` 单源），
+  同一份 reason 不再说相反的话。解析行为逐字节不变。
+- **`HINT_CLOSED_SET_TEXT` 改写**：原句断言"报 matches nothing 而非语法错误"，与 act 面回执里的
+  `shape_problem` 自相矛盾。新句刻意**不含"形状非法"四字**——这句会接在**所有**落空 reason 后（含合法
+  形状），带同一判词会让"回执说了形状非法"失去区分力。
+- **三条 golden 同步**（其中一条是门禁）：`decision-run-parity/cases.json` 的
+  `rules-only-hint-unmatched.stop.reason` 为**手改**（该 lane 按设计拒绝被检实现自录，允许差异闭集
+  不放宽；该场景 hint 是 `#nope` 合法形状，尾句对它语义无关，只改字节）；`runtime/stop-missing-target.json`
+  与 `run-execution/plan.json` 同批同步。
+- **护栏与提示词纠偏**（审计 19 处，全部只改文本）：`unblock_actions` 文档补 `finish` 分支与"args 空 =
+  人填占位"；`modal-blocking` 判据补"账本里动作已发出但失败于遮挡"；`model-unsure` 补"声明式到站停时模型
+  未被询问"；`why_stuck` 证据清单补 `pool_window`/`observe_wait`/`resume_hint_shape` 与未声明完成判据的
+  警告尾句；**给 Agent 的三条不可执行建议**改写（`--timeout` 在桥面 `drive` 不存在、导航超时是固定窗口、
+  `--cdp` 只在 `amber record`）；`action_space_exhausted` 豁免理由补"也可能是模型显式弃权"；
+  树设计文档的"12 停因"改为不写数（实为 13 码）；`at_cap` 注释纠正为真（过滤池上 `at_cap:false`
+  **不能**证明没被逐出；宽扫池的 `cap` 恒报 64 是错误事实）。
+
 ## [Unreleased] — 弃权后的 `finish` 通道 + 未声明完成判据的显式警告（pilot / session drive）
 
 > 弃权语料里 40%（12/30）其实是"已到站"：正确动作是停，不是点任何元素。引擎机制早已齐备

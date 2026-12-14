@@ -237,7 +237,7 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   { field: "unblock_actions", exposed: "unblock_actions", bridgeKey: "unblockActionsMaxItems", producer: 3, engine: 3, bridge: 3, note: "结构化解锁动作条数（≤3；与 what_would_unblock 并存）" },
   { field: "unblock_actions[].cmd", exposed: "unblock_actions", bridgeKey: "unblockActionCmdMaxChars", producer: 20, engine: 20, bridge: 20, note: "指令闭集（字符）" },
   { field: "unblock_actions[].args", exposed: "unblock_actions", bridgeKey: "unblockActionArgsMaxChars", producer: 200, engine: 200, bridge: 200, note: "args 值占位（字符；不发明值）" },
-  { field: "unblock_actions[].args.keys", exposed: "unblock_actions", producer: 1, engine: 1, bridge: 1, note: "args 固定键数（当前只有 `value`）" },
+  { field: "unblock_actions[].args.keys", exposed: "unblock_actions", producer: 1, engine: 1, bridge: 1, note: "args 键数上界（`value` 为 1 键；`finish` 为 0 键）" },
   { field: "policy_refused", exposed: "policy_refused", producer: 3, engine: 3, bridge: 3, note: "策略拒绝三键（key/requested/effective；仅拒绝事实出现）" },
   { field: "policy_refused.key", exposed: "policy_refused", bridgeKey: "policyRefusedKeyMaxChars", producer: 40, engine: 40, bridge: 40, note: "命中的危险模式词面（字符）" },
   { field: "policy_refused.requested", exposed: "policy_refused", bridgeKey: "policyRefusedRequestedMaxChars", producer: 200, engine: 200, bridge: 200, note: "请求原文（op target；字符）" },

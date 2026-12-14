@@ -5,7 +5,7 @@
  * OpenAI `/chat/completions` 协议的裸 chat 调用，与执行侧的 provider 缝（capabilities /
  * `score_kind` / 咨询计数 / 审计）完全脱节；且从未被接线（全仓没有 `escalateFn`
  * 的构造点）。BACKLOG #1 的落点：梯级经 `DecisionProvider.askChoice`（闭集窄问，
- * 池外答案 → null）进执行侧同一条缝——
+ * 题面外答案 → null）进执行侧同一条缝——
  *   - 决策源由 `resolveProviderSpec` / `applySpecToRuntime` 唯一解析（三件套 / 本地
  *     laya / `--provider`），escalation 服从同一个覆盖，不再有第二个配置面；
  *   - 闭集校验是**双层**的：provider 实现方保证返回 ref 在 criteria 内，执行器

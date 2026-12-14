@@ -4,7 +4,7 @@
  * 边界（DC7）：
  *   - 候选池归引擎：`host.extract` 抽池、`host.filter` 剔无角色聚合容器；面不交池/禁选/注记；
  *   - 阶梯是**一次询问的内部实现**：窄问 → floor 闸门 → 低置信宽扫重问（宽池真变大才重问），
- *     弃权与执行期 abstain 同源（直接停，不付宽扫）；
+ *     弃权与执行期 abstain 同源（本模块内直接停，不付宽扫——pilot 层的隐藏目标观察等待会在**新池**上再问一次，不属本阶梯）；
  *   - 账本只经 `DecisionAccounting`（策略由工厂按 lifetime 绑定，见 `decision-accounting.ts`）；
  *   - 回执 `executionPool` = 产出 ref 的那份**完整执行池**（宽扫后为宽池）；模型投影永不外返回。
  *
@@ -353,7 +353,8 @@ export function createDecisionAsk(host: DecisionAskHost, opts: DecisionAskOption
       let forbidden = accounting.forbiddenRefs(pool);
       let notes = await withStepNotes(await enrichNotes(accounting.notesFor(pool, { url: urlOf(page), instruction })));
 
-      // ③ 窄问：弃权（choiceRef=null）与执行期 abstain 同源——直接停，不付宽扫重问。
+      // ③ 窄问：弃权（choiceRef=null）与执行期 abstain 同源——本模块内直接停，不付宽扫重问
+      //    （pilot 层的隐藏目标观察等待会在新池上再问一次，那条路径不经过本阶梯）。
       //    `proposal.abstained` 区分"模型说这些都不行"与"引擎没拿到可用选择"：两者同样不付
       //    宽扫（重问同一批候选不会让模型改主意），但 detail 让调用方能把两者分开归因。
       let asked = 1;

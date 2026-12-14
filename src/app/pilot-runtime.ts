@@ -9,7 +9,8 @@
  *   - 驾驶问句 = `mw.pickProposal`（池内闭集 ref 投票；绝不生成自由文本动作）；
  *   - 规则档先行：`affordanceRule`/`navRule` 命中即确定性执行（零模型），与 run 同一序；
  *   - 低置信回流与 run 同序（红线②「不提前弹人」）：gated 意见先付一次宽扫重问（宽池真变大才
- *     重问），仍不过闸才 low_confidence 交接；弃权（choiceRef=null）同源，直接停不走宽扫；
+ *     重问），仍不过闸才 low_confidence 交接；弃权（choiceRef=null）同源直接停、不付宽扫——**唯一例外**是
+ *     抽池时目标在 DOM 但不可见：有界观察等待后重抽、池真出现新身份才重问一次（见 `pilot-observe.ts`）；
  *   - 执行 = `mw.actOnce`（与 session.act / run 命令步同一条解析与执行链）；
  *   - 完成只认信号：`checkSignal`（--final-signal 每轮判 + finish 指令声明后验证，
  *     成立才记 final_signal_held）；产物恒带 `pilot:true`——走查证据，不冒充 run 结论；

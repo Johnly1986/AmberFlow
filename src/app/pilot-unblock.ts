@@ -136,7 +136,7 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
     case "unreachable":
       return [
         "先验证站点可达（curl/fetch）：不可达就等站点恢复或换入口，不是改 hosts/声明",
-        "可达则放宽 --timeout 或稍后重试（交接块顶层的 nav_error 带浏览器原文 net::ERR_*）",
+        "可达则稍后重试或换入口（桥面 drive 没有 timeout 参数；交接块顶层的 nav_error 带浏览器原文 net::ERR_*）",
       ];
     case "config_error":
       return [
@@ -148,7 +148,7 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
     case "page_builtins_clobbered":
       // 零动作的页面故障：不走 hint/hosts（那两步不会让页面恢复内建），现场只有两条真解。
       return [
-        "改 --cdp attach 直连（或让页面在引导后恢复原生 JS 内建）后重试；不要改 hint/hosts 声明",
+        "让页面在引导后恢复原生 JS 内建后重试（直连只在 amber record --cdp / amberflow_learn.cdp）；不要改 hint/hosts 声明",
         "先只读核对被换的内建（probeBuiltins），确认恢复不了再换入口或放弃该页",
       ];
     case "final_signal_held":

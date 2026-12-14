@@ -134,7 +134,7 @@ export interface DecisionContext {
 | 可命中性（covered/zero-size/offscreen/ancestor） | **引擎** | `FN_HIT_RELATION` 探针（引擎） | 引擎在选中前判定并作为 L1 事实/注记提供 |
 | 禁选 + 已试账本（tries/outcome/last） | **引擎** | run 面引擎（`RunAccounting`/`outcome-memory`）；**pilot 自建 `PilotLedger`** | 上收为引擎单源（按 esig），两面共享；面只声明作用域（run/subgoal/leg） |
 | 页状态（url/title/main_text/state digest） | **引擎** | `urlOf`/`stateText`/`_buildStateDigest`（引擎） | 引擎按层预算裁剪；S5 档由面**声明策略**、引擎执行 |
-| 决策元信息（`state.decision.options`） | **引擎** | provider 侧按本次真实候选数生成 | 只报规模（题面难度锚点），不携带引擎内部状态；`<none>` 不计入 |
+| 决策元信息（`state.decision.options`） | **引擎** | provider 侧按**本次 wire 的题面（`criteria`）行数**生成——不是池规模 | 只报规模（题面难度锚点），不携带引擎内部状态；`<none>` 不计入 |
 | notes（逐候选负面证据） | **引擎** | pilot 从自建账本生成；run 用 `outcome-memory` | 引擎从共享账本生成（面不组装） |
 | aria 名称对齐 | **引擎** | `ariaInteractiveLines`（引擎） | 引擎 |
 | goal / instruction（意图） | **驾驶面** | pilot `drivingGoal`（含步史）、run `instruction`、session `goal` | 面只传意图；**步史移出 goal**（改独立段/注记，防回声） |

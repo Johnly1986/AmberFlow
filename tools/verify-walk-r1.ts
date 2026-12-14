@@ -32,7 +32,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { parseHint, hintShapeProblem } from "../src/engine/hint.ts";
-import { describeParsedHint, illegalHintShape } from "../src/engine/hint-shape.ts";
+import { describeParsedHint, illegalHintShape, splitIllegalCommandTargets } from "../src/engine/hint-shape.ts";
+import { hintMissNote } from "../src/engine/decision-pick-unified.ts";
 import { actMissDiagnostics, actMissDiscrimination } from "../src/engine/executor-pure.ts";
 import { landedPathShapeChanged } from "../src/app/session-runtime-contract.ts";
 
@@ -532,6 +533,28 @@ function assertHintShape(): void {
     check(!missReason(hint).includes("形状非法"),
       `A3+ 合法形状 \`${hint}\` 落空不得归因形状非法（拿到 ${JSON.stringify(missReason(hint).slice(0, 80))}）`);
   }
+
+  // ---- A3++ 另外两个面也要出声（命令空间 / rules-only），且与"不存在"的判别互斥 ----
+  const cmdSpace = [
+    { id: "c1", op: "click", target: "#outer input" },
+    { id: "c2", op: "click", target: "#nope" },
+    { id: "c3", op: "click", target: "Search" },
+  ];
+  const split = splitIllegalCommandTargets(cmdSpace, ["c1", "c2", "c3"]);
+  check(split.notes.length === 1 && split.notes[0]!.includes("形状非法") && split.notes[0]!.includes("解析为 id"),
+    `A3++ 命令空间：非法 target 逐条点名形状非法 + 解析结果（拿到 ${JSON.stringify(split.notes)}）`);
+  check(split.notes[0]!.includes('"c1"'),
+    `A3++ 命令空间：诊断点名是哪条命令（拿到 ${JSON.stringify(split.notes[0]!.slice(0, 60))}）`);
+  check(JSON.stringify(split.legal) === JSON.stringify(["c2", "c3"]),
+    `A3++ 命令空间：合法 target 留给"页面上不存在词面匹配"判别（拿到 ${JSON.stringify(split.legal)}）`);
+
+  // rules-only 面：同一句尾注，非法形状时前置形状诊断；合法形状不额外说话。
+  const illegalNote = hintMissNote("#outer input");
+  check(illegalNote.includes("形状非法") && illegalNote.includes("解析为 id"),
+    `A3++ rules-only：非法 target_hint 必须前置形状诊断（拿到 ${JSON.stringify(illegalNote.slice(0, 90))}）`);
+  const legalNote = hintMissNote("#nope");
+  check(!legalNote.includes("形状非法") && legalNote.includes("6 形状闭集"),
+    `A3++ rules-only：合法 target_hint 落空不得归因形状非法（拿到 ${JSON.stringify(legalNote.slice(0, 90))}）`);
 }
 
 /* ------------------------------------------------------------------ A5 纯函数九例 */
