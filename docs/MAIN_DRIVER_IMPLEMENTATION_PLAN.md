@@ -406,3 +406,417 @@ P0 真相修复 ──┬─> P1 命名与回环 ──> P2 F2b 复测 ──┬
 **先把「导出 → 重放」这条链修成真的，再把失败命名成四义，再用真站数据决定要不要继续扩张；
 护栏只加在步边界与终点，危险动作仍默认拒绝。** 引擎契约在 P0–P4 不动——这是本计划最大的一处克制，
 也是它能在两周内看到第一个红/绿信号的原因。
+
+---
+
+## 15. L1（走查成本削减）：drive 为主 / 副驾为辅
+
+> 状态：**计划稿（只计划、不实施、不改源码）**。输入：`docs/DRIVE_ADOPTION_REVIEW.md`（根因分类 /
+> 方案对比 / P0 落地清单 / 反证——本章**不重复它的论证**，只在其之上做增量与量化）。
+> **前置依赖**：`DRIVE_ADOPTION_REVIEW.md` §4.1 的 P0（桥面达成态 `finish` 出口 = `next:` 分流 +
+> `unblock_actions` 行 + 本段动作行 + `drive_terminal` 可执行文案）已由另一条线并行实施（下称 **L0**）。
+> 本章**不改 L0 的桥面达成态渲染**，只在其后挂增量，并把新实现放进**新文件**以避开写面重叠。
+>
+> **命名告警**：本文 D11 / §0 里的「L1」指**监督档**（`supervision` = `rescue`）；本章的「L1」指
+> **实施计划层级**（L0 = 桥面达成态出口，L1 = 本章）。两者同名不同义，本章一律写「L1（成本削减）」。
+
+### 15.0 度量模型（本章所有收益数字的唯一出处）
+
+**实测三点**（本轮从 transcript 的 usage 字段抽出，含 `cacheReadTokens`）：
+
+| | 步数 N | 总 token | 输出 token | 每步上下文（首→末） | 墙钟 |
+|---|---|---|---|---|---|
+| run1 纯手工 | 105 | 7.19M | 44.3k (0.6%) | 31k → 109k | 13.2 min |
+| run2 drive 为主 | 11 | 0.31M | 3.6k (1.2%) | 24k → 31k | ~1 min |
+| run3 混合（**基线**） | 182 | 17.56M | 65.6k (0.4%) | 41k → 156k | 26.5 min |
+
+**模型**：输出只占 0.4%，所以总 token ≈ Σᵢ ctxᵢ，而 ctxᵢ = c₀ + Σ_{j<i} s_j（c₀ = 首步上下文，
+s_j = 第 j 次调用写进上下文的体积）。N 次调用、总量 S = Σ s_j 时：
+
+```
+tokens ≈ N·c₀ + (N/2)·S        （等价写法：N·c₀ + Σ_j s_j·(N−j)）
+```
+
+**三点校验**（c₀ = 首步上下文，S = 末步 − 首步）——模型在三个样本上都在 ±2.5% 内：
+
+| run | N | c₀ | S | 模型 | 实测 | 偏差 |
+|---|---|---|---|---|---|---|
+| run1 | 105 | 31k | 78k | 3.26M + 4.10M = **7.35M** | 7.19M | +2.3% |
+| run2 | 11 | 24k | 7k | 0.264M + 0.039M = **0.30M** | 0.31M | −2.4% |
+| run3 | 182 | 41k | 115k | 7.46M + 10.47M = **17.93M** | 17.56M | +2.1% |
+
+run3 的分段实测（前半 91 步均值 62k、后半 91 步均值 130k → 5.64M + 11.83M = 17.47M）与上式同量级。
+
+**单次调用体积表（估算；校准口径 = 让 run3 的 182 次调用聚合后重现 S = 115k）**：
+
+| 调用 | 估算增量 | 依据 |
+|---|---|---|
+| `snapshot` | 0.1k | 回执只有 url + 3 个文件路径 |
+| `read_image` | 1.5k | 图像本身 |
+| `read` | 0.4k | 单值 / 短文本 |
+| `bash`（cat 池 / 快照 JSON） | 1.2k | 池 JSON 片段 |
+| `observe` | 1.0k | ≤20 行 + hint |
+| `explore` | 0.6k | ≤12 行 × ≤2 hint（`SESSION_EVIDENCE_CAP_TABLE.explore`） |
+| `act` | 0.3k | 单行动作回执 |
+| `extract` | 1.2k | ≤20 行 JSON |
+| `drive`（现状） | 0.3k | 6–8 行文本 |
+| `drive`（L1 收据自足后） | 0.6k | + 已投影事实块 + 本次调用动作行 |
+| `drive_command` | 0.4k | |
+
+聚合校验：27×0.1 + 14×1.5 + 35×0.4 + 40×1.2 + 66×0.5 = 118.7k vs 实测 S = 115k（+3%）。
+
+**两条结论（决定后面所有取舍）**：
+
+1. **N 是主杠杆，但不是唯一杠杆**：基底项 `N·c₀` 只能靠减步数压；累积项 `(N/2)·S` 同时被 N 和 S 压，
+   在 run3 里占 58%（10.47M / 17.93M）。所以"少走几步"和"每次调用别把大块东西写进上下文"都要做。
+2. **c₀ 是硬底，且不在 AmberFlow 控制内**：c₀ = 41k（run3 首步）。其中约 **10k token 是本桥 9 个工具的
+   schema**（`integrations/dsh-bridge/src/index.ts` 的 `defineTool` 块合计 ≈ 37k 字符 ≈ 10.3k token；
+   `amberflow_session` 一个就 ≈ 12k 字符 ≈ 3.3k token），其余是宿主 system prompt + 任务书。
+   → **任何收据改动都碰不到 `N·c₀`**；这条只能由"更少步数"或"更小的工具 schema"压。
+
+### 15.1 目标形态（先写死"drive 为主长什么样"）
+
+本任务量级（导航 2 段 + 筛选 1–3 段 + 5 家 × 详情/评论 2 段）= **13–15 个子目标**，外加列表取数与收尾。
+drive 为主的调用形状：
+
+```
+open{headful}                                  1
+drive{goal:"开应用菜单并切到 Maps", expect_arrival:"/maps"}   1   ← 引擎 2 步 / 3 次询问（run2 实测）
+drive_command{cmd:"finish", signal}                            1   ← 只在要验收该子目标时
+drive{goal:"打开价格筛选并把上限设为 $$"}                        1
+drive_command{cmd:"resume", value}                             1   ← 滑杆缺值（见 15.3 B3）
+5 × ( drive{详情/评论} + explore{核对} + extract{取数} + finish ) 20
+extract{列表字段} + 必要时重抽                                   2
+drive_command{cmd:"continue"|"redirect"}                       2
+close                                                         1
+                                                    合计 ≈ 30–40 次 agent 调用
+```
+
+**目标线与硬底**（同一任务、同一站点、同一地区重跑；数字由 15.0 的模型算出，不是拍脑袋）：
+
+| 场景 | N′ | S′ | tokens′ = N′·41k + (N′/2)·S′ | 相对 run3 | 墙钟估算 |
+|---|---|---|---|---|---|
+| 基线 run3 | 182 | 115k | 17.93M（实测 17.56M） | 1.0x | 26.5 min |
+| **R0**（收据自足 + 粒度 + 段链 + 两条文案） | 60 | 45k | 2.46M + 1.35M = **3.81M** | **4.6x** | ~10 min |
+| **R0+R1**（+ 常量 / attr 诊断 / 到站描述） | 48 | 34k | 1.97M + 0.82M = **2.79M** | **6.3x** | ~8.5 min |
+| **全 L1**（+ 页面状态摘要） | 40 | 25k | 1.64M + 0.50M = **2.14M** | **8.2x** | ~7.5 min |
+| 乐观（无重试） | 30 | 19k | 1.23M + 0.29M = **1.52M** | **11.6x** | ~6 min |
+| **硬底**（只剩基底项） | 40 | 0 | **1.64M** | — | — |
+
+墙钟估算：`t_step ≈ 6–8 s`（run3 = 8.7 s/步 @41–156k 上下文；run2 = 5.5 s/步 @24–31k）+ 引擎
+14 段 × ~12 s（2–3 步 + 1–2 次询问）≈ 2.8 min。
+
+**与任务书口径的差异（必须写明，否则会承诺一个达不到的数）**：任务书按"同形状 ≈ 二次"给出
+182→60 ≈ 9.2x（1.91M）、182→40 ≈ 20.7x（0.85M）。本模型给出 **4.6x / 8.2x**。差额来自基底项：
+二次口径隐含 **c₀ 随 N 同比例缩小**（N′=60 时隐含 c₀ ≈ 13k），而实测 c₀ = 41k 是**固定**的
+（宿主 system prompt + 本桥 9 个工具 schema ≈ 10k + 任务书），**不随步数缩小**。
+**结论：40 步的 0.85M 在任何收据改动下都不可达（光基底项就 1.64M）；可达上限由 `N′·c₀` 决定。**
+若真要冲 20x，杠杆在 c₀（工具 schema / 宿主 prompt），不在引擎——见 15.9 反证 4。
+
+### 15.2 四条工作流
+
+#### W1 收据自足（token 上限的决定项）
+
+**问题**：交接后 Agent 必须先观察才知道"引擎做了什么 / 页面现在怎样"。run3 的观察成本 =
+27 snapshot + 14 read_image + 35 read + 40 bash = **116/182 步（64%）**。
+
+**关键事实（读源码得出，比评审 §7-3 更宽）**：桥面 `driveHandoff` **已经投影**但 `renderSessionResult`
+**从不渲染**的键有：`low_confidence_kind`、`observation{pool_size,forbidden,empty_labels}`、
+`model_abstain{pool_size,asks}`、`top_k[≤5{ref,label,score}]`、`abstain_reason`、`precondition_named`、
+`weak_picks`、`evidence_refs{screenshot,dom,pool_snapshot,observe}`、`final_signal`、`signal_source`、
+`stop_reason`、`route_kind`、`wall`、`from_url`，以及 **`events`（本次调用内引擎执行的动作行：
+`type/step/op/target/ok/changed/url/conf`）**。
+
+**L0 已落地的范围（工作树里已可见，本章不重复）**：`next:` 按「疑似达成」分流、`unblock_actions:` 行
+（`finish` 给可照抄的 `signal` 占位）、`actions:` 行（`ACTIONS_DISPLAY = 6`，取自 `value.events` 的
+`type:"drive"` 行）、`drive_terminal` 的「先 close 再 open 同 URL」文案。
+**关键边界**：这四样**只在「疑似达成」档**（`abstain_reason ∈ {no-valid-target, arrival-suspected}`
+且 `unblock_actions` 含 `finish`）出现——非该档的交接回执**没有** `actions:` 行。
+
+**L1-W1a（零契约变更，P0）** 因此是两件互补的事：
+① 把上面 14 个已投影键渲染成有界文本块（每块 ≤200 字符、单回执总增量 ≤~0.3k token）；
+② 把 `actions:` 行**扩展到所有交接回执**（不只疑似达成档）——"引擎做了什么"在**每一次**交接都需要，
+不是只在到站档需要。附带把 `picked_by` 补进桥的 `driveEvents` 投影（该事实已在引擎→桥边界上，
+桥只是没留）——它回答"这步是零模型规则档还是模型票"。
+
+**L1-W1a（零契约变更，P0）**：把上述已投影事实渲染成有界文本块（每块 ≤200 字符、单回执总增量
+≤~0.3k token），并把本次调用的引擎动作渲染成 `actions:` 行。附带把 `picked_by` 补进桥的
+`driveEvents` 投影（该事实已在引擎→桥边界上，桥只是没留）——它回答"这步是零模型规则档还是模型票"。
+
+**L1-W1b（契约变更，单独门，P2）**：**页面状态摘要**。交接时引擎已落盘四件套
+（`handoff-<tag>-<step>-h<N>.{png,dom.html,pool.json,observe.json}`），但 Agent 要读它们只能
+`bash`/`read_image`（= 40 + 14 次调用的来源）。在 **drive 响应**（不是 handoff 块）上增一个
+有界 `page_digest`（title + ≤N 行可见文本 + 计数），复用既有只读取文与 `windowAudit`。
+**这是唯一能替代 snapshot+read_image+bash 三连的杠杆**，代价是五处契约同步（见 15.5）。
+
+**L1-W1c（零契约变更，P0，与 W1a 同批）**：交接回执在"需要看页面"时点名 **`explore`**（一次只读
+测量、零模型票、≈0.6k token）而不是 `snapshot`+`read_image`+`bash`（三次、≈2.8k token）。
+工具描述里已有这句（"Page structure unknown? `explore` first"），但**交接回执里没有**——
+而交接正是最需要它的那一刻。
+
+**预期收益**（在"全 L1"目标形态上做减法：把 W1 拿掉）：
+
+- 每次交接 +1.5 次观察调用（实测模式：observe/snapshot → read_image/bash → act）→ 14 次交接 =
+  **+21 步、+21k S**。
+- tokens′ = 61·41k + 30.5·46k = **3.90M** vs 全 L1 的 2.14M → **W1 值 1.8x**。
+- 代价：W1a 让每次 drive 回执 +0.3k token × 14 次 ≈ 4k S；W1b 再 +0.3k × 14 ≈ 4k。
+  **收支**：花 ≈4–8k S（收据变大），省 21 步（≈0.86M 基底项）+ 21k S → **净省 ≈0.9M**。
+- 上界判断：**这是唯一能压观察成本的杠杆**——若 W1 做完步数不降，瓶颈就不在收据（见 15.9 反证 1）。
+
+#### W2 目标粒度约定（粗粒度 goal）
+
+**实测**：同一子目标「应用菜单 → Maps」——引擎合成一段 **2 步 / 3 次询问**成功；拆成两段时引擎
+拿到的是**关闭态**、Agent 手动同样失败，代价 **17 步**。
+
+**L1-W2（零引擎改动，P0）**：交接/拒绝回执给一条粒度提示（≤200 字符，只在"本段 0 步弃权"或
+"目标不可动作"时出现）：把「开面板 + 点 X」合成一段；拆两段时引擎拿到的是关闭态。
+`docs/AGENT_INTERFACE.md` 增「goal 粒度」小节（含 2 步 vs 17 步的实测对照）。
+
+**预期收益**：**按事故计**。1 次拆段失败 = +17 步 / +10k S → 57·41k + 28.5·35k = 3.34M → **1.56x**；
+2 次 → 74 步 / 45k → 3.03M + 1.67M = 4.70M → **2.2x**；0 次 → 1.0x（**条件性收益**，见反证 2）。
+
+#### W3 段配额（`MAX_SEGMENTS = 4`）
+
+**读源码得到的修正（与任务书/评审的判断不同）**：`MAX_SEGMENTS=4` **不是**"长任务结构上不可能
+drive 为主"的硬墙——`drive_command{cmd:"redirect", goal}` 在**未决交接**上会
+`redirectReset()` 并直接回驾驶轮：**不占段、预算不清零、同一 page、同一证据目录**
+（`pilot-commands.ts` 的 `case "redirect"`；`docs/AGENT_INTERFACE.md:1051` 已有文档）。
+`finish` 之后才必须换段（`finish` → `rt.finished` → `terminal` → `redirect`/`resume` 被 `drive_terminal` 拒）。
+
+**代价与陷阱（必须写进文档/回执）**：
+① `redirect` 清步史/禁选/账本（按设计：换子目标就是换语境），所以**每子目标一段 + finish** 的
+"可验收"形态与 `redirect` 链的"省段"形态是**二选一**；
+② 段级完成声明（`opts.finalSignal` / `expectArrival`）**跨 `redirect` 继续生效**会制造假裁决：给
+子目标 A 声明信号后 `redirect` 到子目标 B，`finish` 仍按 A 的预声明裁决 B 的页面，可能报
+`final_signal_held`；`expect_arrival` 命中则零模型立即停并反复报 `arrival-suspected`。
+→ **已修**：`redirectReset()` 作废段级 `final_signal` / `expect_arrival`，会话面
+（`session-driver` 的段级副本）同步清空；续做须重新声明，否则裸 `finish{}` = `config_error`
+（`finish needs a signal`）。`redirect{url}` 导航失败（`nav_failed` + `stay`）不作废——语境没换。
+③ **修完留下的缺口**：engine 面 redirect 之后**没有重新声明通道**——`finish{signal}` 是
+`agent_declared`、不开 attest consult，`resume` / `continue` 不带声明参数。于是对一次性 pilot /
+CLI，**一次成功 redirect = 本 run 余生没有段级完成判据**（只能 abort 或起新 run）；会话面靠
+`drive`（新段）重新声明，而新段要花段配额——这正好抵消 `redirect` "不占段" 的收益。
+→ 候选解（W3d）：给 `redirect` 加 `final_signal` / `expect_arrival` 参数。
+
+**三条方案与取舍**：
+
+| 方案 | 做法 | 要同步的 lane / 生成物 | 判定 |
+|---|---|---|---|
+| **W3a** | 不改配额；回执给两条可照抄行：① 未决交接 + 目标已变 → `drive_command{cmd:"redirect",goal:"<下一个子目标>"}`（不占段、预算不清零、**段级完成声明作废，续做须重新声明**）；② `drive_terminal` → 先 `drive_close` 再 `open` 同 URL（部署并发上限可低至 2） | `bridge:test`（新行 + 无交接逐字节不变）；无引擎/生成物 | **P0（推荐先做）** |
+| **W3b** | 提高常量 `MAX_SEGMENTS` 4 → 16（仍是常量、仍不由调用方调——保留该常量自述的语义） | `tools/verify-session-drive.ts` 的 `scenarioSegmentCap`（4 处断言：reason 含 `4` / 含 `MAX_SEGMENTS` / 含 `new session`、`driveStatus.segment === 4`、`pilot-end-s4.json`）；无契约/生成物 | **P1（与 W3a 并存）** |
+| W3c | 会话级声明 `max_segments`（`open` 一次） | 新请求字段 = `src/support/session-contract.ts` + `session-contract-gen` + 生成物 + 桥参数 + 描述 + `driveStartProblem`/`open` 校验（**五处同步**），且与"段数是引擎生命周期事实，不由调用方调"的常量自述冲突 | **不做** |
+| W3d | 给 `drive_command{cmd:"redirect"}` 加 `final_signal` / `expect_arrival` 参数（换语境与重新声明同一次调用完成，不花段配额） | `driveCommandLine` 白名单 + 请求契约 + 生成物 + 桥参数 + 描述（**五处同步**）+ `verify:session-drive` 新场景 | **P1（补缺口③；本批不做）** |
+
+**预期收益**（拿掉 W3 = 坚持"每子目标一段 + finish"、又只有 4 段 → 13–15 段需 3 次额外会话）：
+每次额外会话 ≈ `drive_close` + `open` + 重新定位（explore/drive）= 4 次调用 / 2.5k S，且**账本与步史清零**
+（会重踩死目标）、证据链断。3 次 → +12 步 / +7.5k S → 52·41k + 26·32.5k = **2.98M** → **1.39x**。
+若同时用 W3a 的 `redirect` 链（不 finish），这项成本 ≈ 0——**W3a 是零成本的那一半**。
+
+#### W4 导航型子目标声明 `expect_arrival`
+
+**机制已活**：生产者唯一 = `pilot-runtime.selectTool` 的
+`this.expectArrival !== null && expectArrivalHit(b.urlNow, this.expectArrival)`（抽池后、任何选点之前，
+**零模型调用**，命中即 `arrivalSuspected=true` + `stopCode="low_confidence"`）；
+`pilot-route.expectArrivalHit` 只比 host+path 的**分段包含**（`/maps` 不命中 `/maps-help`）；
+`expectArrivalProblem` 在开浏览器前拒 query/fragment 与无路径声明。三轮实测 **0 次声明**
+（`$AMBERFLOW_HOME/pilot/**` 中 `expect_arrival` 字符串 0 命中）——是"从未被喂过"，不是"该产生而没产生"。
+
+**L1-W4（零引擎改动，P0 回执面 / P1 参数描述面）**：
+- 回执面：交接带 `abstain_reason:"arrival-suspected"` 时给一行可照抄的
+  「到站 ≠ 完成：声明 signal 后 `drive_command{cmd:"finish",signal:{…}}`」（完成只认信号）。
+- 参数描述面：`expect_arrival` 的桥描述补"导航型子目标就声明它"。**这条是桥工具描述改动**，
+  真实成本见 15.10 差异 3（warn-only，不是评审说的 D7 全套）。
+
+**预期收益**：2–3 个导航型子目标 × (省 1–2 次观察 + 省 1–2 个引擎步) → +4 步 / +3k S →
+44·41k + 22·28k = **2.42M** → **1.13x**。**但它是条件性的**：到站交接的 `unblock_actions:[finish]`
+今天在文本面不可见，所以 **W4 的收益依赖 W1a/L0 先落地**（W4 ⊗ W1）。
+
+### 15.3 三个硬阻塞
+
+| # | 现象 | 读源码得到的定性 | 方案 | 预期收益 |
+|---|---|---|---|---|
+| **B1** | headless 下 Maps 返回 limited view（无 Reviews 标签/评论数），run3 撞上后**重开会话**才采到评论 | `headful` 是**会话 spawn 期**参数（桥 `openSession` → `--headful`，引擎 `startHeadfulDisplay` 自动 Xvfb），**会话中途不可切**；`open` 回执**不带 headful 事实**，且 `advisory`（`DRIVE_NEXT`）**只在 `open` 无 goal 时出现** | **P0**：把无 headful 的提醒并进 `DRIVE_NEXT` advisory（零新键；措辞禁站点专名，prompt-hit `bridge_desc` 会 warn）；`docs/AGENT_INTERFACE.md` 写明"已知站点对无头降级时，open 就要 `headful:true`；`open{goal}` 路径没有 advisory，要 headful 就别用 `open{goal}`"。**P1（可选）**：`open` 结果增 `headful` 事实键（桥本地）——代价 = `bridge:test` 新断言 + 成功响应形状变化 | 1 次重开 = +4 步 / +2.5k S → 2.41M → **1.13x**；更重要的是**任务正确性**（run3 是重开后才采到评论） |
+| **B2** | `extract` 在懒渲染列表返回 15 行全 `{"text":""}` 却报 `settled=true`，Agent 被迫 `bash` 扒池 | `rowsSettledDual` 的双指标门只要求**行数与空行数连续两轮相等** → 全空行稳定 = `settled:true` **可达且语义正确**（"稳定"≠"已水合"）。桥面 `lazy-render` 行在「`settled` 为 false **或** `blank_rows>0`」时出现，文案**固定**说 "rows may still be hydrating; re-extract or read `settled`"——在 `settled=true` 时**自相矛盾且不给行动** | **P0（零键变更）**：改写该行，分两档：① `settled=false` → 仍在变，重抽或等；② `settled=true && blank_rows>0` → "行稳定但字段全空：字段选择器在行内没命中任何东西（先用 `read{what:"count",selector:"<字段 css>"}` 判），或列表是虚拟滚动（先 `act{scroll}` 再重抽）" | 把 N 次 `bash` 扒池换成 1 次 `read{count}` 或 1 次重抽。假设 40 次 bash 里有 6 次属此类 → −6 步 / −7.2k S、+2 次重抽 → 36·41k + 18·20.2k = **1.84M** → **1.16x** |
+| **B3** | 价格滑块 20 步（`input[max=11]` 不在 6 形状闭集，靠 `row-index:2` 才拖上） | **三层原因，前两层都不是"闭集"问题**：① `input[max=11]` 解析为**合法形状** `attrEq(tag=input, attr=max, value=11)`，`illegalHintShape` / `hintShapeProblem` **都不报**（属性名不在池字段模型 ≠ 形状非法），落空回执只说"池中不存在精确命中"——**缺的诊断档是"属性名不在池字段模型"**；② **drive 面没有 `set_range`**：`resolveParam` 的 op 闭集只有 click/check/fill/select，`elemFamily` 把 `input[type=range]` 归 `fill`（→ 缺值即 `needs_value` 交接）、`div[role=slider]` 归 `click`（点不动）；③ 自绘 slider 在 drive 段里**结构上做不了** | **P0（走 drive 路径，零改动）**：滑块段按 W2 合成一段 goal，引擎给 `needs_value` → `drive_command{cmd:"resume",value}`（或预声明 `slots` 用控件 name/id 精确别名）。**这要求 L0/W1a 先把 `unblock_actions` 的 `<键名>` 占位渲染出来**。**P1（诊断补档）**：新增纯函数模块判"属性名不在池字段模型"，把一句话**追加到 act 失败响应的既有 `reason`**（不新增键） | drive 路径下 20 步 → 2 次调用（drive + resume），**这 20 步的节省记在 W1+W2 账上**；诊断补档只在**回退到手工**时值 ~5–8 步。**若站点是自绘 `div[role=slider]`，drive 做不了，本项无解**（见 15.8） |
+
+### 15.4 文件级落地清单
+
+> 纪律：**新实现进新文件**；行数棘轮（`tools/maintain/baseline.json` + `tools/maintain/size.ts`）——
+> 新文件 ≤800 行、新函数 ≤150 行；**存量只减不增**。实测余量：`executor.ts` 2811/钉 2813（+2）、
+> `session-runtime.ts` 982/钉 984（+2）、`pilot-runtime.ts` 788（不在基线，按 800 计，+12）、
+> `executor-phases-c.ts` 800/800（**零余量**）、`executor-pure.ts` 938/钉 938（**零**）、
+> `pool-js.ts` 907/钉 907（**零**）、`extraction.ts` 1072/钉 1072（**零**）。
+> **size 组只扫 `src/**`**——桥面两个大文件（`index.ts` 1849 / `session.ts` 3032）不在棘轮内，
+> 但新桥文件仍按 ≤800 行自律。
+
+**R0（零引擎改动、零契约变更）**
+
+| 文件 | 动作 | 备注 |
+|---|---|---|
+| `integrations/dsh-bridge/src/session-receipt.ts` | **新增**（纯函数：已投影事实块 / 本次调用动作行 / 粒度提示 / redirect 链提示 / 到站提示 / explore 提示） | 新文件；**与 L0 的写面隔离**；纯文本拼接、零 import 仓库 `src` |
+| `integrations/dsh-bridge/src/index.ts` | 改：`renderSessionResult` 的 `drive*` 分支**调用**新模块（一行接线）；`extract` 分支的 `lazy-render` 文案分两档（B2） | **只增不改 L0 的行**；**非疑似达成档**的 `next:` 行必须逐字节保留（含 `drive_command{cmd:"resume"` 与 `act is one step, not a continuation`，≤200 字符）；疑似达成档的 `next:` 由 L0 定义，本章不改 |
+| `integrations/dsh-bridge/src/session.ts` | 改：`driveEvents` 增透 `picked_by`（事实已在边界上）；`DRIVE_NEXT` advisory 追加无 headful 提醒（B1） | 不新增响应键；advisory 仍 `startsWith('next:')` 且含 `drive`/`read`/`extract`（既有断言） |
+| `integrations/dsh-bridge/test/passthrough.test.ts` | 改：新增断言（14 个已投影键进文本 / `actions:` 行在**所有**交接档出现 / 无交接逐字节不变 / 不出现 `candidates`·`pool`·`slots` / `picked_by` 透传 / extract 两档文案） | 既有全部 `test(` 不得退化（当前 68 条，含 L0 新增的 4 条） |
+| `docs/AGENT_INTERFACE.md` | 改：交接回执文本面键清单；「达成 → finish / 未达成 → resume / 换子目标 → redirect」决策树；goal 粒度小节；段/子目标/预算三条边界 + **redirect 作废段级 `expect_arrival`/`final_signal`、续做须重新声明**的说明；headful 前置条件 | **不得删** `RESCUE_RESULT_SHAPE_TEXT` / `RESCUE_SHADOW_SWITCH_TEXT` 两句逐字（prompt-hit doc 组） |
+
+**R1（小引擎改动 / 无契约变更）**
+
+| 文件 | 动作 | 备注 |
+|---|---|---|
+| `src/app/session-driver.ts`（654 行，+146 余量） | 改：`MAX_SEGMENTS` 4 → 16 + reason 文案（W3b） | 仍是常量；reason 保留 `MAX_SEGMENTS` 与 `new session` 字样 |
+| `tools/verify-session-drive.ts` | 改：`scenarioSegmentCap` 的 5 处断言（reason 含 `4` / 含 `MAX_SEGMENTS` / 含 `new session`、`driveStatus.segment === 4`、`pilot-end-s4.json`） | 场景语义不变（"用满后仍 `drive_terminal`、段号不再增长"） |
+| `src/engine/hint-attr-model.ts` | **新增**（纯函数：`attrOutsidePoolModel(hint)`，复用 `parseHint` + `MATCHABLE_POOL_ATTRS` 单源，≤150 行） | B3 诊断补档的判定体；零池、零页面往返 |
+| `src/app/session-runtime-evidence.ts`（743 行，+57 余量） | 改：act 失败响应把上一条的一句话**追加到既有 `reason`**（不新增键） | 失败面键集不变；reason 文本变化 → 见 15.5 |
+| `integrations/dsh-bridge/src/index.ts` | 改：`expect_arrival` 参数描述补一句（W4 参数面） | prompt-hit `bridge_desc` = **warn-only**；≤800 字符；**禁站点专名**；description 条数基线 105（新增/删除要重审） |
+
+**R2（契约变更，单独门）**
+
+| 文件 | 动作 | 备注 |
+|---|---|---|
+| `src/app/pilot-page-digest.ts` | **新增**（纯读：title + ≤N 行可见文本 + 计数；复用既有只读取文与 `windowAudit`；函数 ≤150 行） | **只放可见文本与计数，不放候选行/池/hint**（`verify-session-drive` 的 "candidate rows must not leave the pilot face" 断言必须继续绿） |
+| `src/app/session-driver.ts` | 改：`step()` / `statusBody()` 增 `page_digest`（**drive 响应键，不是 handoff 键**） | 不动 handoff 顶层键集（红线） |
+| `src/support/session-contract.ts` | 改：`SESSION_EVIDENCE_CAP_TABLE` 增 `page_digest` 块（字段 + 字符界） | 单源表；改完必须重生成 |
+| `tools/session-contract-gen.ts` + `integrations/dsh-bridge/src/session-contract.generated.ts` | 改 / 重生成（`npm run session-contract:gen`） | 生成物禁止手改；`bridge:drift` 会抓漂移 |
+| `integrations/dsh-bridge/src/session.ts` + `index.ts` | 改：`driveResult` 增 `page_digest` 有界投影；渲染一行 | 桥不补键、引擎不给 ⇒ 整键不出现 |
+| `tools/verify-session-drive.ts` | 改：新场景（出现/不出现双向 + 字符界 + 不含候选行） | |
+| `docs/AGENT_INTERFACE.md` | 改：drive 响应键表 | |
+
+**度量面（不进 `npm run check`）**：`/tmp/drive-metrics.py` 建议升格为 `tools/drive-adoption-stats.ts`
+（**新增、非门禁**），并修一个口径缺口：它今天的 `MANUAL_OPS` 不含 `bash`/`read_image`，
+所以它报的"手驾占比"**系统性低估**（run3 的 116 次观察调用里有 54 次不被计入）。
+**注意依赖**：tokens/任务 与 agent 步数/任务 只能从**宿主 transcript** 读到（`$DSH_HOME/sessions/**`），
+AmberFlow 自身产物（`actions.jsonl` / `pilot-trace.jsonl`）只能给动作数与交接分布——
+**北极星指标有外部依赖，不要假装能自测**。
+
+### 15.5 契约同步清单（每条会红哪些 lane / golden / 生成物）
+
+| 工作项 | 必红（要同步改） | 应绿（回归验证） | 生成物 |
+|---|---|---|---|
+| **L1-W1a**（渲染已投影事实 + 动作行 + `picked_by`） | `npm run bridge:test`（drive 文本面 / events 投影断言）；`npm run bridge:typecheck` | `verify:session-drive`、`verify:pilot`、`verify:run-view-parity`（不改引擎/契约） | **无**（不动 `src/support/session-contract.ts`） |
+| **L1-W1c**（explore 提示行） | `bridge:test` | 同上 | 无 |
+| **L1-W2**（粒度提示行） | `bridge:test` | 同上 | 无 |
+| **L1-W3a**（redirect / drive_terminal 提示行） | `bridge:test` | `verify:session-drive` 的段语义场景（不改） | 无 |
+| **L1-W3b**（`MAX_SEGMENTS` 4→16） | `verify:session-drive` 的 `scenarioSegmentCap`（5 处断言）；`npm run check` 的 `maintain:check`（`session-driver.ts` 不在 baseline、按 800 计——654 → 656 仍有余量） | `verify:pilot`、`verify:pilot-loop` | 无 |
+| **L1-W4**（回执行 + 参数描述） | `bridge:test`；`prompt-hit` 的 `bridge_desc` 组（**warn-only，不阻断**：长度 ≤800/条、条数基线 105、禁站点专名、禁模糊措辞） | `verify:pilot` 的 `scenarioExpectArrival`（机制不变） | 无 |
+| **L1-B1**（advisory 追加） | `bridge:test`（advisory 断言：`startsWith('next:')` / 含 `drive` / 含 `read`+`extract`） | — | 无 |
+| **L1-B2**（extract 两档文案） | `bridge:test`（extract 文本面） | `verify:ctx-validate`、`verify:offline`（抽取面不变） | 无 |
+| **L1-B3**（attr 不在池字段模型 → 追加 reason） | `verify:act-failure-evidence`（若断言 reason 全文）、`bridge:test`（act 失败面）、可能 `verify:rehydrate-rescan` / `verify:poolless-actions`（落空文案） | `verify:offline`、`verify:runtime:offline` | 无（**不新增键**） |
+| **L1-W1b**（`page_digest` 响应键） | `npm run session-contract:check`（→ `session-contract:gen --write` 重生成）、`bridge:drift`、`verify:session-drive`（新场景）、`bridge:test`、`maintain:check`（新文件 ≤800 / 新函数 ≤150）、`docs/AGENT_INTERFACE.md` | `verify:pilot`、`verify:pilot-loop`、`verify:run-view-parity` | **`integrations/dsh-bridge/src/session-contract.generated.ts`（重生成）** |
+| 全部 | `npm run check`（precheck / run-args / session-contract / typecheck / config:example / schema / prompt-hit / site-knowledge / secret-scan / examples / bridge:drift / bridge:test / row-anchor / laya-truncation / verify:element-views / explore-readonly / maintain / split / test:validate / decision-run-parity） | `verify:lanes`（28 条，见 15.10 差异 5） | — |
+
+**注释纪律提醒**（`tools/maintain/comments.ts` + `AGENTS.md`）：新代码注释**不得**出现日期戳、批次编号
+（`L1` / `R0` / `C1` 这类——本章的编号只活在本文档与 `CHANGELOG.md`）、行号锚点、变更叙事；
+失效引用（指向不存在的文件/lane）同样红。
+
+### 15.6 验收指标与基线
+
+**北极星**：**agent 步数/任务** 与 **tokens/任务**（数据源 = 宿主 transcript；AmberFlow 侧只能给动作数/交接分布）。
+
+| 指标 | 基线（run3） | R0 门 | 全 L1 门 | 说明 |
+|---|---|---|---|---|
+| agent 步数/任务 | **182** | ≤60 | ≤40（stretch 30） | 同一任务、同一站点、同一地区重跑 |
+| tokens/任务 | **17.56M** | ≤3.9M | ≤2.2M（stretch 1.6M） | 含 cacheRead；硬底 = N′·41k |
+| 墙钟/任务 | **26.5 min** | ≤11 min | ≤8 min | |
+| 观察类调用（snapshot+read_image+read+bash） | **116**（27/14/35/40） | ≤45 | ≤20 | W1 的直接指标 |
+| 导航子目标步数 | **15–17**（手工） | ≤3 | ≤2 | 引擎实测 2 步/3 询问 |
+| 引擎动作占会话动作比 | **3/32** | ≥1/3 | ≥1/2（导航型） | `actions.jsonl` 中 engine-picked / 全部 |
+| `drive_command` 实调 / 交接数 | **0 / 11** | ≥1/4 | ≥1/2 | `finish` 与 `resume{value}` 都在内 |
+| `expect_arrival` / `final_signal` 声明 | **0 / 0** | ≥1 | ≥1（每个导航型子目标） | |
+| `open{goal}` 0 步弃权率 | **4/4** | ≤1/2 | ≤1/4 | 靠不给"等待/确认"类 goal |
+| 交接后 1 次调用内 `finish` 的比例 | **0/8** | ≥1/3 | ≥1/2 | L0 的主指标，L1 继承 |
+| 段数 / 会话数 | 撞 `MAX_SEGMENTS` + `session_limit` | ≤4 段或 ≥1 次 `redirect` 链 | 同 | W3 |
+| **反指标**：模型询问数/任务 | 11 | ≤25 | ≤25 | drive 为主**不应**把询问数放大 |
+| **反指标**：误点/破坏性动作 | 0 | 0 | 0 | 零容忍；出现即回退 |
+
+**A/B 口径**：同任务同站点两臂（现状 vs L1），各 ≥3 次；报中位 + 极差，不用单次点估计。
+`headful` 固定（否则 B1 会污染两臂）。
+
+### 15.7 顺序与 go/no-go 门
+
+| 批 | 内容 | 写面 | 门（全部满足才进下一批） | 失败回滚 |
+|---|---|---|---|---|
+| **R0** | L1-W1a + W1c + W2 + W3a + B1 + B2（**全部零引擎/零契约**） | 新桥文件 + `index.ts`/`session.ts` 的增量行 + `bridge:test` + `docs/AGENT_INTERFACE.md` | ① `bridge:test` 绿（既有全部 `test(` 不退化，当前 68 条含 L0 的 4 条）；② `npm run check` 绿；③ 无交接回执逐字节不变；④ **非疑似达成档**的 `next:` 行逐字节不变（≤200、含 `drive_command{cmd:"resume"` 与 `act is one step, not a continuation`）——疑似达成档由 L0 定义、本章不改；⑤ 重跑同任务：`drive_command` ≥1/交接 **且** 观察类调用 ≤45 **且** 步数 ≤60 | 删新桥文件 + 还原 3 处增量行 + 还原测试/文档；**无引擎/契约/生成物残留** |
+| **R1** | L1-W3b（常量）+ L1-B3（attr 诊断）+ L1-W4 参数描述 | `session-driver.ts`（+2 行）、`verify-session-drive.ts`、新 `hint-attr-model.ts`、`session-runtime-evidence.ts`、`index.ts` 描述 | ① `verify:session-drive` 段上限场景绿（语义不变、只是 4→16）；② `verify:act-failure-evidence` / `verify:rehydrate-rescan` / `verify:poolless-actions` 绿；③ 无 `input[max=…]` 场景的 reason 不变（只有 attr 不在池字段模型时才追加）；④ `prompt-hit` 无**新增** fail（bridge_desc 仍 warn-only）；⑤ 重跑：步数 ≤48、tokens ≤2.9M | 常量回 4（并还原 lane 断言）；删新模块 + 还原 reason 追加；描述回原文 |
+| **R2** | L1-W1b（`page_digest` 契约变更） | 新 `pilot-page-digest.ts` + `session-driver.ts` + `session-contract.ts` + 生成物 + 桥 + `verify-session-drive` + 文档 | ① `session-contract:check` / `bridge:drift` 绿（生成物已重生成）；② `verify-session-drive` 新场景绿，**且 "candidate rows must not leave the pilot face" 仍绿**；③ 无 `page_digest` 时逐字节不变；④ 重跑：观察类调用 ≤20、步数 ≤40、tokens ≤2.2M；⑤ 收据增量 ≤0.3k token/次 | 删响应键 + 删 cap 表块 + 重生成 + 删新模块（**五处一起回**，否则生成物校验红） |
+
+**顺序理由**：R0 全部落在"桥面新文件 + 文档"，与 L0 的写面冲突最小、且**每一条都能独立证伪**；
+R1 动了一个 lane 钉死的常量和一个 reason 文本，必须在 R0 证明"收据确实改变行为"之后才值得；
+R2 是唯一的契约变更，且它的收益（页面状态摘要）**只有当 R0 的 explore 提示不足以替代
+snapshot+read_image+bash 时才成立**——所以它的门是"观察类调用在 R0+R1 后仍 >20"。
+
+**L0 依赖**：R0 的 W1a 与 L0 同改 `renderSessionResult` 的 drive 分支 → **R0 必须 blocked_by L0**，
+且接线只增不改。若 L0 未落，R0 的 W1a 可先只落"已投影事实块 + 动作行"，把 `next:` 分流留给 L0。
+
+### 15.8 不做清单
+
+| 不做 | 理由 |
+|---|---|
+| 让模型判定完成 | 红线：完成只认信号，模型票 advisory |
+| 新增停因（13 值闭集）/ `abstain_reason` 值（4 值闭集）/ handoff 顶层键 | 闭集与 caps 纪律；`page_digest` 刻意放在 **drive 响应**而非 handoff 块 |
+| 动 `SESSION_HANDOFF_CAP_TABLE` 既有行 | 只增不改；既有行逐字节不变 |
+| 降 `conf_floor` | 弃权在 `passesFloor` 之前短路（`decision-ask` 的 `choiceRef === null → abstained`），改闸门不改变弃权 |
+| 引擎侧候选信号（`signal-induction` 运行期） | ① `captureStates` 仅 `--record` 会话开；② before/after 差分对**任何**动作都产生差分 → 过拟合（仓库已有 `verify:rule-vocab` 泛化护栏）；③ 需新承载面（`signal_source` 现为单值 `predeclared`） |
+| 给 drive 加 `set_range` 原语（本轮） | 新动作 kind = 驾驶面 seam 变更（`resolveParam` op 闭集 + `pilot-tree` + 危险闸门 + lane）；**复活条件**：站点出现 `div[role=slider]` 且 drive 段无法完成（15.3 B3 第三层） |
+| `model_abstain` → `arrival-suspected` | 把猜测写进"引擎可核对的事实"归因面 |
+| `unblock_actions.args` 加信号模板 | 破 `verify-pilot` 的 "no invented args key" + `projectHandoff` 只透 `args.value` 的纪律；文本面给模板更安全 |
+| 会话级 `max_segments` 声明（W3c） | 新请求字段 = 五处同步，且与常量"不由调用方调"的自述冲突 |
+| 自动重试 / 自愈 / 自动续段 | 把交接语义变成隐式推进，破坏"卡住停驶交接" |
+| 入口词面拒绝"等待/确认"类 goal | 词面表 = 过拟合 + 误伤合法目标 |
+| 收据里放候选行 / 池 / 槽值 / 完整 DOM | `verify-session-drive` 的三条不泄露断言 + "candidate rows must not leave the pilot face" |
+| 同一批里既改收据又削工具 schema | 会污染 A/B（分不清是 c₀ 变小还是收据变好）；schema 精简单独立项（15.9 反证 4） |
+
+### 15.9 反证：什么情况下这套 L1 是错的
+
+1. **收据自足做完，`finish` 率上去了但步数不降。** 这说明瓶颈**不在完成裁决，而在观察**：
+   状态型子目标（筛选已应用 / 评论可见）**必须看页面**，`finish{signal}` 只是把"看了之后怎么办"
+   变便宜，不减少"要看"。此时该做的是 **W1b（页面状态摘要）**，不是继续加信号。
+   **判别式**：统计"finish 之后是否仍跟着一次观察调用"。若 `finish→observe` 成对出现 ≥50%，
+   说明 finish 没有替代观察，而是**额外**加了一次调用 → L1-W1a 的收益被高估。
+2. **观察成本是不可压缩的硬底。** 硬底的形式是 **`N_min · c₀`**，不是"每次观察的体积"：
+   本任务 `N_min ≈ 25–30`（每子目标 drive + 裁决 + 取数）→ 硬底 ≈ **1.0–1.2M token**（14–17x）。
+   若 R0+R1 后步数仍 >60，说明 `N_min` 估错了——要么任务分解还能更粗（W2 的反面），
+   要么**每个状态型子目标真的需要一次页面测量**（那就接受 ~1.2M 的底，转而优化单次测量体积）。
+   **判别式**：把"每子目标的观察调用数"作为独立指标；若它在 R0 后稳定在 ≥1，L1 已到顶。
+3. **"引擎做成了"只是 run2 的偶然。** run2 的跨 iframe 点击成功，run3 同一动作失败（面板被 Agent
+   多点一次关掉）；Agent 手动同样失败 → 不是引擎独有问题，但也不能说引擎更稳。
+   若真站 A/B 显示引擎在同类目标上的成功率**不高于** Agent 手动，W2（粗粒度）就失去依据，
+   L1 只是在把一个不稳定的收益包装成出口。**判别式**：引擎动作成功/尝试比（run2 = 4/4、
+   run3 = 2/3）——低于 1/2 即停手。
+4. **c₀ 才是真杠杆，而它不在本计划内。** c₀ ≈ 41k 里约 **10k 是本桥 9 个工具的 schema**
+   （`defineTool` 块合计 ≈ 37k 字符；`amberflow_session` ≈ 12k 字符）。在 N′=40 的目标形态里，
+   基底项占 **1.64M / 2.14M = 77%**。也就是说：**把工具 schema 砍掉 4k token，40 步就再省 0.16M
+   （7.5%）；在 run3 的 182 步上则是 0.73M。** 若 R0/R1 的收益低于预期，真正该做的是
+   **精简 `amberflow_session` 的 30 个参数描述**（drive 为主的路径用不到其中十余个），
+   而不是继续往收据里加行。**风险**：描述是 Agent 正确调用的唯一依据，砍错会导致误用；
+   `prompt-hit bridge_desc` 只 warn 不阻断，**没有门禁能挡住砍错** → 必须单独立项 + 真站 A/B。
+5. **调用方根本不读文本。** 桥工具 `render` 只产出 text；若宿主把结构化 `value` 也喂给模型，
+   W1a 的"渲染增量"收益归零（但 `picked_by` 透传与 W1b 的新键仍在）。**判别式**：
+   看宿主是否把 `value` 注入上下文（run1/run2/run3 的 transcript 里 tool result 的形态）。
+6. **段链（`redirect`）把语义弄脏。** 段级完成声明已随 `redirect` 作废（15.2 W3 陷阱②已修），
+   残留风险变成"Agent 换语境后忘了重新声明"——表现为裸 `finish{}` 反复回
+   `config_error: finish needs a signal`，或干脆不再收口。**判别式**：统计 `redirect` 之后
+   出现的 `config_error` 与"交接后 0 次 finish"的样本数；>0 即说明 W3a 的提示行不够，需要在
+   回执里显式提醒"换语境后须重新声明信号"。
+
+### 15.10 读源码发现的与评审文档 / 任务书不符之处
+
+| # | 文档说法 | 源码实测 | 影响 |
+|---|---|---|---|
+| 1 | 任务书：「`MAX_SEGMENTS=4` … 不改这一条，长任务在结构上不可能 drive 为主」；评审 §3.4 把段配额当成需要改常量或加字段的问题 | `drive_command{cmd:"redirect",goal}` 在**未决交接**上 `redirectReset()` 后直接回驾驶轮：**不占段、预算不清零、同一 page/证据目录**（`pilot-commands.ts` `case "redirect"`；`docs/AGENT_INTERFACE.md:1051` 已文档化）。只有 `finish` 之后（`rt.finished` → `terminal`）才必须换段 | 段配额有**零契约**解法（W3a）；`redirect` 曾**不清**段级 `expect_arrival`/`final_signal`（构造期 readonly）→ 跨 `redirect` 会零模型立即停并报 `arrival-suspected`、或用旧信号裁决新页面假完成——**已修**（`redirectReset()` 作废段级声明 + 会话面副本同步清空；导航失败不作废） |
+| 2 | 评审 §7-3：「更重的一条被漏掉：`unblock_actions` 在文本面根本不渲染」 | 成立，但**同样不可见的还有 14 个已投影键**：`low_confidence_kind`、`observation`、`model_abstain`、`top_k`、`abstain_reason`、`precondition_named`、`weak_picks`、`evidence_refs`、`final_signal`、`signal_source`、`stop_reason`、`route_kind`、`wall`、`from_url`，以及 `events`（本次调用的引擎动作行） | "收据自足"的零契约面比评审估计的大得多——L0 的三条（A1/A2/A3）只是其中一部分 |
+| 3 | 评审 §3.5 E1：改桥工具描述 = 「DC5② = D7 全套（version+1 + `tools/golden/prompts` 快照 + 真站 A/B）」 | `tools/golden/prompts/{snapshot,evidence}.json` 是**决策模型提示词**快照（prompt-hit 的 model / evidence 组），与桥工具描述无关；桥工具描述由 prompt-hit `bridge_desc` 组覆盖且**只 warn 不阻断**（≤800 字符/条、条数基线 105、`amber <cmd>` 死链、禁站点专名、禁模糊措辞）。DC5② 原文（`docs/DECISION_CONTEXT_CONTRACT.md:93`）说的是"**模型**提示词改动" | 桥描述改动的真实成本 = warn-only 预算 + 一次真站 A/B（产品判断，非门禁）；P2 提示词面的优先级可以上调 |
+| 4 | 任务书行数棘轮：`executor.ts 2811` / `pilot-runtime.ts 788` 等 | `tools/maintain/baseline.json` 钉的是 `executor.ts **2813**`（余量 2）、`session-runtime.ts **984**`（当前 982，余量 2）；`pilot-runtime.ts` **不在** baseline（按新文件 800 计，余量 12）；`executor-phases-c.ts` 同样不在 baseline（800/800 **零余量**）；`pool-js.ts 907` / `extraction.ts 1072` / `executor-pure.ts 938` 是钉死值（零余量）。且 **size 组只扫 `src/**`**——桥面 `index.ts`(1849) / `session.ts`(3032) 不在棘轮内 | 落地清单的余量判断要按 baseline 而不是当前行数；桥面新文件虽无门禁，仍按 ≤800 自律 |
+| 5 | `AGENTS.md`：「`npm run verify:lanes` 顺序跑上述 **27** 条」 | `package.json` 的 `verify:lanes` 实际跑 **28** 条并打印 "28 non-gated lanes passed"（多 `verify:clobbered-builtins`） | 文档与脚本不一致（本轮不改，登记待修） |
+| 6 | 任务书：价格滑块「`input[max=11]` 不在 6 形状闭集」 | `input[max=11]` 解析为**合法形状** `attrEq(tag=input, attr=max, value=11)`；`illegalHintShape` 与 `hintShapeProblem` **都不报**（属性名不在池字段模型 ≠ 形状非法），落空回执只说"池中不存在精确命中"。真正的缺口是**第三档诊断："属性名不在池字段模型"**（`MATCHABLE_POOL_ATTRS` = test/type/aria-label/href/name/id/role/near）。另外 **drive 面没有 `set_range`**：`resolveParam` 只有 click/check/fill/select；`elemFamily` 把 `input[type=range]` 归 `fill`（缺值 → `needs_value`）、`div[role=slider]` 归 `click`（点不动） | "6 形状闭集"不足以解释这 20 步；且自绘 slider 在 drive 段里**结构上做不了**（→ 15.8 的复活条件） |
+| 7 | 任务书：`extract` 全空行却报 `settled=true` | `rowsSettledDual` 只要求行数与空行数连续两轮相等 → 全空行稳定 = `settled:true` **可达且语义正确**；桥面 `lazy-render` 行在「`settled` 为 false **或** `blank_rows>0`」时出现，但文案**固定**说 "rows may still be hydrating; re-extract or read `settled`"——`settled=true` 时自相矛盾且不给行动 | 这是**文案缺陷**（零键变更可修），不是稳定门缺陷 |
+| 8 | 评审 §2 R7：「收据不带本段做了什么」 | 引擎→会话投影**保留了** `picked_by`/`pick_authority`/`route_kind`/`elapsed_ms`；桥的 `driveEvents` 只留 `type/step/stop_code/op/target/ok/changed/url/conf`——**`picked_by` 在桥面被丢掉**（"这步是零模型规则档还是模型票"这个事实已在边界上） | 补 `picked_by` 是纯桥面投影增量、零引擎改动；对信任建立有实际价值（run2 有两段是 `picked_by=rule` 零模型） |
+| 9 | 任务书/评审：headless limited view 是硬阻塞 | `headful` 是**会话 spawn 期**参数（桥 `openSession` → `--headful`；引擎 `startHeadfulDisplay` 自动 Xvfb），**中途不可切**；`open` 回执**不带 headful 事实**，且 `advisory`（`DRIVE_NEXT`）**只在 `open` 无 goal 时出现**（`open{goal}` 走 drive 子块、无 advisory） | 提醒只能落在 advisory + 文档；`open{goal}` 路径覆盖不到（要么不用 `open{goal}`，要么接受 `open` 增一个桥本地事实键的代价） |
+| 10 | 任务书：182→60 ≈ 9.2x、182→40 ≈ 20.7x | 与实测 c₀=41k 矛盾：40 步的基底项就是 1.64M，0.85M 不可达（15.1） | 承诺值要改口：**4.6x @60 步 / 8.2x @40 步**；要冲 20x 得动 c₀（工具 schema），不在本计划内 |
+
+### 15.11 一句话（L1）
+
+**先让交接回执把"引擎做了什么、页面什么状态、现在该 finish 还是 resume 还是换子目标"说清楚
+（零引擎改动、零契约变更、与 L0 写面隔离），把步数从 182 压到 60；确认观察成本确实下降后，
+再动那一个钉死的常量与一条落空文案；只有当"每子目标仍要一次页面测量"被证实，才付五处同步的
+代价换页面状态摘要——并始终记住：40 步的 2.1M 里有 1.64M 是宿主每步重读的 41k 基底，
+那部分不归收据管。**
