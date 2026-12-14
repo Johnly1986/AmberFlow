@@ -514,7 +514,7 @@ test('session drive：login_wall consult kind 透传（桥不吞新 kind）', as
   })
 })
 
-test('主驾默认：drive 之前 open/observe/act 各带 next 提醒，首次 drive 后消失', async () => {
+test('主驾默认：drive 之前 open/observe/act 各带入场提醒，首次 drive（done）后换成段级提醒', async () => {
   await withHarness({
     routes: [
       { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
@@ -534,8 +534,158 @@ test('主驾默认：drive 之前 open/observe/act 各带 next 提醒，首次 d
     assert.ok(String(act.advisory).includes('drive'), 'act carries the prompt before the first drive')
     const drove = await h.call({ op: 'drive', goal: 'reach the dashboard' })
     assert.equal(drove.ok, true)
+    assert.equal('advisory' in drove, false, 'the drive receipt itself never carries the hand-made-op advisory')
     const after = await h.call({ op: 'act', act_op: 'click', target: '#x' })
-    assert.equal('advisory' in after, false, 'after the first drive the prompt is gone (handoff path is open)')
+    // 入场提醒说的是「还没用过 drive」，段级提醒说的是「上一段结束了、下一段用新 goal」——两个
+    // 不同事实。一次 done 之后必须换成后者，而不是两者都不给（这正是段终态之后的引导死胡同）。
+    assert.ok(String(after.advisory).includes('segment is complete'),
+      'after a done segment the receipt carries the segment-level reminder instead')
+    assert.ok(String(after.advisory).includes('drive{goal:'),
+      'the reminder names the copyable next-segment call')
+    assert.equal(String(after.advisory).includes('product default'), false,
+      'the entry prompt is gone; the segment reminder is a different fact (no two phrasings of one fact)')
+  })
+})
+
+test('段终态：done 之后 observe/explore/act/read/extract 都带段级提醒，开新段即消失', async () => {
+  await withHarness({
+    routes: [
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+      {
+        type: 'explore', respond: {
+          ok: true, url: 'http://fixture.local/page', page_route: 'on-route',
+          pool: { size: 0, visible_interactive: 0, out_of_window_total: 0, dedup_dropped: 0 },
+          candidates: [], candidates_total: 0, truncated: false, suggested: null,
+          repeat: false, digest: 'aaaabbbbccccdddd', final_signal_held: false,
+        },
+      },
+      { type: 'act', respond: { ok: true, changed: true, url: 'http://fixture.local/page' } },
+      { type: 'read', respond: { ok: true, what: 'text', selector: '#x', value: 'v' } },
+      { type: 'extract', respond: { ok: true, rows: [{ a: 1 }], count: 1, capped: false } },
+      {
+        type: 'drive', lineIncludes: '"goal":"first segment"', respond: {
+          ok: true, status: 'done', steps: 2, segment: 2, url: 'http://fixture.local/maps', out_dir: '/tmp/pilot-1',
+        },
+      },
+      {
+        type: 'drive', lineIncludes: '"goal":"second segment"', respond: {
+          ok: true, status: 'handoff', stop_code: 'low_confidence', steps: 1, url: 'http://fixture.local/maps',
+          handoff: { step_id: 1, stop_code: 'low_confidence', why_stuck: { summary: 'x' } },
+        },
+      },
+      {
+        type: 'driveCommand', lineIncludes: '"cmd":"finish"', respond: {
+          ok: true, status: 'done', steps: 3, url: 'http://fixture.local/maps',
+        },
+      },
+    ],
+  }, async (h) => {
+    // 红线：未驾驶时的 read/extract 不带任何新键（无交接、无段终态的回执逐字节不变）。
+    assert.equal('advisory' in (await h.call({ op: 'read', what: 'text', selector: '#x' })), false,
+      'read before any drive is unchanged')
+    assert.equal('advisory' in (await h.call({ op: 'extract', rows: '.row', fields: { a: '.' } })), false,
+      'extract before any drive is unchanged')
+
+    const drove = await h.call({ op: 'drive', goal: 'first segment' })
+    assert.equal(drove.ok, true)
+    assert.equal(drove.status, 'done')
+    assert.equal(drove.segment, 2, 'the segment number still rides the structured receipt')
+    assert.equal('advisory' in drove, false, 'the drive receipt is not re-adorned by the session-side hook')
+
+    const calls: Array<[string, Record<string, unknown>]> = [
+      ['observe', await h.call({ op: 'observe' })],
+      ['explore', await h.call({ op: 'explore' })],
+      ['act', await h.call({ op: 'act', act_op: 'click', target: '#next' })],
+      ['read', await h.call({ op: 'read', what: 'text', selector: '#x' })],
+      ['extract', await h.call({ op: 'extract', rows: '.row', fields: { a: '.' } })],
+    ]
+    for (const [label, result] of calls) {
+      const advisory = String(result.advisory)
+      assert.ok(advisory.startsWith('next:'), `${label} carries the segment-level reminder`)
+      assert.ok(advisory.includes('the last drive segment is complete'), `${label}: the reminder names the ended segment`)
+      assert.ok(advisory.includes('drive{goal:"<'), `${label}: it names the copyable next-segment call`)
+      assert.ok(advisory.includes('act is one step, not a continuation'), `${label}: act stays one step`)
+      assert.equal(advisory.includes('product default'), false,
+        `${label}: the entry prompt is not reused (one fact, one phrasing)`)
+      assert.ok(advisory.length <= 200, `${label}: the reminder stays bounded (${String(advisory.length)} chars)`)
+      // 文本面是模型唯一能看见的部分：渲染必须带出同一行。
+      assert.ok(renderSessionResult(result).includes(advisory), `${label}: the text face renders the reminder`)
+    }
+
+    // 带新 goal 的 drive = 下一段开始（这里停在未决交接，段尚未结束）：段级提醒随即消失。
+    const nextSegment = await h.call({ op: 'drive', goal: 'second segment' })
+    assert.equal(nextSegment.ok, true)
+    assert.equal(nextSegment.status, 'handoff')
+    assert.equal('advisory' in (await h.call({ op: 'observe' })), false,
+      'an open handoff is a resumable segment, not an ended one — no new-segment reminder')
+
+    // 段终态也可以由 drive_command finish 产生：同样进入段级提醒。
+    const finished = await h.call({ op: 'drive_command', cmd: 'finish', signal: { css_exists: '#done' } })
+    assert.equal(finished.ok, true)
+    assert.equal(finished.status, 'done')
+    assert.ok(String((await h.call({ op: 'read', what: 'text', selector: '#x' })).advisory).includes('the last drive segment is complete'),
+      'a finish command ends the segment too; later ops point at the next segment')
+  })
+})
+
+test('段终态：drive_terminal 之后的手工 op 也带段级提醒（段数用满/浏览器已死不置位）', async () => {
+  await withHarness({
+    routes: [
+      {
+        // 无 goal 的段终态探测：段已结束，新 goal 就是下一段入口。
+        type: 'drive', respond: {
+          ok: false, code: 'drive_terminal',
+          reason: 'the pilot driver segment is terminal (done/aborted); send drive with a new goal to start the next segment, or start a new session',
+          stop_code: 'final_signal_held',
+        },
+      },
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+    ],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive' })
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'drive_terminal')
+    const observed = await h.call({ op: 'observe' })
+    assert.ok(String(observed.advisory).includes('the last drive segment is complete'),
+      'a terminal probe is a segment end; the hand-made op still points at the next segment')
+  })
+  await withHarness({
+    routes: [
+      {
+        // 带 goal 仍被拒 = 段数用满（MAX_SEGMENTS）或浏览器已死：下一段不可达。
+        type: 'drive', respond: {
+          ok: false, code: 'drive_terminal',
+          reason: 'the pilot driver has run its maximum of 4 segments (MAX_SEGMENTS); start a new session to drive again',
+          stop_code: 'final_signal_held',
+        },
+      },
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+    ],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive', goal: 'one more segment' })
+    assert.equal(r.ok, false)
+    assert.equal(r.code, 'drive_terminal')
+    const afterMax = await h.call({ op: 'observe' })
+    assert.equal(String(afterMax.advisory).includes('the last drive segment is complete'), false,
+      'when a new segment is unreachable the op must not advertise one (the terminal receipt owns the close→open path)')
+  })
+  await withHarness({
+    routes: [
+      {
+        // 运行终态（browser_dead）：会话不可用，同样不广告下一段。
+        type: 'drive', respond: {
+          ok: false, code: 'drive_terminal', reason: 'the pilot driver is terminal (browser_dead); start a new session to drive again',
+          stop_code: 'browser_dead',
+        },
+      },
+      { type: 'observe', respond: { ok: true, url: 'http://fixture.local/page', elements: [], counts: { elements: 0 } } },
+    ],
+  }, async (h) => {
+    const r = await h.call({ op: 'drive' })
+    assert.equal(r.code, 'drive_terminal')
+    const afterDead = await h.call({ op: 'observe' })
+    assert.equal(String(afterDead.advisory).includes('the last drive segment is complete'), false,
+      'a dead run has no next segment to advertise')
   })
 })
 
@@ -699,7 +849,7 @@ test('explore：引擎失败按既有码透传（不新增停因）', async () =
   })
 })
 
-test('open{goal}：打开即起驾驶，回执带 drive 子块且不再提醒', async () => {
+test('open{goal}：打开即起驾驶，回执带 drive 子块且自身不再提醒', async () => {
   await withHarness({
     openArgs: { goal: 'reach the dashboard' },
     routes: [{
@@ -715,9 +865,13 @@ test('open{goal}：打开即起驾驶，回执带 drive 子块且不再提醒', 
     assert.ok(drive !== undefined && typeof drive === 'object', 'the drive block rides the open result')
     assert.equal(drive['ok'], true)
     assert.equal(drive['status'], 'done')
-    assert.equal('advisory' in h.open, false, 'driving already started: no next: prompt')
+    assert.equal('advisory' in h.open, false, 'the open receipt itself carries no advisory (the drive block does the talking)')
     const after = await h.call({ op: 'observe' })
-    assert.equal('advisory' in after, false, 'the prompt stays gone for the rest of the session')
+    // 委托驾驶把第一段跑完了：后续手工 op 带的是段级提醒（下一段入口），不是入场提醒。
+    assert.ok(String(after.advisory).includes('segment is complete'),
+      'a completed delegated drive leaves the segment-level reminder on later ops')
+    assert.equal(String(after.advisory).includes('product default'), false,
+      'the entry prompt never comes back after a drive')
   })
 })
 
@@ -1015,6 +1169,31 @@ test('渲染：drive_terminal 把「起新会话」写成可照抄的 close → 
     session_alive: true,
   })
   assert.equal(other.includes('next:'), false, 'other failure codes keep their receipt as it was')
+})
+
+test('渲染：drive done 回执补段账 + 下一段出口（不发明段上限）', () => {
+  const text = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'done',
+    url: 'http://fixture.local/maps', steps: 2, model_asks: 5, segment: 2, out_dir: '/tmp/pilot-1',
+  })
+  const lines = text.split('\n')
+  const idx = lines.findIndex((l) => l.startsWith('next: '))
+  assert.notEqual(idx, -1, 'a done receipt carries the next-segment exit line')
+  const next = lines[idx]!
+  assert.ok(next.includes('this segment is complete'), 'it says the segment is complete')
+  assert.ok(next.includes('drive{goal:"<'), 'it gives the copyable next-segment call shape')
+  assert.ok(next.includes('act is one step, not a continuation'),
+    'it keeps the act-is-one-step guard (a manual step is not a segment)')
+  assert.equal(lines.filter((l) => l.startsWith('segment: ')).length, 1,
+    'the segment account stays the existing line; the new line never repeats the number')
+  assert.equal(/\b\d+\s*\/\s*\d+\b/.test(next), false,
+    'no segment ceiling is invented — the engine response carries no maximum')
+  assert.ok(lines.indexOf('evidence: /tmp/pilot-1') > idx, 'the guidance sits before the evidence line')
+  // drive_command 的段终态同样交代出口；drive_status 是只读回显，不重复（形状不变）。
+  const cmd = renderSessionResult({ ok: true, op: 'drive_command', session_id: 's-1', status: 'done', steps: 3 })
+  assert.ok(cmd.includes('next: this segment is complete'), 'drive_command done carries the same exit')
+  const status = renderSessionResult({ ok: true, op: 'drive_status', session_id: 's-1', status: 'done', steps: 3 })
+  assert.equal(status.includes('next:'), false, 'drive_status is a read-only echo, not a segment receipt')
 })
 
 test('渲染：open{goal} 失败时 drive 子块照样透出', () => {

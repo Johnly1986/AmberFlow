@@ -176,6 +176,12 @@ interface SessionState {
   deadReason?: string | undefined
   /** 主驾默认：本会话是否已经起过 `drive`（首个成功驾驶回执置位；未置位时手工 op 带 `next:`）。 */
   driveStarted: boolean
+  /**
+   * 上一段驾驶是否已经结束（`done`/`aborted`，或引擎的 `drive_terminal` 拒绝）：段级提醒的
+   * 挂点判据。段终态之后 Agent 最容易在 `observe`/`act` 上继续手动做，而引擎只把「带新 goal
+   * 的 drive」算下一段——提醒必须挂在它下一步真的会调用的那些 op 上。
+   */
+  lastSegmentEnded: boolean
   /** 已解析的第一条响应（auto-open 的 `{id:null,type:"open"}`）；ready 前到达的行进这里。 */
   readyLine?: Record<string, unknown> | undefined
   readyWaiter?: { resolve(v: Record<string, unknown>): void; reject(e: Error): void } | undefined
@@ -425,6 +431,32 @@ const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product defau
   + 'Structure unknown? `op:"explore"` first (read-only, zero model calls). '
   + '`observe`/`act` after a handoff or when the decision source is down; `read`/`extract` anytime.'
 
+/**
+ * 段级提醒（上一段已结束）：与 `DRIVE_NEXT` 是两个不同的事实（入场 vs 出段），二者互斥——
+ * 首个 drive 之后 `DRIVE_NEXT` 消失，段终态之后本行出现在后续手工 op 上。段终态之后模型会
+ * 自然继续 `observe`/`act`，但引擎只把「带新 goal 的 drive」算下一段，`act` 只走一步、不接
+ * 驾驶段——这句就是那个出口；`drive`/`drive_command` 自身不挂（渲染面已交代段账与下一段）。
+ */
+const SEGMENT_NEXT = 'next: the last drive segment is complete — start the next subgoal with '
+  + 'drive{goal:"<the next subgoal>"} (a new goal opens the next segment on the same page); '
+  + 'act is one step, not a continuation.'
+
+/**
+ * 驾驶响应把「段」推进到了哪：`undefined` = 本次响应不改变段状态（例如 config_error 之类
+ * 的拒绝没动引擎的段），保持既有状态位。成功驾驶回执只有 `done`/`aborted` 是段终态；
+ * `handoff` 仍是未决、可 `drive_command{cmd:"resume"}` 续跑的同一段，不算段终态。
+ *
+ * `drive_terminal` 要分两种：无 goal 的段终态探测（段已结束、新 goal 就是下一段入口）置位；
+ * 带 goal 仍被拒 = 段数用满（或浏览器已死）——下一段不可达，回执自己的 close→open 才是出口，
+ * 此时不置位，免得把「起下一段」的提醒给到一个引擎必然拒绝的形状。
+ */
+function segmentEndedBy(response: Record<string, unknown>, goalProvided: boolean): boolean | undefined {
+  if (response['ok'] === true) return response['status'] === 'done' || response['status'] === 'aborted'
+  if (response['code'] !== 'drive_terminal') return undefined
+  if (response['stop_code'] === 'browser_dead') return false
+  return !goalProvided
+}
+
 export class SessionManager {
   private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs' | 'pendingMaxMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
@@ -606,11 +638,13 @@ export class SessionManager {
     try {
       switch (op) {
         case 'goto': return this.withDriveNext(state, await this.gotoOp(state, args))
-        case 'observe': return this.withDriveNext(state, await this.observe(state, args))
-        case 'explore': return this.withDriveNext(state, await this.exploreOp(state, args))
-        case 'act': return this.withDriveNext(state, await this.act(state, args))
-        case 'read': return await this.read(state, args)
-        case 'extract': return await this.extract(state, args)
+        // 段级提醒挂在段终态之后真的会被调的五个 op 上（read/extract 只挂段级、不挂入场级：
+        // 未驾驶过的取数回执不带任何提醒键，形状不变）。
+        case 'observe': return this.withSegmentNext(state, this.withDriveNext(state, await this.observe(state, args)))
+        case 'explore': return this.withSegmentNext(state, this.withDriveNext(state, await this.exploreOp(state, args)))
+        case 'act': return this.withSegmentNext(state, this.withDriveNext(state, await this.act(state, args)))
+        case 'read': return this.withSegmentNext(state, await this.read(state, args))
+        case 'extract': return this.withSegmentNext(state, await this.extract(state, args))
         case 'signal': return await this.signal(state, args)
         case 'wait_for': return await this.waitFor(state, args)
         case 'snapshot': return await this.snapshot(state, args)
@@ -765,6 +799,7 @@ export class SessionManager {
       extractSaves: 0,
       dead: false,
       driveStarted: false,
+      lastSegmentEnded: false,
       exitPromise: Promise.resolve(),
       closing: false,
     }
@@ -1145,12 +1180,22 @@ export class SessionManager {
   /* ------------------------------------------------------------ 各 op */
 
   /**
-   * 主驾默认提醒的唯一注入点：只在会话尚未 `drive` 过、且本次 op **成功**时追加一行
+   * 入场级提醒的唯一注入点：只在会话尚未 `drive` 过、且本次 op **成功**时追加一行
    * `advisory`。失败回执已有自己的诊断行，不叠提醒；drive 回执本身不经过这里。
    */
   private withDriveNext(state: SessionState, result: SessionToolResult): SessionToolResult {
     if (state.driveStarted || result['ok'] !== true) return result
     return { ...result, advisory: DRIVE_NEXT }
+  }
+
+  /**
+   * 段级提醒的唯一注入点：上一段结束后的手工 op（`observe`/`explore`/`act`/`read`/`extract`）
+   * 成功回执各带一行，指向下一段的唯一入口。失败回执已有自己的诊断行，不叠提醒；`drive`
+   * 家族自身不经过这里（它们的段终态回执由渲染面交代段账与下一段）。
+   */
+  private withSegmentNext(state: SessionState, result: SessionToolResult): SessionToolResult {
+    if (!state.lastSegmentEnded || result['ok'] !== true) return result
+    return { ...result, advisory: SEGMENT_NEXT }
   }
 
   private async observe(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
@@ -1992,8 +2037,11 @@ export class SessionManager {
     const response = await this.request(state, body)
     const result = this.driveResult(state, 'drive', response)
     // 首个**成功**驾驶回执即置位：停在交接/咨询/完成都算"已经交给主驾"，此后手工 op 不再带
-    // `next:`；引擎拒绝（handoff_open/drive_terminal/config_error）不置位。
+    // 入场级 `next:`；引擎拒绝（handoff_open/drive_terminal/config_error）不置位。段终态另行
+    // 记账（`lastSegmentEnded`），供后续手工 op 的段级提醒使用。
     if (response['ok'] === true) state.driveStarted = true
+    const ended = segmentEndedBy(response, args.goal !== undefined)
+    if (ended !== undefined) state.lastSegmentEnded = ended
     return result
   }
 
@@ -2059,7 +2107,10 @@ export class SessionManager {
       body['reason'] = args.reason
     }
     const response = await this.request(state, body)
-    return this.driveResult(state, 'drive_command', response)
+    const result = this.driveResult(state, 'drive_command', response)
+    const ended = segmentEndedBy(response, false)
+    if (ended !== undefined) state.lastSegmentEnded = ended
+    return result
   }
 
   /** drive_status：只读回显（url/步数/咨询数/未决交接/证据目录；不推进驾驶）。 */

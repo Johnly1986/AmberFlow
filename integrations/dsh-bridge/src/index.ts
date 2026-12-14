@@ -1699,6 +1699,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
     case 'read':
       return `${tag}: ${String(value.what ?? '')}(${String(value.selector ?? '')}) = ${JSON.stringify(value.value ?? null)}`
         + (value.value_truncated === true ? ' (truncated)' : '')
+        + nextLine
     case 'extract': {
       const rows = Array.isArray(value.rows) ? value.rows : []
       const total = typeof value.total === 'number' ? value.total : undefined
@@ -1724,6 +1725,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
             + ' — rows may still be hydrating; re-extract or read `settled`'
           : '')
         + savedLine
+        + nextLine
     }
     case 'signal':
       return `${tag}: held=${String(value.held === true)}`
@@ -1812,6 +1814,14 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       const continueLine = h === undefined
         ? ''
         : `continue driving with ${resumeCall}; act is one step, not a continuation`
+      // 段终态的段账与下一段出口：`done` 回执是 Agent 最容易以为「走查结束、手动做完剩下子目标」
+      // 的地方，而引擎只把「带新 goal 的 drive」算新段（`act` 只走一步、不接驾驶段）。段号已由
+      // 上面的 `segment:` 行给出（引擎只对第 2 段起给），这里不重复；响应不带最大段数，桥不发明 `n/N`。
+      // `drive`/`drive_command` 的段终态各自交代，后续 op 的段级提醒由 session 侧另行挂上。
+      const doneNext = (op === 'drive' || op === 'drive_command') && value.status === 'done'
+        ? `\nnext: this segment is complete — start the next subgoal with drive{goal:"<the next subgoal>"}`
+          + ' (a new goal opens the next segment on the same page; act is one step, not a continuation)'
+        : ''
       return `${tag}: ${status}`
         + (value.url === undefined ? '' : `\nurl: ${String(value.url)}`)
         + (value.steps === undefined ? '' : `\nsteps: ${String(value.steps)}`)
@@ -1825,6 +1835,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         + (resumeLines.length > 0 ? `\nresume: ${resumeLines.join(' | ')}` : '')
         + finishLine
         + (continueLine === '' ? '' : `\nnext: ${continueLine}`)
+        + doneNext
         + (value.out_dir === undefined ? '' : `\nevidence: ${String(value.out_dir)}`)
     }
     case 'tab': {
