@@ -169,11 +169,63 @@ function digestOf(
   return sha256(`${matchFace(url)}\u0000${sig}\u0000${String(visibleInteractive)}`).slice(0, CAPS.digestMaxChars);
 }
 
-/** 下一步建议（≤3 条 × 有界字符）：只说**本页可执行**的事，不推荐不存在的旋钮。 */
+/**
+ * 单步终点的结构界：池行数与可见交互计数都不超过它。弹层收尾的典型形状 = 1 个按钮，
+ * 或 Apply/Done 这类 2 个按钮；再多就不像"只剩一步"，让 `drive` 去覆盖整段更稳。
+ */
+const SINGLE_STEP_CONTROLS = 2;
+
+/**
+ * 单个控件是不是**提交类**（结构口径）：`button` 标签、`input[type=button|submit|reset]`、
+ * `role="button"`。文本输入/选择器/复选不算——它们表明这一段还要填或还要选，不是收尾一下。
+ */
+function commitControl(el: Elem): boolean {
+  const tag = String(el.tag ?? "").toLowerCase();
+  if (tag === "button") return true;
+  if (tag === "input") {
+    const type = String(el.input_type ?? "").toLowerCase();
+    return type === "button" || type === "submit" || type === "reset";
+  }
+  return String(el.role ?? "").toLowerCase() === "button";
+}
+
+/**
+ * 页面是否在**结构上**收敛到了单步终点（收尾弹层形状）——`act` 在前的那一档的唯一判据。
+ *
+ * 为什么不用词面表（Apply/Done/OK/Cancel…）：这些词随站点与界面语言变，词表既过拟合
+ * （新站全落空）又误伤（多步页面里有个 "Continue" 就被当成收尾）。跨站能成立的只有形状。
+ * 四条全成立才判单步，任何一条不成立都退回"这一段 ≥2 步"的口径（`drive` 首选项）：
+ *   ① 池行数与可见交互计数都 ≥1 且 ≤ {@link SINGLE_STEP_CONTROLS}：审计读不到时计数为 0，
+ *      这里按"不判"处理——把多步页误判成收尾的代价是乱点，比多走一段 `drive` 贵得多；
+ *   ② 每个池行都是提交类控件：出现文本输入/选择器/复选 = 这一段还要填或还要选；
+ *   ③ 没有任何行带 `href`：有链接说明后面还有一站，这一段未必只有一步；
+ *   ④ `out_of_window_total === 0`：窗口外还有交互控件时，"看得见的两个按钮"只是长页的一部分。
+ */
+function singleStepFaceOf(
+  entries: ReadonlyArray<readonly [string, Elem]>, audit: WindowAudit,
+): boolean {
+  if (entries.length === 0 || entries.length > SINGLE_STEP_CONTROLS) return false;
+  const visible = audit.visible_interactive;
+  if (visible < 1 || visible > SINGLE_STEP_CONTROLS) return false;
+  if (audit.out_of_window_total > 0) return false;
+  return entries.every(([, el]) => commitControl(el)
+    && String(el.href ?? "") === "" && String(el.href_full ?? "") === "");
+}
+
+/**
+ * 下一步建议（≤3 条 × 有界字符）：只说**本页可执行**的事，不推荐不存在的旋钮。
+ *
+ * 建议的单位是**段**不是元素：`act` = 1 轮 / 1 步（确定性），`drive` = 1 轮 / 1–N 步。页面
+ * 还有 ≥2 步可走时逐点手驾按步数线性烧轮次，所以有可点元素时首选项是 `drive{goal}` 把这一段
+ * 一次走完，`act` 只作"地址已自证的单步兜底"——它不接驾驶段。唯一例外是结构上已收敛到
+ * 单步终点的页面（`singleStepFaceOf`）：这一段至多一步，`act` 照抄自证 hint 比新开一段
+ * `drive` 更省，此时 act 排在前。
+ */
 function nextLines(a: {
   repeat: boolean;
   wall: { host: string; path: string } | null;
   poolSize: number;
+  singleStep: boolean;
   suggested: { ref: string; hints: string[]; via: "rule" } | null;
   finalSignalHeld: boolean | null;
 }): string[] {
@@ -186,8 +238,19 @@ function nextLines(a: {
   if (a.poolSize === 0) {
     out.push("池为 0：页面可能仍在渲染，或传输层失败（见 attention）——稍后重探，或直接 `drive` 让引擎等页面就绪");
   }
-  if (a.suggested !== null && a.suggested.hints.length > 0) {
-    out.push(`零票规则档会选 ${a.suggested.ref}：把首条 hint 照抄进 act.target，或 drive_command{cmd:"resume",hint}`);
+  // 段级建议**不挂零票规则档的落空与否**：规则档没命中只说明"引擎自己也没把握点哪个"，那正是
+  // 该把这一段交给 `drive` 的时刻——把建议门控在"规则档有自证地址"上，等于只在 `act` 最划算的
+  // 页面才推荐 `drive`，与本行的目的相反。
+  if (a.poolSize > 0) {
+    const selfCertified = a.suggested !== null && a.suggested.hints.length > 0;
+    if (a.singleStep && selfCertified) {
+      out.push(`零票规则档会选 ${a.suggested!.ref}：页面已收敛到单步终点（可见控件少、只有提交类按钮），`
+        + "act 照抄首条 hint 即可收尾——act 只走一步、不接驾驶段");
+    } else {
+      out.push(`本页 ${a.poolSize} 个候选元素：这一段用 drive{goal:"<这一段的目标>"} 一次走完（覆盖 1–N 步）；`
+        + "act 只走一步、不接驾驶段"
+        + (selfCertified ? `（零票规则档会选 ${a.suggested!.ref}，其首条 hint 只作单步兜底）` : ''));
+    }
   }
   if (a.finalSignalHeld === true) {
     out.push("声明的结束态信号此刻成立——用 drive_command{cmd:\"finish\",signal} 或 *_run 验收；explore 永不裁决完成");
@@ -227,6 +290,7 @@ export async function exploreRequest(
   const size = entries.length;
   const audit = await windowAudit(page, size, 10);
   const classes = classifyPool(elems, url);
+  const singleStep = singleStepFaceOf(entries, audit);
   const rows = entries.slice(0, CAPS.candidatesMaxItems)
     .map(([ref, el]) => candidateRow(ref, el, elems, classes, url));
   const pageRoute = pageRouteOf(url);
@@ -257,7 +321,7 @@ export async function exploreRequest(
     ...(held === null ? {} : { final_signal_held: held }),
     repeat,
     digest,
-    next: nextLines({ repeat, wall, poolSize: size, suggested, finalSignalHeld: held }),
+    next: nextLines({ repeat, wall, poolSize: size, singleStep, suggested, finalSignalHeld: held }),
     ...(failures.length === 0 ? {} : {
       attention: { kind: transportAttentionKind([...failures], "extract"), frame_failures: [...failures] },
     }),
