@@ -639,7 +639,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   - `attest`：approve 前会重验信封与信号，越界回 `consult_off_envelope`、信号不成立回 `consult_stale`；reject 成功回 `{ok:true,answer:"rejected"}`，同一 consult 再 approve 回 `consult_rejected`；拒绝/超时不伪造 `verified`。
   - `login_wall`：rescue `kind` 注册在 `RESCUE_KINDS`、文案在 `RESCUE_TEXTS.login_wall`；approve 只搬**一次性**批准（不直接点），下一轮在新池按元素签名（esig）重定位同一元素再执行；找不到 = `low_confidence`（绝不误点），批准过期 = 回原停因 `account_wall_before`。reject/超时 = rescue outcome `declined`/`timeout` 经 `OUTCOME_TEXTS` 映射回 `account_wall_before`（零动作、`steps` 不变），trace 里同 `request_id` 记 `rescue_outcome`。consult 不耗驾驶步，approve 后那一步正常计 1；每段最多 4 次，超出直接落停因；`redirect` 清 consult；滚段时 consult 随旧段作废（不跨段挂起）。
   兜底指令闭集（与引擎 pilot 驾驶协议的兜底指令同一套语义）；`resume`/`redirect` 会继续驾驶并返回
-  下一步结果；单行失败 = 结构化回执（顶层带 `reason`）、会话与驾驶面继续。
+  下一步结果；`redirect` 换语境即作废段级 `final_signal` / `expect_arrival`（续做须重新声明）；单行失败 = 结构化回执（顶层带 `reason`）、会话与驾驶面继续。
   `note?` = 指令备注（非空字符串、≤300 字符）：只随该指令记入 pilot 自身 trace/record
   （`out_dir/pilot-trace.jsonl` 的 `command` 行 `args.note`），**不回显**在响应/run 结果里；
   空串或超长 = `config_error`。
@@ -701,13 +701,42 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   从头、段号 +1）。
   **预算停不是终态**：回执带 `status:"handoff"`、`stop_code:"budget_exceeded"`、`terminal:false`、
   `can_continue:true`、`budget{granted,used,remaining,extend_default,ceiling}` 与
-  `unblock_actions:[{cmd:"continue"}]`。**询问是否继续是宿主/Agent 的事**：引擎只陈事实与通道，
+  `what_would_unblock`（≤3 条，指向 `continue`）；**不带 `unblock_actions`**——结构化解锁动作只在
+  `needs_value`（`{cmd:"resume",args:{value:"<键名>"}}`）与弃权归因（`{cmd:"finish",args:{}}`）两类
+  交接上给（唯一出处 = `unblockActionsOf`），预算停的续做通道是 `drive_command{cmd:"continue"}`。
+  **询问是否继续是宿主/Agent 的事**：引擎只陈事实与通道，
   绝不阻塞等人类答复。`bridge_timeout` 已移除：超时只表示真故障（`engine_unresponsive` 引擎静默
   被杀、`nav_error` 浏览器原文、`model_timeout` 决策服务超时）。**`ok:false` 不得解读为“目标失败”**：它只说明没有停在已成立的
   机器信号上；目标是否达到看 run 目录可选 `goal-result.json`（独立评估者写，工具只读），
   不在 `pilot_end` 里。`verified:false` 也只表示没有预声明信号证明，不是失败。
   `drive_close.summary.conf_floor` 是本次驾驶的**有效闸门刻度**（CLI > provider 自报 > 全局缺省），
   用来解释 `weak_picks` 的阈值事实。
+- **交接后该 `finish` 还是 `resume`（决策树）**：桥工具的 `render` **只产出文本**——结构化 `value` 里的键
+  （`unblock_actions` / `events` / …）不进模型上下文，所以**桥面文本是 Agent 唯一可见面**：一个事实
+  不渲染就等于不存在。回执里与本决策有关的行：`actions:`（本次响应里引擎实际执行的动作 `op/target/ok`，
+  ≤6 条 + 溢出计数；**凡有交接且响应带 `type:"drive"` 事件就渲染**——判"达成没达成"或"下一步该补什么"
+  都要先知道引擎做了什么，否则只能再 `observe` 一次）→ `handoff:`（`why_stuck.summary`）→ `unblock:`
+  （`what_would_unblock` ≤3 条）→ `unblock_actions:`（结构化解锁动作，仅疑似达成档）→ `finish:`（疑似
+  达成档的收口指引，在 `next:` 之前）→ `next:`（续法，**所有交接档同一模板**）。无交接的回执不出现
+  上述任何新行。
+  1. **疑似达成**（`abstain_reason` 为 `no-valid-target` 或 `arrival-suspected`，**且** `unblock_actions`
+     里有 `finish`；遮挡 `precondition_named:"modal-blocking"` 不给 `finish`——那一类是"点不动"，不是
+     "做成了"）：多出两行——`unblock_actions:` 把 `finish` 渲染成
+     `finish (needs a signal) → drive_command{cmd:"finish",signal:{<signal>}}`（裸 `{cmd:"finish"}` 会被
+     驾驶面结构化拒绝），`finish:` 给出「先核对页面 → 达成即 `drive_command{cmd:"finish",signal:{…}}`
+     （完成只认信号）」；未达成就走与其它档相同的 `next:`（`drive_command{cmd:"resume"}`）。**信号由
+     调用方声明**——桥只给 `<signal>` 占位、绝不发明信号值；裁决仍只认 `checkSignal`：不成立 =
+     `signal_not_held` 单行拒绝、交接保持打开，成立才记 `final_signal_held`（`proof:"agent_declared"`）。
+     页面状态不明就先 `observe`/`explore` 一次再决定；已知终点 URL 的导航型子目标可在 `drive` 时声明
+     `expect_arrival`（命中即停、零模型票，到站 ≠ 完成）。
+  2. **其余交接**（`needs_value` / 遮挡 / 预算停 / 越界 / 不可达 / 歧义…）：`next:` 恒为
+     `drive_command{cmd:"resume"}` 模板（**所有档同一行，含疑似达成**），不出现 `unblock_actions:` /
+     `finish:` 行；除 `actions:` 外回执逐字节不变。`needs_value` 照抄 `unblock:` 里的
+     `resume 带 value：{"<键名>":"<值>"}` 形状（结构化 `unblock_actions.args.value` 是**键名占位**，
+     原样转发会被拒）。
+  3. **未声明完成信号的段**：`handoff:` 摘要尾句会带「本段未声明 final_signal / expect_arrival：无法
+     裁决完成」——这一段跑完也没有完成裁决，`finish`（带信号）是唯一能把"引擎其实做成了"落成终态的出口；
+     `abort` 停在已走轨迹，`resume` 回去再赌一轮模型。
 - **段终态 ≠ 运行终态**（`handoff_open`）：**段终态** = `done` | `aborted` | 未决交接；
   **运行终态** = `drive_closed`（driveClose）| `drive_terminal`（`browser_dead`）——**只有
   driveClose / browser_dead 终结整个会话驾驶面**（session 本身仍可 `act/observe`）。未决交接时
@@ -733,6 +762,9 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
     未决交接给的是 `handoff_open`）；或段数用满（reason 含 `MAX_SEGMENTS`）。`drive` 返回它
     （带 `stop_code`）；`drive_command{cmd:"resume"|"redirect"}` 也返回它（段终态同样不续跑）。
     继续方式 = 带新 goal 开下一段（段数未满时）或**起新 session**。预算停因**不在**此列。
+    桥面回执把「起新 session」写成可照抄的两步（`next:` 行）：先 `op:"close"` 本会话——会话仍
+    登记时 `open` 会回 `session_limit`（部署 `maxSessions` 默认 2），再 `op:"open"` 同一 URL 续做
+    （引擎没给 URL 时该位置是占位）。
   - `budget_exhausted` —— 预算停因（`stop_code:"budget_exceeded"`）下 `drive_command{cmd:"resume"|
     "redirect"}` 的专属码：该停因只认 `continue`。继续方式 = `drive_command{cmd:"continue",
     extend_steps?}`（接上同一驾驶段），或 `abort` 停在已走轨迹；**不要**默认起新 session
@@ -1048,7 +1080,7 @@ stdin 兜底指令闭集（每行一个 JSON 对象；单行失败纪律与 sess
 | 指令 | 形状 | 语义 |
 |---|---|---|
 | `resume` | `{hint?, value?, target?, skip?}` | `value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值；若点名本身是闭集表达不了的 CSS 构造，evidence 另带 `resume_hint_shape` 点名「形状非法 + 解析成了什么」——与「页面上没有这个元素」可区分；合法形状落空不带该键）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
-| `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot） |
+| `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot）；**段级完成声明随之作废**——`final_signal` / `expect_arrival` 不跨 redirect 生效，续做须重新声明（之后 `finish` 不带 `signal` 且无新预声明 = `config_error: finish needs a signal`；`expect_arrival` 不再命中旧锚点） |
 | `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（`kind:"attest"` 终点见证 / `kind:"login_wall"` 动作前登录墙）。`attest.approve` 仅把已成立的预声明信号落成终态，`reject`/超时保持 consult、不 `verified`；`login_wall.approve` 只搬一次性批准，下一轮按 esig 重定位执行（找不到 = `low_confidence`），`reject`/超时落 `account_wall_before`、零动作；无 consult 或 id 不匹配 = `config_error` |
 | `finish` | `{signal?}` | 声明最终信号（或复用预声明的 `--final-signal`）；`checkSignal` 验证成立才记 `final_signal_held`。**预声明成立优先**（记 `proof:"predeclared"`、`verified:true`）；预声明不成立而 Agent 信号成立 → `proof:"agent_declared"`；都不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开。`signal` 走 `drive_command` 白名单（`validateSignalSpec` 同一校验器） |
 | `abort` | `{}` | 终止，落已走轨迹（exit 3） |

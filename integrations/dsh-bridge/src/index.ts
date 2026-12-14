@@ -71,6 +71,12 @@ const OBSERVE_DISPLAY = 20
 const EXTRACT_DISPLAY = 20
 
 /**
+ * 驾驶回执里动作摘要的显示条数（本次响应 `events` 的 `type:"drive"` 行）。完整事件仍在结构化
+ * value 里；文本面只给一眼能读完的量，溢出用计数收尾。
+ */
+const ACTIONS_DISPLAY = 6
+
+/**
  * 模型可见工具面的开关：`…_inspect` 是否注册给模型。
  *
  * 产品决策（两派评估后的取舍）：`…_inspect` 与 `…_session` `op:"observe"` 都是"观察页面"，
@@ -1516,6 +1522,14 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       return `  - ${field}: ${kind}${what === '' ? '' : ` ${what}`}`
     })
     const problemsLine = problemLines.length === 0 ? '' : `\nproblems:\n${problemLines.join('\n')}`
+    // `drive_terminal` 的续做在部署上会被并发上限挡住（会话仍登记时 `open` 回 `session_limit`）：
+    // 把「起新会话」写成可照抄的两步——先 close 释放一个名额，再 open 同一 URL。引擎没给 URL
+    // 就留占位，桥不发明现场值。
+    const terminalNext = value.code === 'drive_terminal'
+      ? `\nnext: close this session first (op:"close"${sid === '' ? '' : `, session_id:"${sid}"`})`
+        + ' — open is refused with session_limit while it stays registered —'
+        + ` then op:"open", url:"${typeof value.url === 'string' && value.url !== '' ? value.url : '<the same url>'}" to continue`
+      : ''
     return `${tag}: ${String(value.code ?? 'error')}${value.reason === undefined ? '' : ` — ${String(value.reason)}`}`
       + (value.session_alive === true ? ' (session still alive)' : '')
       + problemsLine
@@ -1527,6 +1541,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       + missLine
       + wideLine
       + rememberedLine
+      + terminalNext
       + renderSessionEvidence(value)
       + driveBlock
   }
@@ -1741,22 +1756,74 @@ export function renderSessionResult(value: Record<string, unknown>): string {
             return typeof args['hint'] === 'string' ? `resume hint=${args['hint']}` : ''
           }).filter((x) => x !== '')
         : []
+      // 「疑似达成」= 引擎的弃权归因落在 no-valid-target / arrival-suspected **且**结构化动作里有
+      // finish（遮挡类前置条件不给 finish：目标没达成，是点不动）。这一档多给一条 finish 指引；
+      // `next:` 不分档——它承载的护栏句（「act 只是一步，不是续驾」）每一档都要。
+      const unblockActions = h !== undefined && Array.isArray(h['unblock_actions'])
+        ? (h['unblock_actions'] as unknown[])
+          .filter((a): a is Record<string, unknown> => typeof a === 'object' && a !== null)
+          .slice(0, 3)
+        : []
+      const abstainReason = h !== undefined && typeof h['abstain_reason'] === 'string' ? h['abstain_reason'] : ''
+      const maybeReached = unblockActions.some((a) => a['cmd'] === 'finish')
+        && (abstainReason === 'no-valid-target' || abstainReason === 'arrival-suspected')
+      // 结构化解锁动作（`what_would_unblock` 的结构化面）必须进文本面：只躺在结构化 value 里
+      // 而不渲染，对模型等于不存在。`finish` 的 args 恒为空（投影只透 `value`）且无信号直发
+      // 会被驾驶面结构化拒绝，所以这里给出可照抄的调用形状；信号位是**占位**——桥不知道页面
+      // 长什么样，绝不发明信号值，信号仍由调用方声明、由 `checkSignal` 裁决。`finish` 形状只在
+      // 疑似达成档渲染（其余档的结构化动作不带 finish，给它形状只会诱导错误的收口）。
+      const unblockActionRows = maybeReached
+        ? unblockActions.map((a) => {
+          const cmd = typeof a['cmd'] === 'string' && a['cmd'] !== '' ? a['cmd'] : '?'
+          if (cmd === 'finish') return 'finish (needs a signal) → drive_command{cmd:"finish",signal:{<signal>}}'
+          const args = typeof a['args'] === 'object' && a['args'] !== null ? a['args'] as Record<string, unknown> : {}
+          return typeof args['value'] === 'string' && args['value'] !== '' ? `${cmd} value=${args['value']}` : cmd
+        })
+        : []
+      // 疑似达成档的 finish 指引：先核对页面，达成即声明信号 finish（完成只认信号）；未达成走
+      // 下面的 `next:` 续驾模板。独立成行，`next:` 因此不分档、不为它让出字符预算。
+      const finishLine = maybeReached
+        ? '\nfinish: check the page first — met?: drive_command{cmd:"finish",signal:{<signal>}}'
+          + ' (completion is judged by the signal only)'
+        : ''
+      // 本次响应里引擎实际执行的动作（`events` 的 `type:"drive"` 行，桥投影只留 op/target/ok 等）：
+      // 判「达成没达成」或「下一步该补什么」都要先知道引擎做了什么，否则只能再 observe 一次。
+      // 事件由捕获式 sink 按响应排空，响应只带本次调用产生的动作；无交接的回执不渲染这一行。
+      const driveEvents = h !== undefined && Array.isArray(value.events)
+        ? (value.events as unknown[])
+          .filter((e): e is Record<string, unknown> =>
+            typeof e === 'object' && e !== null && (e as Record<string, unknown>)['type'] === 'drive')
+        : []
+      const actionRows = driveEvents.slice(0, ACTIONS_DISPLAY).map((e) => {
+        const op = typeof e['op'] === 'string' && e['op'] !== '' ? e['op'] : '?'
+        const target = typeof e['target'] === 'string' && e['target'] !== '' ? ` "${e['target']}"` : ''
+        const ok = typeof e['ok'] === 'boolean' ? ` ok=${String(e['ok'])}` : ''
+        return `${op}${target}${ok}`
+      })
+      const actionsLine = actionRows.length === 0
+        ? ''
+        : `\nactions: ${actionRows.join(' | ')}`
+          + (driveEvents.length > actionRows.length ? ` (+${String(driveEvents.length - actionRows.length)} more)` : '')
       // 续驾引导：本行是回执里**唯一**把「回主驾」与「走兜底」分开的地方。停驶后 `act` 只是
       // 一步的兜底（动作会执行，但驾驶段不因此接上），模型若把它当续驾就会一直手动做下去；
       // 想继续驾驶只能 `drive_command{cmd:"resume"}`，hint 逐字来自本次交接的 resume 行。
       // 有界 ≤200 字符；只有交接在时出现（无交接的 status 回执逐字节不变）。
+      const resumeCall = `drive_command{cmd:"resume"${resumeLines.length > 0 ? ',hint:"<one of the resume hints above>"' : ''}}`
       const continueLine = h === undefined
         ? ''
-        : `continue driving with drive_command{cmd:"resume"${resumeLines.length > 0 ? ',hint:"<one of the resume hints above>"' : ''}}; act is one step, not a continuation`
+        : `continue driving with ${resumeCall}; act is one step, not a continuation`
       return `${tag}: ${status}`
         + (value.url === undefined ? '' : `\nurl: ${String(value.url)}`)
         + (value.steps === undefined ? '' : `\nsteps: ${String(value.steps)}`)
         + (value.model_asks === undefined ? '' : ` model_asks: ${String(value.model_asks)}`)
         // 多段会话：段号进文本回执（白名单已放行；不渲染等于调用方看不见）。
         + (typeof value.segment === 'number' ? `\nsegment: ${String(value.segment)}` : '')
+        + actionsLine
         + (h !== undefined && h.summary !== undefined ? `\nhandoff: ${String(h.summary)}` : '')
         + (unlock.length > 0 ? `\nunblock: ${unlock.join(' | ')}` : '')
+        + (unblockActionRows.length > 0 ? `\nunblock_actions: ${unblockActionRows.join(' | ')}` : '')
         + (resumeLines.length > 0 ? `\nresume: ${resumeLines.join(' | ')}` : '')
+        + finishLine
         + (continueLine === '' ? '' : `\nnext: ${continueLine}`)
         + (value.out_dir === undefined ? '' : `\nevidence: ${String(value.out_dir)}`)
     }

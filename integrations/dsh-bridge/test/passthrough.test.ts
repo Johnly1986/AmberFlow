@@ -792,6 +792,231 @@ test('渲染：handoff 回执点名续驾通道（drive_command resume），并�
     'without resume actions the line drops the hint placeholder instead of pointing at a missing line')
 })
 
+test('渲染：疑似达成交接另起一行给可照抄的 finish 出口（信号位是占位）+ unblock_actions 行 + 动作行', () => {
+  // 弃权交接（no-valid-target / arrival-suspected）且引擎给了 finish 动作 = 目标可能已经达成：
+  // 回执多给两行——结构化动作与「先核对页面 → 达成即声明信号 finish」的指引；`next:` 不分档，
+  // 护栏句（「act 只是一步，不是续驾」）每一档都在。
+  const handoff = {
+    step_id: 2, stop_code: 'low_confidence',
+    summary: 'low_confidence @ step 2 — 本段未声明 final_signal / expect_arrival：无法裁决完成（完成只认信号）',
+    abstain_reason: 'no-valid-target',
+    unblock_actions: [{ cmd: 'finish', args: {} }],
+    what_would_unblock: ['若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；否则先 observe 核对池里是否缺了入口，再 resume 带 hint 点名'],
+    resume_actions: [{ cmd: 'resume', args: { hint: '#ucc-1' } }],
+  }
+  const value = {
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+    url: 'http://fixture.local/maps', steps: 2, model_asks: 3, out_dir: '/tmp/pilot-1',
+    handoff,
+    events: [
+      { type: 'started', ok: true, url: 'http://fixture.local/page' },
+      { type: 'drive', op: 'click', target: 'Google apps', ok: true, step: 1 },
+      { type: 'drive', op: 'click', target: 'Maps, row 1 of 6', ok: false, step: 2 },
+      { type: 'handoff', handoff },
+    ],
+  }
+  const text = renderSessionResult(value)
+  const lines = text.split('\n')
+  const finish = lines.find((l) => l.startsWith('finish: '))
+  const next = lines.find((l) => l.startsWith('next: '))
+  assert.ok(finish !== undefined, 'a reached handoff carries its own finish guidance line')
+  assert.ok(finish.includes('drive_command{cmd:"finish",signal:{<signal>}}'),
+    'the copyable finish call is spelled out (a bare {cmd:"finish"} is rejected: it needs a signal)')
+  assert.ok(finish.includes('completion is judged by the signal only'),
+    'the receipt states the red line: only the signal judges completion')
+  assert.ok(finish.includes('check the page first'), 'the guidance says to check the page before deciding')
+  assert.ok(next !== undefined, 'the continuation line is still there')
+  assert.ok(lines.indexOf(finish) < lines.indexOf(next), 'the finish guidance comes before next:')
+  assert.equal(next,
+    'next: continue driving with drive_command{cmd:"resume",hint:"<one of the resume hints above>"}; act is one step, not a continuation',
+    'the reached handoff keeps the same next: line as every other handoff (act-is-one-step guard included)')
+  assert.ok(next.length <= 200, `the continuation line stays bounded (got ${String(next.length)} chars)`)
+  const unblockActions = lines.find((l) => l.startsWith('unblock_actions: '))
+  assert.ok(unblockActions !== undefined, 'the structured unblock actions reach the text face')
+  assert.ok(unblockActions.includes('finish (needs a signal) → drive_command{cmd:"finish",signal:{<signal>}}'),
+    'the finish action carries its needs-a-signal call shape')
+  // 占位纪律：桥不知道页面长什么样，信号位只能是占位——不得出现任何具体信号操作符/值。
+  for (const line of [finish, unblockActions, next]) {
+    for (const invented of ['url_contains', 'css_exists', 'css_text_contains', 'css_value_equals', 'css_count']) {
+      assert.equal(line.includes(invented), false, `the bridge never invents a signal operator (${invented})`)
+    }
+  }
+  assert.equal(lines.find((l) => l.startsWith('actions: ')),
+    'actions: click "Google apps" ok=true | click "Maps, row 1 of 6" ok=false',
+    'the engine actions of this response are summarized as op/target/ok (no extra observe needed)')
+  // 声明式到站是同一档：交接事实变，续法不变。
+  const arrival = renderSessionResult({
+    ...value,
+    handoff: { ...handoff, abstain_reason: 'arrival-suspected' },
+  })
+  assert.equal(arrival.split('\n').find((l) => l.startsWith('finish: ')), finish,
+    'arrival-suspected takes the same finish guidance')
+  assert.equal(arrival.split('\n').find((l) => l.startsWith('next: ')), next,
+    'arrival-suspected keeps the same next: line')
+  // 动作行有界：超出显示条数用计数收尾，不把整段轨迹塞进回执。
+  const many = renderSessionResult({
+    ...value,
+    events: Array.from({ length: 8 }, (_, i) => ({ type: 'drive', op: 'click', target: `row-${String(i)}`, ok: i % 2 === 0, step: i + 1 })),
+  })
+  assert.ok(many.includes('actions: click "row-0" ok=true | click "row-1" ok=false | click "row-2" ok=true'
+    + ' | click "row-3" ok=false | click "row-4" ok=true | click "row-5" ok=false (+2 more)'),
+    'the action summary shows at most 6 rows and counts the rest')
+})
+
+test('渲染：未达成态回执除新增 actions: 行外逐字节不变（不带 events 的形状整张相等）', () => {
+  const resumeLine = 'next: continue driving with drive_command{cmd:"resume"}; act is one step, not a continuation'
+  const resumeHintLine = 'next: continue driving with drive_command{cmd:"resume",hint:"<one of the resume hints above>"}; act is one step, not a continuation'
+  const cases: Array<{ label: string; value: Record<string, unknown>; expected: string }> = [
+    {
+      label: 'bare handoff',
+      value: {
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'unreachable',
+        handoff: { step_id: 1, stop_code: 'unreachable', summary: 'no connection' },
+      },
+      expected: ['ok drive [s-1]: handoff', 'handoff: no connection', resumeLine].join('\n'),
+    },
+    {
+      label: 'needs_value（结构化动作是 resume value 占位，不是 finish）',
+      value: {
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'needs_value', steps: 1,
+        handoff: {
+          step_id: 1, stop_code: 'needs_value', summary: 'needs_value @ step 1',
+          needs_value: { target: 'Search', key: 'q', ref: 'e3' },
+          what_would_unblock: ['resume 带 value：{"q":"<值>"}'],
+          unblock_actions: [{ cmd: 'resume', args: { value: '<q>' } }],
+        },
+        events: [{ type: 'drive', op: 'click', target: 'Search', ok: true, step: 1 }],
+      },
+      expected: [
+        'ok drive [s-1]: handoff', 'steps: 1', 'actions: click "Search" ok=true', 'handoff: needs_value @ step 1',
+        'unblock: resume 带 value：{"q":"<值>"}', resumeLine,
+      ].join('\n'),
+    },
+    {
+      label: '遮挡（precondition_named = modal-blocking：目标没达成，不给 finish）',
+      value: {
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+        handoff: {
+          step_id: 2, stop_code: 'low_confidence', summary: 'low_confidence @ step 2',
+          precondition_named: { name: 'modal-blocking', evidence: 'unhittable:covered' },
+          what_would_unblock: ['先关掉遮挡层再 resume'],
+          resume_actions: [{ cmd: 'resume', args: { hint: '#modal-close' } }],
+        },
+      },
+      expected: [
+        'ok drive [s-1]: handoff', 'handoff: low_confidence @ step 2', 'unblock: 先关掉遮挡层再 resume',
+        'resume: resume hint=#modal-close', resumeHintLine,
+      ].join('\n'),
+    },
+    {
+      label: '弃权归因在，但引擎没给 finish 动作',
+      value: {
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+        handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'low_confidence @ step 2', abstain_reason: 'no-valid-target' },
+      },
+      expected: ['ok drive [s-1]: handoff', 'handoff: low_confidence @ step 2', resumeLine].join('\n'),
+    },
+    {
+      label: '有 finish 动作但没有 abstain_reason（两个条件缺一不可）',
+      value: {
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+        handoff: {
+          step_id: 2, stop_code: 'low_confidence', summary: 'low_confidence @ step 2',
+          unblock_actions: [{ cmd: 'finish', args: {} }],
+        },
+      },
+      expected: ['ok drive [s-1]: handoff', 'handoff: low_confidence @ step 2', resumeLine].join('\n'),
+    },
+  ]
+  for (const c of cases) {
+    const text = renderSessionResult(c.value)
+    assert.equal(text, c.expected, `${c.label}: the non-reached receipt changes only by the actions: line`)
+    assert.equal(text.includes('unblock_actions:'), false, `${c.label}: no structured-action line`)
+    assert.equal(text.includes('\nfinish:'), false, `${c.label}: no finish guidance line`)
+    assert.equal(text.includes('cmd:"finish"'), false, `${c.label}: no finish guidance`)
+  }
+})
+
+test('渲染：所有交接形状的 next: 行与 HEAD 逐字节相同（无分档，护栏句恒在）', () => {
+  const resumeLine = 'next: continue driving with drive_command{cmd:"resume"}; act is one step, not a continuation'
+  const resumeHintLine = 'next: continue driving with drive_command{cmd:"resume",hint:"<one of the resume hints above>"}; act is one step, not a continuation'
+  const resumeActions = [{ cmd: 'resume', args: { hint: '#ucc-1' } }]
+  const shapes: Array<{ label: string; handoff: Record<string, unknown>; expected: string }> = [
+    { label: 'bare handoff', handoff: { step_id: 1, stop_code: 'unreachable', summary: 'no connection' }, expected: resumeLine },
+    { label: 'needs_value', handoff: { step_id: 1, stop_code: 'needs_value', summary: 'x', unblock_actions: [{ cmd: 'resume', args: { value: '<q>' } }] }, expected: resumeLine },
+    { label: 'modal-blocking', handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'x', precondition_named: { name: 'modal-blocking', evidence: 'unhittable:covered' } }, expected: resumeLine },
+    { label: 'abstain without finish', handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'x', abstain_reason: 'no-valid-target' }, expected: resumeLine },
+    { label: 'finish without abstain', handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'x', unblock_actions: [{ cmd: 'finish', args: {} }] }, expected: resumeLine },
+    {
+      label: 'reached (no-valid-target + finish)',
+      handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'x', abstain_reason: 'no-valid-target', unblock_actions: [{ cmd: 'finish', args: {} }], resume_actions: resumeActions },
+      expected: resumeHintLine,
+    },
+    {
+      label: 'reached (arrival-suspected + finish)',
+      handoff: { step_id: 2, stop_code: 'low_confidence', summary: 'x', abstain_reason: 'arrival-suspected', unblock_actions: [{ cmd: 'finish', args: {} }], resume_actions: resumeActions },
+      expected: resumeHintLine,
+    },
+    { label: 'budget_exceeded', handoff: { step_id: 32, stop_code: 'budget_exceeded', summary: 'x' }, expected: resumeLine },
+  ]
+  for (const s of shapes) {
+    for (const key of ['handoff', 'handoff_open'] as const) {
+      const text = renderSessionResult({
+        ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+        steps: 2, model_asks: 1, [key]: s.handoff,
+        events: [{ type: 'drive', op: 'click', target: 'Google apps', ok: true, step: 1 }],
+      })
+      const next = text.split('\n').find((l) => l.startsWith('next: '))
+      assert.equal(next, s.expected, `${s.label} (${key}): the next: line is the one unconditional template`)
+      assert.ok((next ?? '').length <= 200, `${s.label} (${key}): the continuation line stays bounded`)
+    }
+  }
+})
+
+test('渲染：无交接的 drive 回执不出现任何新行', () => {
+  const text = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'driving',
+    url: 'http://fixture.local/page', steps: 1, model_asks: 1, out_dir: '/tmp/pilot-1',
+    events: [{ type: 'drive', op: 'click', target: 'Google apps', ok: true, step: 1 }],
+  })
+  assert.equal(text, [
+    'ok drive [s-1]: driving', 'url: http://fixture.local/page', 'steps: 1 model_asks: 1', 'evidence: /tmp/pilot-1',
+  ].join('\n'), 'a receipt without a handoff stays exactly what it was (events alone add no line)')
+  const status = renderSessionResult({
+    ok: true, op: 'drive_status', session_id: 's-1', status: 'done', verified: true, proof: 'predeclared',
+    url: 'http://fixture.local/maps', steps: 2, model_asks: 1, out_dir: '/tmp/pilot-1',
+  })
+  assert.equal(status.includes('next:'), false, 'no handoff = no continuation line')
+  assert.equal(status.includes('actions:'), false, 'no handoff = no action summary line')
+})
+
+test('渲染：drive_terminal 把「起新会话」写成可照抄的 close → open 两步', () => {
+  const text = renderSessionResult({
+    ok: false, op: 'drive', session_id: 's-1', code: 'drive_terminal',
+    reason: 'the pilot driver has run its maximum of 4 segments (MAX_SEGMENTS); start a new session to drive again',
+    session_alive: true,
+  })
+  const next = text.split('\n').find((l) => l.startsWith('next: '))
+  assert.ok(next !== undefined, 'the terminal receipt carries a continuation line')
+  assert.ok(next.includes('op:"close", session_id:"s-1"'),
+    'step one is closing this session — it frees the concurrency slot a new open needs')
+  assert.ok(next.includes('session_limit'), 'the receipt says why a bare open fails while the session stays registered')
+  assert.ok(next.includes('op:"open", url:"<the same url>"'),
+    'step two is opening the same URL; the bridge invents no URL when the engine gave none')
+  const withUrl = renderSessionResult({
+    ok: false, op: 'drive_command', session_id: 's-2', code: 'drive_terminal',
+    reason: 'the pilot driver is terminal; start a new session to drive again',
+    url: 'http://fixture.local/maps',
+  })
+  assert.ok(withUrl.includes('op:"close", session_id:"s-2"') && withUrl.includes('op:"open", url:"http://fixture.local/maps"'),
+    'the session id and URL are the facts the receipt already carries')
+  const other = renderSessionResult({
+    ok: false, op: 'drive', session_id: 's-1', code: 'config_error', reason: 'drive needs a non-empty goal string',
+    session_alive: true,
+  })
+  assert.equal(other.includes('next:'), false, 'other failure codes keep their receipt as it was')
+})
+
 test('渲染：open{goal} 失败时 drive 子块照样透出', () => {
   const text = renderSessionResult({
     ok: false, op: 'open', session_id: 's-1', code: 'engine_unresponsive', reason: 'the session is not usable',
