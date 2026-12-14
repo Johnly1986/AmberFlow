@@ -1000,7 +1000,7 @@ async function scenarioSessionAttest(env: NodeJS.ProcessEnv, origin: string): Pr
 /**
  * 交接（handoff）打开时 session 照常可用：零模型造一个确定性停因（任务页漂移
  * off_task_page）→ 停驶交接 → session 的 observe/act/read 在交接期间可用 →
- * finish（预声明信号不成立）= 单行被拒（outcome=stay，会话不杀）→ redirect 回任务页解除。
+ * finish（redirect 已作废段级声明，无信号可复用）= 单行被拒（outcome=stay，会话不杀）→ redirect 回任务页解除。
  */
 async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
   const sessionOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-verify-session-drive-handoff-"));
@@ -1053,8 +1053,10 @@ async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Prom
     const unblock = handoff["what_would_unblock"] as string[];
     assert.ok(Array.isArray(unblock) && unblock.length > 0 && unblock.length <= 3, "unblock hints are bounded");
     assert.ok(unblock.some((h) => h.includes("redirect")), "unblock names the deterministic recovery");
-    assert.equal(typeof handoff["final_signal"], "string",
-      "a declared final signal is echoed as a bounded end-state fact on the handoff");
+    assert.equal(handoff["final_signal"], null,
+      "the redirect voided the declared final signal: the handoff no longer echoes it");
+    assert.equal("signal_source" in handoff, false,
+      "a voided declaration leaves no signal_source (this context declares no end state)");
     assert.equal("weak_picks" in handoff, false,
       "no sub-floor model vote (agent driving asks no model) = no weak_picks key");
     assert.equal("frames_excluded" in handoff, false,
@@ -1108,11 +1110,12 @@ async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Prom
     assert.equal((await request("driveStatus"))["status"], "handoff", "the handoff stays open and unchanged");
     assert.equal(hostPage(), page0, "the refused drive touches nothing");
 
-    // 预声明信号不成立时 finish 只是单行被拒（交接保持打开，不杀会话）。
+    // 段级声明已被上面的 redirect 作废：裸 finish 无信号可复用，只是单行被拒（交接保持打开，不杀会话）。
     const refused = await request("driveCommand", { cmd: "finish" });
     assert.equal(refused["ok"], false);
     assert.equal(refused["outcome"], "stay");
-    assert.equal(refused["code"], "signal_not_held", "finish without a held signal is a structured single-line failure");
+    assert.equal(refused["code"], "config_error",
+      "after the redirect voided the declaration, a bare finish needs an explicit signal");
     assert.equal(typeof refused["reason"], "string");
     assert.ok(String(refused["reason"]).length > 0, "a single-line refusal promotes its reason to the top level");
     assert.equal((await request("driveStatus"))["status"], "handoff", "the handoff stays open after the refusal");
@@ -1205,7 +1208,8 @@ async function unjudgedRun(
 
 /**
  * 未声明 `final_signal` / `expect_arrival` 的段：照常执行，但交接摘要尾句显式写明「无法裁决完成」；
- * 声明面（`final_signal` 或 `expect_arrival`）不带该句。动作、停因、步数声明前后逐字节一致。
+ * 声明面（`final_signal` 或 `expect_arrival`）在**成功 redirect 之后**同样回到缺判据状态（段级声明
+ * 随之作废）→ 摘要带该句。动作、停因、步数声明前后逐字节一致。
  */
 async function scenarioCompletionUnjudged(env: NodeJS.ProcessEnv, origin: string): Promise<void> {
   // ---- 纯投影面：警告只进摘要文本，键集不变；长摘要时警告仍活到桥面 300 界内 ----
@@ -1237,19 +1241,19 @@ async function scenarioCompletionUnjudged(env: NodeJS.ProcessEnv, origin: string
       `未声明完成判据的交接（顶层 / events[] / handoff_open 三处）必须带警告：${summary}`);
   }
   for (const summary of declared.summaries) {
-    assert.equal(summary.includes("无法裁决完成"), false,
-      `声明了 final_signal 的段不带警告：${summary}`);
+    assert.ok(summary.includes("无法裁决完成"),
+      `redirect 作废声明后警告回归：${summary}`);
   }
   assert.equal(declared.stopCode, undeclared.stopCode, "声明前后停因一致");
   assert.equal(declared.steps, undeclared.steps, "声明前后步数一致");
   assert.deepEqual(declared.fingerprint, undeclared.fingerprint,
     "声明前后动作逐字节一致（警告不改执行行为）");
 
-  // ---- expect_arrival 也是声明面：同样不带警告 ----
+  // ---- expect_arrival 也是声明面：redirect 作废后同样带警告 ----
   const arrival = await unjudgedRun(env, origin, { expect_arrival: "/detail.html" }, "verify-session-drive-unjudged-c");
   for (const summary of arrival.summaries) {
-    assert.equal(summary.includes("无法裁决完成"), false,
-      `声明了 expect_arrival 的段不带警告：${summary}`);
+    assert.ok(summary.includes("无法裁决完成"),
+      `redirect 作废声明后警告回归：${summary}`);
   }
 }
 
@@ -2171,7 +2175,8 @@ async function scenarioExplore(env: NodeJS.ProcessEnv, origin: string): Promise<
     const duringHandoff = await request("explore");
     assert.equal(duringHandoff["ok"], true, "explore works while a handoff is open");
     assert.equal(duringHandoff["url"], `${origin}/detail.html`);
-    assert.equal(duringHandoff["final_signal_held"], false, "the declared signal still does not hold");
+    assert.equal("final_signal_held" in duringHandoff, false,
+      "the redirect voided the declaration: explore echoes no signal fact at all");
     const status = await request("driveStatus");
     assert.equal(status["status"], "handoff", "explore does not retire the open handoff");
     assert.equal((status["handoff_open"] as Record<string, unknown>)["stop_code"], "off_task_page");

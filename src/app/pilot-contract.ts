@@ -81,7 +81,8 @@ export type PilotStopReason = (typeof PILOT_STOP_REASONS)[number];
  *   resume { hint?, value?, target?, skip? }（value 对象 = 多槽 k:v；字符串 = 单值，键序
  *     target → needs_value 记录的目标键 → "resumed"；带 hint 时值跟着 hint 目标走）｜
  *   continue { extend_steps? }（预算停因专用：追加步数并接上同一驾驶段，状态全保留）｜
- *   redirect { url? | goal? }（步史/禁选清段重新累计，预算不清零）｜
+ *   redirect { url? | goal? }（步史/禁选清段重新累计，预算不清零；段级 final_signal / expect_arrival
+ *     随之作废，续做须重新声明）｜
  *   finish { signal }（或复用预声明的 --final-signal；checkSignal 验证成立才记 held）｜
  *   abort {}。
  */

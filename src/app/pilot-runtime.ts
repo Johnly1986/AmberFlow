@@ -576,7 +576,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
       goal: this.drivingGoal(page === null ? "" : urlOf(page)), step: this.stepCount,
     });
   }
-  /** 改道即换语境：步史与禁选清段重新累计（预算不清零——它是已执行驾驶步的事实）。 */
+  /** 改道即换语境：步史与禁选清段重新累计（预算不清零——它是已执行驾驶步的事实）；段级完成声明（`final_signal` / `expect_arrival`）随之作废——续做须重新声明，否则旧语境的目标会被拿来裁决新页面。 */
   redirectReset(): void {
     this.history.length = 0;
     this.forbidden.clear();
@@ -592,6 +592,7 @@ export class PilotRuntime extends PilotRuntimeState implements PilotCommandTarge
     this.missedHint = null;
     this.lastValueNeed = null;
     this.resumeHint = null;
+    this.opts.finalSignal = undefined; this.expectArrival = null;
     this.gate = null;
     this.attestConsult = null; this.attestApproved = false; this.attestRejected = false;
     this.pendingConsult = null; this.pendingRescue = null; this.consultTarget = null;

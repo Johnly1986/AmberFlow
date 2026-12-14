@@ -109,9 +109,9 @@ export class SessionPilotDriver {
   private previous: { stop_code: PilotStopCode | null; handoff: Record<string, unknown> | null } | null = null;
   private closed = false;
   private lastStatusName = "idle";
-  /** 最后一段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明）。 */
+  /** 最后一段声明的结束态信号（`explore` 的 `final_signal_held` 取数口；null = 未声明；成功 redirect 即作废）。 */
   private segmentFinalSignal: Record<string, unknown> | null = null;
-  /** 最后一段声明的到站锚点（`expect_arrival`；null = 未声明）。只用于「本段能否裁决完成」的警告。 */
+  /** 最后一段声明的到站锚点（`expect_arrival`；null = 未声明；成功 redirect 即作废）。只用于「本段能否裁决完成」的警告。 */
   private segmentExpectArrival: string | null = null;
 
   constructor(deps: SessionPilotDeps) {
@@ -496,6 +496,12 @@ export class SessionPilotDriver {
     const cmdEvents = this.takeEvents();
     const result = cmdEvents.find((e) => e["type"] === "command_result")
       ?? cmdEvents.find((e) => e["type"] === "error") ?? null;
+    // redirect 成功 = 换语境：pilot 侧已作废段级完成声明，会话面这份副本同步清空——否则交接摘要
+    // 与 explore 仍会暗示一个已作废的信号。导航失败的 redirect（nav_failed/stay）不清：语境没换。
+    if (cmd === "redirect" && outcome === "drive" && result !== null && result["ok"] === true) {
+      this.segmentFinalSignal = null;
+      this.segmentExpectArrival = null;
+    }
     if (outcome === "drive") {
       const stepped = await this.step();
       const stepEvents = Array.isArray(stepped["events"]) ? stepped["events"] as Array<Record<string, unknown>> : [];

@@ -997,16 +997,39 @@ async function scenarioAttestConsult(origin: string): Promise<void> {
     assert.equal(rt.stopCode, null, "reject leaves the run open, not verified");
     assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult.id, answer: "approve" })), "stay");
     assert.equal(rt.stopCode, null, "reject cannot be flipped by a later approve");
+    // ① redirect = 换语境：段级完成声明作废 → 裸 finish 没有可复用的声明信号，只能回 config_error。
     assert.equal(await rt.handleLine(JSON.stringify({ cmd: "redirect", goal: "Open detail" })), "drive");
-    assert.equal(await rt.drive(), PILOT_AWAIT_ATTEST, "redirect starts a fresh consult");
-    const second = rt.attestConsult!;
-    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: second.id, answer: "approve" })), "close");
-    assert.equal(rt.stopCode, "final_signal_held");
+    assert.equal(await rt.handleLine(JSON.stringify({ cmd: "finish" })), "stay");
+    const refusal = events.filter((e) => e["type"] === "command_result").at(-1)!;
+    assert.equal(refusal["ok"], false, "finish without a signal is a single-line failure");
+    assert.equal(refusal["code"], "config_error",
+      "finish needs a signal: the redirect voided the predeclared one (the caller must re-declare)");
+    // ② 再驾驶一轮：没有可判的声明信号 → 不开 attest consult（否则就是拿旧语境的信号裁决新语境）。
+    assert.notEqual(await rt.drive(), PILOT_AWAIT_ATTEST, "a voided declaration opens no attest consult");
+    assert.equal(rt.attestConsult, null, "no attest consult without a declared signal");
     await rt.finish(null);
     const end = events.find((e) => e["type"] === "pilot_end")!;
-    assert.equal(end["verified"], true, "approve keeps the predeclared proof and finishes verified");
+    assert.equal(end["verified"], false, "a voided declaration cannot finish the run verified");
   } finally {
     await rt.closeBrowser();
+  }
+  // ③ attest 覆盖保留：重新声明（公开面 = 新 run 的预声明信号）后 await_attest → approve → verified。
+  const second = await boot({
+    url: `${origin}/home.html`, goal: "Open detail", maxSteps: 1, hosts: [new URL(origin).hostname],
+    finalSignal: { css_exists: "#detail-link" }, policy: { completion: { attest: true } },
+  });
+  try {
+    assert.equal(await second.rt.drive(), PILOT_AWAIT_ATTEST, "a declared signal opens the attest consult");
+    const consult2 = second.rt.attestConsult!;
+    assert.equal(
+      await second.rt.handleLine(JSON.stringify({ cmd: "answer", consult_id: consult2.id, answer: "approve" })),
+      "close");
+    assert.equal(second.rt.stopCode, "final_signal_held");
+    await second.rt.finish(null);
+    const end2 = second.events.find((e) => e["type"] === "pilot_end")!;
+    assert.equal(end2["verified"], true, "approve keeps the predeclared proof and finishes verified");
+  } finally {
+    await second.rt.closeBrowser();
   }
 }
 
