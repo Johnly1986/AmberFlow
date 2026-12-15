@@ -1061,6 +1061,13 @@ async function scenarioHandoffPlay(env: NodeJS.ProcessEnv, origin: string): Prom
       "no sub-floor model vote (agent driving asks no model) = no weak_picks key");
     assert.equal("frames_excluded" in handoff, false,
       "no cross-origin sub-frame = no frames_excluded key (old handoff shape)");
+    // 现场事实三项的顶层承载与证据块同源（此停因没有动作，账本与池窗口不出现；禁选恒在）。
+    const driftEvidence = (handoff["why_stuck"] as Record<string, unknown>)["evidence"] as Record<string, unknown>;
+    assert.deepEqual(handoff["forbidden"], driftEvidence["forbidden"], "forbidden refs are top-level and match evidence");
+    assert.equal("ledger" in handoff, false, "no executed step = no ledger key");
+    assert.equal(handoff["pool_window"], driftEvidence["pool_window"], "pool window top-level matches evidence (absent when no pool)");
+    const driftView = projectHandoff(handoff as unknown as PilotHandoff);
+    assert.deepEqual(driftView["forbidden"], handoff["forbidden"], "the projection carries forbidden refs");
     const driftEvents = assertBoundedEvents(drifted["events"], "handoff/drift");
     const handoffEvent = driftEvents.find((e) => e["type"] === "handoff") as Record<string, unknown> | undefined;
     assert.ok(handoffEvent !== undefined, "the handoff event is projected into events[]");
@@ -1311,6 +1318,17 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     assert.equal(resumed["ok"], true);
     assert.equal(resumed["outcome"], "drive");
     assert.equal(resumed["stop_code"], "budget_exceeded", "the one-step budget is spent on the pick");
+    // 现场事实三项（账本 / 禁选 / 池窗口）：交接块顶层与证据块同源，会话投影原样带到顶层。
+    const budgetHandoff = resumed["handoff"] as Record<string, unknown>;
+    const budgetEvidence = (budgetHandoff["why_stuck"] as Record<string, unknown>)["evidence"] as Record<string, unknown>;
+    assert.equal((budgetHandoff["ledger"] as unknown[]).length, 1, "the executed pick is recorded in the ledger");
+    for (const key of ["ledger", "forbidden", "pool_window"] as const) {
+      assert.deepEqual(budgetHandoff[key], budgetEvidence[key], `budget handoff top-level ${key} matches the evidence block`);
+    }
+    const budgetView = projectHandoff(budgetHandoff as unknown as PilotHandoff);
+    for (const key of ["ledger", "forbidden", "pool_window"] as const) {
+      assert.deepEqual(budgetView[key], budgetHandoff[key], `session projection carries top-level ${key}`);
+    }
     // 每步进度行：无 id 的 unsolicited 行（桥据此续期看门狗），且不干扰请求/响应配对。
     const progress = responses.filter((r) => r["type"] === "drive_progress");
     assert.ok(progress.length >= 1, "a step emits a drive_progress line");
@@ -1323,7 +1341,12 @@ async function scenarioBudgetTerminal(env: NodeJS.ProcessEnv, origin: string): P
     assert.equal(typeof refused["reason"], "string");
     assert.ok(String(refused["reason"]).length > 0, "the budget refusal carries a top-level reason");
     assert.equal((await request("observe", { max: 10 }))["ok"], true, "the session keeps working after the budget refusal");
-    assert.equal((await request("driveStatus"))["stop_code"], "budget_exceeded");
+    const budgetStatus = await request("driveStatus");
+    assert.equal(budgetStatus["stop_code"], "budget_exceeded");
+    const budgetEcho = budgetStatus["handoff_open"] as Record<string, unknown>;
+    assert.deepEqual(budgetEcho["ledger"], budgetHandoff["ledger"], "the open-handoff echo carries the same ledger");
+    assert.deepEqual(budgetEcho["forbidden"], budgetHandoff["forbidden"], "the open-handoff echo carries the same forbidden refs");
+    assert.deepEqual(budgetEcho["pool_window"], budgetHandoff["pool_window"], "the open-handoff echo carries the same pool window");
     // 预算停是段终态：**不带 goal** 的 drive 回 handoff_open + can_continue/budget（不是 drive_terminal）。
     const reuse = await request("drive", { driver: "agent" });
     assert.equal(reuse["ok"], false);

@@ -229,6 +229,19 @@ async function applyBudgetContinue(target: PilotCommandTarget, args: Record<stri
   return "drive";
 }
 
+/**
+ * `resume.goal` 细化题面：弃权是「按这个题面无法决策」，正确响应是把题面改得更可达（补背景 /
+ * 补目标），而不是接管任务。**不调 `redirectReset()`**——细化不是换语境：步史、账本、禁选全部
+ * 保留，同一目标再试仍受 `guardStop` 约束（重试风暴的硬界在既有停因里）。返回回执用的题面摘要；
+ * `null` = 本次没给 goal（回执不出现该键）。
+ */
+function refineGoal(target: PilotCommandTarget, args: Record<string, unknown>): string | null {
+  const goal = args["goal"];
+  if (typeof goal !== "string" || !nonEmpty(goal)) return null;
+  target.opts.goal = clipText(goal, 400);
+  return clipText(goal, 200);
+}
+
 /** 一条已校验指令的分派（resume/redirect/finish/abort 闭集）。 */
 export async function handlePilotCommand(
   target: PilotCommandTarget, cmd: PilotAgentCommand, args: Record<string, unknown>,
@@ -290,9 +303,10 @@ export async function handlePilotCommand(
       // resume.hint 点名收窄：写进下一步的规则档（hint 命中即确定性执行，零模型）。
       const hint = args["hint"];
       if (typeof hint === "string" && hint.trim() !== "") target.resumeHint = hint.trim();
+      const goalDigest = refineGoal(target, args);
       target.inertRun = 0;
       target.handoffOpen = null;
-      target.respond({ type: "command_result", ok: true, resumed: true, step: target.stepCount, ...(skipped ? { skipped: target.lastPickedRef } : {}) });
+      target.respond({ type: "command_result", ok: true, resumed: true, step: target.stepCount, ...(skipped ? { skipped: target.lastPickedRef } : {}), ...(goalDigest === null ? {} : { goal_digest: goalDigest }) });
       return "drive";
     }
     case "continue": return await applyBudgetContinue(target, args);
