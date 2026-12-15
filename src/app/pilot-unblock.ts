@@ -26,14 +26,16 @@ export interface PilotUnblockContext {
   needsValueTarget?: string;
   /**
    * 模型**显式弃权**（`model_abstain` 事实或概率头 argmax 落在保留弃权槽）：`low_confidence`
-   * 的建议按池构成分流——池里有可用候选（`model-unsure`）是题面不可达，先细化题面；
+   * 的建议按池构成分流——池里有可用候选（`model-unsure`）给可核对的双分支：目标在 top-k/池里
+   * 才是题面不可达（`resume{goal}` 细化题面），不在当前页就换入口/页面/会话；
    * 池召回（空池/全禁选）仍保留入口召回方向，不把抽取问题误标成题面问题。
    */
   modelAbstained?: boolean;
   /**
    * 低置信三义分类（与交接顶层 `low_confidence_kind` 同一读数）：弃权分支用它把
-   * 「题面不可达」（`model-unsure`）与「池召回」（`observation-empty` /
-   * `observation-all-forbidden`）分开；缺省 = 不猜档位（沿用既有分支）。
+   * 「池里有可用候选」（`model-unsure`，是否题面不可达还要看目标在不在池里）与
+   * 「池召回」（`observation-empty` / `observation-all-forbidden`）分开；缺省 = 不猜档位
+   * （沿用既有分支）。
    */
   lowConfidenceKind?: LowConfidenceKind;
   /**
@@ -78,15 +80,15 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
         ];
       }
       // 弃权（模型看过候选仍说"都不推进"）按事实分流：到站证据已在上面返回，这里区分
-      // 池里有可用候选（题面不可达）与池召回（空池/全禁选）。题面不可达的出口是
-      // resume{goal} 细化题面；已达成仍以声明信号后 finish 收口（完成只认信号）。
+      // 池里有可用候选（是否题面不可达取决于目标在不在池里，交给看得到页面与 top-k 的调用方
+      // 核对）与池召回（空池/全禁选）。已达成仍以声明信号后 finish 收口（完成只认信号）。
       if (ctx?.modelAbstained === true) {
         if (ctx.modalBlocked !== true && ctx.lowConfidenceKind === "model-unsure") {
           const finish = ctx.finalSignalDeclared === true
             ? "若目标其实已达成：核对已声明的 final_signal 后 finish（完成只认信号）"
             : "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）";
           return [
-            "题面不可达：resume{goal} 细化题面（补背景/补目标/补前置条件；步史与账本保留）",
+            "先看 top-k/池里有没有目标本身：在 → 题面不可达，resume{goal} 细化题面（补背景/补目标/补前置条件；步史与账本保留）；不在 → 目标不在当前页：换入口/换页面/换会话（headless 受限视图可 open{headful:true} 重开）",
             `${finish}；否则先 observe 核对池里缺的入口再 resume 带 hint 点名`,
           ];
         }

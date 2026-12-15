@@ -172,7 +172,8 @@ export const HANDOFF_FACT_TEXT_MAX = 300;
  * `unreachable`/`config_error`（两者是不同码，不能互串）。
  *
  * `model_abstain` 只在 `low_confidence` 且模型**显式弃权**时出现：与"引擎没拿到选择"分开，
- * 否则摘要会对后者说"该调题面"，方向是错的。
+ * 两者的摘要方向不同（弃权且池里有可用候选 → 先看池里有没有目标元素；没拿到选择 →
+ * 该调题面或换问法）。
  */
 export function stopFactsOf(a: {
   stop: PilotStopCode;
@@ -321,7 +322,8 @@ export function topPicksOf(
  * `low_confidence` 的三义分类（纯函数，单一出处）：
  *   - `observation-empty`：池里**一个候选都没有**——先查抽取/等渲染，不是问模型的问题；
  *   - `observation-all-forbidden`：抽到了但**全被禁选**——先查为什么都被排除；
- *   - `model-unsure`：有可用候选、模型看过仍没把握——这才是真正该调题面的情形。
+ *   - `model-unsure`：池里有可用候选、模型没把握——非弃权路径的方向是调题面/换问法；
+ *     显式弃权时目标也可能根本不在池里，方向先看池里有没有目标元素。
  */
 export function lowConfidenceKindOf(f: ObservationFacts): LowConfidenceKind {
   if (f.pool_size === 0) return "observation-empty";
@@ -329,10 +331,13 @@ export function lowConfidenceKindOf(f: ObservationFacts): LowConfidenceKind {
   return "model-unsure";
 }
 
-/**
- * `model-unsure` 的处置方向核心（非弃权与显式弃权两条路径共用同一措辞，避免漂移）。
- */
+/** 非弃权 `model-unsure` 的处置方向核心（`LOW_CONFIDENCE_DIRECTION` 使用）。 */
 const MODEL_UNSURE_DIRECTION = "该调题面或换问法";
+/**
+ * 显式弃权且池里有可用候选时的方向核心：不自动断言题面不可达——目标在池里才是题面问题
+ * （细化题面），不在池里是目标不在当前页（换入口/页面/会话）；判断交给看得到页面与 top-k 的调用方。
+ */
+const ABSTAIN_GOAL_DIRECTION = "先看池里有没有目标元素";
 /**
  * 三档各自的**处置方向**（一档一句人话；键闭集 = `LOW_CONFIDENCE_KINDS`，新增档位必须
  * 同时给出方向，否则编译期报缺键）。摘要进 Agent 上下文，所以写"下一步查什么"，
@@ -347,24 +352,25 @@ const LOW_CONFIDENCE_DIRECTION: Record<LowConfidenceKind, (f: ObservationFacts) 
 
 /**
  * 弃权方向句（**只用中文**：桥面 300 字符预算下，最坏拼装 = where 148 + 死目标 102，
- * 只剩 ~50 字符；英文版约 367 字符会被桥截断）。按池构成分流：
- *   - 题面不可达（`model-unsure` 且无到站证据）：方向与 `LOW_CONFIDENCE_DIRECTION["model-unsure"]`
- *     同措辞（`MODEL_UNSURE_DIRECTION`），同时保住弃权证据（候选数 + 最高候选分/弃权槽分）；
- *     后者的整句「池里至少 N 个可用候选、模型给分低于闸门」描述的是非弃权路径，显式弃权
+ * 只剩 ~50 字符；英文版约 367 字符会被桥截断）。按事实分流：
+ *   - 池里有可用候选、模型弃权、无到站证据：方向是「先看池里有没有目标元素」——目标在池里
+ *     才是题面不可达（细化题面），不在池里是目标不在当前页（换入口/页面/会话）；引擎没有
+ *     可靠的语义匹配，不自动二选一。同时保住弃权证据（候选数 + 最高候选分/弃权槽分）；
+ *     整句「池里至少 N 个可用候选、模型给分低于闸门」描述的是非弃权路径，显式弃权
  *     的现场事实是弃权票面，不照搬"给分低于闸门"；
  *   - 池召回（空池/全禁选）：先核对是否已达成，再查池召回。
- * 具体调用形状（resume{goal} / finish）由 `unblock` 行承载，摘要不重复。
+ * 具体调用形状（resume{goal} / finish / 换入口）由 `unblock` 行承载，摘要不重复。
  */
 function abstainDirectionOf(a: {
   observation: ObservationFacts | null;
   abstainScores?: { top: number; abstain: number } | null;
-}, goalUnreachable: boolean): string {
+}, modelUnsureAbstain: boolean): string {
   const seen = a.observation === null ? "" : `${String(a.observation.pool_size)} 候选不推进`;
   const scores = a.abstainScores === null || a.abstainScores === undefined
     ? ""
     : `，最高 ${a.abstainScores.top.toFixed(2)}、弃权 ${a.abstainScores.abstain.toFixed(2)}`;
   const head = seen === "" ? `模型明确弃权${scores}` : `模型明确弃权（${seen}${scores}）`;
-  const direction = goalUnreachable ? MODEL_UNSURE_DIRECTION : "先核对是否已达成，再查池召回";
+  const direction = modelUnsureAbstain ? ABSTAIN_GOAL_DIRECTION : "先核对是否已达成，再查池召回";
   return `：${head}——${direction}`;
 }
 
@@ -405,8 +411,8 @@ export function whyStuckSummary(a: {
   /**
    * 模型**显式弃权**（`model_abstain` 事实，或概率头 argmax 落在保留弃权槽）：方向按池构成
    * 分流——池召回（空池/全禁选）是"先核对是否已达成，再查池召回"；池里有可用候选
-   * （`model-unsure`）且无到站证据时这是**题面不可达**，方向改走该档既有措辞
-   * （该调题面或换问法）。到站证据在优先级链最前，已达成不会被引向细化。
+   * （`model-unsure`）且无到站证据时方向是「先看池里有没有目标元素」（目标在池里才是
+   * 题面不可达；不在池里是目标不在当前页）。到站证据在优先级链最前，已达成不会被引向细化。
    */
   modelAbstained?: boolean;
   /** 弃权票面（最高非弃权候选分 / 弃权槽分）：只有概率面可得时给，摘要据此带上量化证据。 */
@@ -428,11 +434,11 @@ export function whyStuckSummary(a: {
     ? "：已到站（完成只认信号）——声明 --final-signal 后 finish 验信号才会 pass，不要调题面/查抽取"
     : null;
   const lowConfidenceKind = a.observation === null ? null : lowConfidenceKindOf(a.observation);
-  // 题面不可达：模型弃权、无到站证据、池里有可用候选——方向不再走"先核对是否已达成"，
-  // 但弃权证据（候选数/票面分）留在摘要里（300 字符界下塞不下完整 model-unsure 整句）。
-  const goalUnreachableAbstain = a.modelAbstained === true
+  // 弃权且池里有可用候选：模型弃权、无到站证据——方向是「先看池里有没有目标元素」，
+  // 不自动断言题面不可达；弃权证据（候选数/票面分）留在摘要里（300 字符界下塞不下完整 model-unsure 整句）。
+  const modelUnsureAbstain = a.modelAbstained === true
     && a.arrivalSuspected !== true && lowConfidenceKind === "model-unsure";
-  const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a, goalUnreachableAbstain) : null;
+  const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a, modelUnsureAbstain) : null;
   const observeDirection = a.stop !== "low_confidence" || a.observeWait === null || a.observeWait === undefined
     ? null : observeWaitDirectionOf(a.observeWait);
   const direction = arrivalDirection !== null

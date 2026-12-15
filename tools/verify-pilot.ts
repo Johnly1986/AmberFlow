@@ -1659,16 +1659,33 @@ async function scenarioContextText(_origin: string): Promise<void> {
   const budgetHints = unblockHintsFor("budget_exceeded", { framesExcluded: ["https://ogs.google.com"] });
   assert.ok(!budgetHints[0]!.includes("iframe"), "a budget terminal must not lead with a frame hint (it misleads)");
   // 模型显式弃权的 unblock 按池构成分流：
-  //   - 题面不可达（model-unsure：池里有可用候选、无到站证据）：第一条指向 resume{goal} 细化题面
-  //     （补背景/补目标），并保留"若其实已达成→声明 final_signal 后 finish"的安全网；不再说
-  //     "不是把目标换个说法"（池没问题、措辞/背景才是缺口），也不退化成"换更具体的总目标"。
+  //   - 池里有可用候选（model-unsure：无到站证据）：第一条给可核对的双分支——先看 top-k/池里
+  //     有没有目标：在 → 题面不可达，resume{goal} 细化题面（补背景/补目标/补前置条件）；
+  //     不在 → 目标不在当前页：换入口/换页面/换会话（headless 受限视图可 open{headful:true} 重开）。
+  //     保留"若其实已达成→声明 final_signal 后 finish"的安全网；不出现"不是把目标换个说法"
+  //     （池没问题、措辞/背景才是缺口），也不退化成"换更具体的总目标"。
   const unreachableHints = unblockHintsFor("low_confidence", {
     modelAbstained: true, lowConfidenceKind: "model-unsure",
   });
-  assert.ok(unreachableHints[0]!.includes("题面不可达") && unreachableHints[0]!.includes("resume{goal}")
-    && unreachableHints[0]!.includes("细化题面") && unreachableHints[0]!.includes("补背景")
-    && unreachableHints[0]!.includes("补目标"),
-    `题面不可达的第一条解锁建议指向 resume{goal} 细化题面（got ${unreachableHints[0]!}）`);
+  assert.equal(unreachableHints.length, 2,
+    `弃权双分支 + 达成安全网共 2 条（≤3 条纪律；got ${unreachableHints.length}）`);
+  const branchHint = unreachableHints[0]!;
+  const [inPool = "", notInPool = ""] = branchHint.split("；不在 → ");
+  assert.ok(branchHint.includes("先看 top-k/池里有没有目标本身"),
+    `弃权第一条先让调用方核对目标在不在 top-k/池里（got ${branchHint}）`);
+  assert.ok(inPool.includes("在 → 题面不可达") && inPool.includes("resume{goal}")
+    && inPool.includes("细化题面") && inPool.includes("补背景")
+    && inPool.includes("补目标") && inPool.includes("补前置条件")
+    && inPool.includes("步史与账本保留"),
+    `在池里的分支指向 resume{goal} 细化题面（got ${inPool}）`);
+  assert.equal(branchHint.includes("该调题面或换问法"), false,
+    `弃权方向给可核对的双分支，不把"该调题面或换问法"当唯一断言（got ${branchHint}）`);
+  assert.ok(branchHint.includes("不在 → 目标不在当前页")
+    && notInPool.includes("换入口") && notInPool.includes("换页面") && notInPool.includes("换会话")
+    && notInPool.includes("headless 受限视图") && notInPool.includes("open{headful:true}"),
+    `不在池里的分支指向换入口/页面/会话，并给出 headless 受限视图的 open{headful:true} 出口（got ${notInPool}）`);
+  assert.equal(notInPool.includes("resume{goal}") || notInPool.includes("细化题面"), false,
+    `不在池里的分支不把调用方推回细化题面（got ${notInPool}）`);
   assert.ok(unreachableHints.join(" ").includes("已达成") && unreachableHints.join(" ").includes("finish"),
     "细化方向仍保留达成安全网：若目标其实已达成，声明 final_signal 后 finish（完成只认信号）");
   assert.ok(!unreachableHints.join(" ").includes("不是把目标换个说法"),
@@ -1716,7 +1733,8 @@ async function scenarioContextText(_origin: string): Promise<void> {
 /**
  * `low_confidence` 三义分离（观测体检）：同一个码背后是完全不同的处境，处置方向相反——
  * 「池里一个候选都没有」要去查抽取/等渲染，「全被禁选」要查为什么都被排除，
- * 「有可用候选、模型没把握」才该调题面。纯函数钉分类，现场钉证据真的带出来。
+ * 「有可用候选、模型没把握」的非弃权票走"该调题面或换问法"；显式弃权时目标可能根本不在
+ * 池里，方向是"先看池里有没有目标元素"（双分支在 unblock 行）。纯函数钉分类，现场钉证据真的带出来。
  */
 async function scenarioObservationHealth(_origin: string): Promise<void> {
   // ① 分类：空池 / 全禁选 / 有可用候选。
@@ -1763,15 +1781,17 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
   });
   assert.ok(worst.length <= 300, `the summary fits the bridge cap of 300 chars (got ${worst.length})`);
   // ⑤ 弃权摘要按事实分流（摘要只留方向核心，调用形状交给 unblock 行）：
-  //    ① 题面不可达（模型弃权 + 池里有可用候选 + 无到站证据）：方向 = "该调题面或换问法"
-  //       （与 model-unsure 原文同措辞），弃权证据（候选数 + 票面分）原样保留；不再默认写
-  //       "先核对是否已达成"。显式弃权的现场是弃权票面，不照搬非弃权路径的"给分低于闸门"。
+  //    ① 池里有可用候选 + 模型弃权 + 无到站证据：方向 = "先看池里有没有目标元素"（不自动
+  //       断言题面不可达），弃权证据（候选数 + 票面分）原样保留；不写"先核对是否已达成"。
+  //       显式弃权的现场是弃权票面，不照搬非弃权路径的"给分低于闸门"。
   const abstainSummary = whyStuckSummary({
     stop: "low_confidence", step: 2, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
     loopTrip: null, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
   });
-  assert.ok(abstainSummary.includes("该调题面或换问法"),
-    `题面不可达的弃权摘要恢复 model-unsure 方向（got ${abstainSummary}）`);
+  assert.ok(abstainSummary.includes("先看池里有没有目标元素"),
+    `池里有可用候选的弃权摘要先让调用方核对目标在不在池里（got ${abstainSummary}）`);
+  assert.equal(abstainSummary.includes("该调题面或换问法"), false,
+    `弃权摘要不把"该调题面或换问法"当唯一断言（got ${abstainSummary}）`);
   assert.ok(abstainSummary.includes("弃权"), "弃权摘要点名弃权");
   assert.ok(abstainSummary.includes(`${factsOf["model-unsure"].pool_size} 候选不推进`),
     `弃权摘要带上候选数（与 observation 同一份读数，got ${abstainSummary}）`);
@@ -1789,6 +1809,8 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
   assert.ok(arrivalAbstainSummary.includes("已到站") && arrivalAbstainSummary.includes("不要调题面/查抽取"),
     `到站证据压过弃权方向（got ${arrivalAbstainSummary}）`);
   assert.equal(arrivalAbstainSummary.includes("该调题面或换问法"), false, "到站时不说'该调题面或换问法'");
+  assert.equal(arrivalAbstainSummary.includes("先看池里有没有目标元素"), false,
+    "到站时也不走弃权方向（先看池里有没有目标元素）");
   //    ③ 池召回（空池/全禁选）的弃权保留既有方向句（先核对是否已达成，再查池召回）与票面分；
   //       无弃权时两档仍走原 LOW_CONFIDENCE_DIRECTION 文本（由上面的循环钉住，原文不动）。
   for (const kind of ["observation-empty", "observation-all-forbidden"] as const) {
@@ -1802,6 +1824,8 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
       `${kind} 的弃权摘要保留票面分（got ${recallAbstain}）`);
     assert.equal(recallAbstain.includes("该调题面或换问法"), false,
       `${kind} 是池召回，不是题面问题（got ${recallAbstain}）`);
+    assert.equal(recallAbstain.includes("先看池里有没有目标元素"), false,
+      `${kind} 是池召回，不引向"先看池里有没有目标元素"（got ${recallAbstain}）`);
   }
   // 概率头弃权（语料里 `top_k[0] === "<none>"` 却没有 `model_abstain` 的样本）：argmax 落在保留槽即认。
   assert.deepEqual(abstainVoteOf({ "<none>": 0.98, e4: 0.01, e23: 0.01 }),
@@ -1809,12 +1833,16 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
   assert.deepEqual(abstainVoteOf({ e4: 0.5, "<none>": 0.2 }),
     { abstained: false, top: 0.5, abstain: 0.2 }, "argmax 不在弃权槽 = 不是弃权（尽管弃权槽有分）");
   assert.deepEqual(abstainVoteOf(null), { abstained: false, top: null, abstain: null }, "无概率面 = 不猜弃权");
-  // 最坏拼装（最长 URL + 死目标 + 弃权方向句）同样 ≤300：桥面 cap 不因新方向句失守。
+  // 最坏拼装（最长 URL + 死目标 + 弃权方向句）≤300：桥面 cap 不因方向句失守。
   const abstainWorst = whyStuckSummary({
     stop: "low_confidence", step: 200, url: `https://a.test/${"x".repeat(400)}`,
     observation: { pool_size: 31, forbidden: 1, empty_labels: 0 },
     loopTrip: { desc: "y".repeat(200), tries: 3 }, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
   });
+  assert.ok(abstainWorst.includes("先看池里有没有目标元素"),
+    `最坏拼装里是池内目标核对方向（got ${abstainWorst}）`);
+  assert.equal(abstainWorst.length, 296,
+    `弃权摘要最坏拼装 = 296 字符（≤300 上限；got ${abstainWorst.length}）`);
   assert.ok(abstainWorst.length <= 300, `弃权摘要最坏拼装 ≤300 字符（got ${abstainWorst.length}）`);
   // ⑥ 非低置信停因的摘要逐字节不变（不新增方向句，旧消费者照旧解析）。
   assert.equal(
@@ -2745,13 +2773,16 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
       "the abstain pool size is the same reading as the observation count (one pool, not two)");
     assert.ok(abstained.asks >= 1, "an abstain costs at least one model ask");
     const summary = String((h["why_stuck"] as Record<string, unknown>)["summary"]);
-    // 弃权摘要 = 模型明确弃权 + 候选数（与 observation 同一份读数）+ 票面分数 + 题面不可达方向
-    // （池里有可用候选、无到站证据）；"给分低于闸门"是非弃权 model-unsure 的措辞，显式弃权不照搬。
+    // 弃权摘要 = 模型明确弃权 + 候选数（与 observation 同一份读数）+ 票面分数 + 方向
+    // （池里有可用候选、无到站证据）——先看池里有没有目标元素；"给分低于闸门"与
+    // "该调题面或换问法"是非弃权 model-unsure 的措辞，显式弃权不照搬。
     assert.ok(summary.includes(`${counts.pool_size} 候选不推进`),
       `the summary's candidate count agrees with the observation counts (got ${summary})`);
     assert.ok(summary.includes("模型明确弃权"), `the abstain is attributed to the model (got ${summary})`);
-    assert.ok(summary.includes("该调题面或换问法"),
-      `a model-unsure abstain without arrival evidence points at tuning the prompt (got ${summary})`);
+    assert.ok(summary.includes("先看池里有没有目标元素"),
+      `a model-unsure abstain first asks whether the goal is in the pool (got ${summary})`);
+    assert.equal(summary.includes("该调题面或换问法"), false,
+      `an abstain does not assert prompt tuning as the sole cause (got ${summary})`);
     assert.equal(summary.includes("先核对是否已达成"), false,
       `the old default direction is gone for an unreachable goal (got ${summary})`);
     assert.equal(summary.includes("给分低于闸门"), false,
@@ -2759,14 +2790,23 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
     assert.ok(summary.includes("0.98") && summary.includes("0.01"),
       `the abstain summary keeps both scores (got ${summary})`);
     // 运行期接线：handoff 把同一份 observation 的低置信档位传进 unblock，模型弃权 + 可用候选
-    // 走 resume{goal} 细化题面（不是旧的"达成确认或入口召回/不是换个说法"）。
+    // 走可核对的双分支（在池里 → resume{goal} 细化题面；不在池里 → 换入口/页面/会话，含 headful）。
     const hints = h["what_would_unblock"] as string[];
+    assert.ok(Array.isArray(hints) && hints.some((x) => x.includes("先看 top-k/池里有没有目标本身")),
+      `the runtime handoff asks the caller to check whether the goal is in the pool (got ${JSON.stringify(hints)})`);
     assert.ok(Array.isArray(hints) && hints.some((x) => x.includes("resume{goal}") && x.includes("细化题面")),
       `the runtime handoff routes a model-unsure abstain to refine hints (got ${JSON.stringify(hints)})`);
+    assert.ok(hints.some((x) => x.includes("不在 → 目标不在当前页") && x.includes("换入口/换页面/换会话")
+      && x.includes("open{headful:true}")),
+      `the not-in-pool branch offers changing entry/page/session, including open{headful:true} (got ${JSON.stringify(hints)})`);
+    assert.equal(hints.join(" ").includes("该调题面或换问法"), false,
+      "the runtime unblock does not assert prompt tuning as the sole cause");
     assert.equal(hints.join(" ").includes("不是把目标换个说法"), false,
       "pool is not the bottleneck here: the old 'not a rewording' advice is gone");
     assert.ok(hints.some((x) => x.includes("已达成") && x.includes("finish")),
       "the refine hint keeps the already-reached safety net (declare the signal, then finish)");
+    assert.ok(hints.every((x) => x.length <= 200),
+      "every runtime unblock hint fits the bridge item cap (200 chars)");
     // 保留弃权槽不是候选：`top_k` 是给 Agent 的候选证据，不能把 `<none>` 混进去。
     const topK = h["top_k"] as Array<{ ref: string }> | undefined;
     assert.ok(Array.isArray(topK) && topK.length === 1 && topK[0]!.ref === "e999",
