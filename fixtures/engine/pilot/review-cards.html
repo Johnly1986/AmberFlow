@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Customer reviews — observation yield fixture</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; line-height: 1.45; }
+  .page-head { margin-bottom: 20px; max-width: 760px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  main#reviews { display: grid; gap: 14px; max-width: 760px; }
+  article.review { border: 1px solid #c8c8c8; border-radius: 8px; padding: 12px 14px; }
+  .meta { display: block; margin-bottom: 6px; }
+  .meta > span { display: block; }
+  .stars { letter-spacing: 2px; }
+  .body { display: block; }
+  .ellipsis { display: none; }
+  .more { display: none; margin-left: 6px; }
+  /* Default page (no ?more=1): full review text, no More buttons.
+     ?more=1: reviews start truncated with a More button; clicking expands that card's full text. */
+  body.more-mode .rest { display: none; }
+  body.more-mode .ellipsis { display: inline; }
+  body.more-mode .more { display: inline-block; }
+  body.more-mode article.review.expanded .rest { display: inline; }
+  body.more-mode article.review.expanded .ellipsis { display: none; }
+  body.more-mode article.review.expanded .more { display: none; }
+  footer { margin-top: 24px; color: #555; max-width: 760px; }
+</style>
+</head>
+<body>
+<header class="page-head">
+  <h1>Customer reviews</h1>
+  <p>Five recent notes from readers of the community workshop.</p>
+  <div class="controls">
+    <input id="search" type="search" placeholder="Search reviews" aria-label="Search reviews">
+    <select id="sort" aria-label="Sort reviews"><option>Newest</option><option>Oldest</option><option>Highest rated</option></select>
+    <button id="write-review" type="button">Write a review</button>
+  </div>
+</header>
+<!-- Five deterministic cards (authors/stars/times/bodies all distinct; body lengths 102/144/167/210/288).
+     The same aria-label sits on the row and on its .stars child: extract's "@attr" reads the row
+     element itself, while the per-card manual recipe reads .stars with read what=attr.
+     Default page = full body text; ?more=1 = body truncated with a More button (inline JS expands it). -->
+<main id="reviews">
+  <article class="review" data-card="1" aria-label="5 stars">
+    <header class="meta"><span class="author">Kavi P</span><span class="stars" role="img" aria-label="5 stars">★★★★★</span><span class="time">2 weeks ago</span></header>
+    <div class="body"><span class="lead">The broth was rich and the noodles had a perfect chew; I</span><span class="ellipsis">…</span><span class="rest"> would come back for the breakfast bowl alone.</span><button class="more" id="more-1" data-card="1" type="button">More</button></div>
+  </article>
+  <article class="review" data-card="2" aria-label="5 stars">
+    <header class="meta"><span class="author">Mara Lin</span><span class="stars" role="img" aria-label="5 stars">★★★★★</span><span class="time">3 days ago</span></header>
+    <div class="body"><span class="lead">A quiet corner with warm light and quick service. The seasonal plate was bright</span><span class="ellipsis">…</span><span class="rest"> and balanced, and the staff remembered our order from last time.</span><button class="more" id="more-2" data-card="2" type="button">More</button></div>
+  </article>
+  <article class="review" data-card="3" aria-label="4 stars">
+    <header class="meta"><span class="author">Tomas R</span><span class="stars" role="img" aria-label="4 stars">★★★★☆</span><span class="time">1 month ago</span></header>
+    <div class="body"><span class="lead">We came on a rainy Sunday and stayed for two hours. The soup was comforting, though the wait</span><span class="ellipsis">…</span><span class="rest"> for a table was longer than the sign promised; still worth a second visit.</span><button class="more" id="more-3" data-card="3" type="button">More</button></div>
+  </article>
+  <article class="review" data-card="4" aria-label="5 stars">
+    <header class="meta"><span class="author">Ines Duarte</span><span class="stars" role="img" aria-label="5 stars">★★★★★</span><span class="time">5 days ago</span></header>
+    <div class="body"><span class="lead">Everything felt considered from the first greeting to the last bite. The bread was still warm, the vegetables tasted</span><span class="ellipsis">…</span><span class="rest"> like they had just been picked, and the dessert menu alone deserves another trip across town.</span><button class="more" id="more-4" data-card="4" type="button">More</button></div>
+  </article>
+  <article class="review" data-card="5" aria-label="3 stars">
+    <header class="meta"><span class="author">Noah K</span><span class="stars" role="img" aria-label="3 stars">★★★☆☆</span><span class="time">2 months ago</span></header>
+    <div class="body"><span class="lead">The room is pleasant and the coffee is strong, but our mains arrived lukewarm and the music made conversation hard. I would give it another chance on a quieter</span><span class="ellipsis">…</span><span class="rest"> weekday, though I would not plan a celebration here; next time I will ask for a seat by the window and order the smaller plates.</span><button class="more" id="more-5" data-card="5" type="button">More</button></div>
+  </article>
+</main>
+<footer>Static fixture for deterministic observation-yield measurements. No external requests.</footer>
+<script>
+  (function () {
+    var params = new URLSearchParams(window.location.search);
+    if (params.get("more") === "1") document.body.classList.add("more-mode");
+    var buttons = document.querySelectorAll("button.more");
+    for (var i = 0; i < buttons.length; i++) {
+      buttons[i].addEventListener("click", function (event) {
+        var btn = event.currentTarget;
+        var card = document.querySelector('article.review[data-card="' + btn.getAttribute("data-card") + '"]');
+        if (card) card.classList.add("expanded");
+      });
+    }
+  })();
+</script>
+</body>
+</html>
