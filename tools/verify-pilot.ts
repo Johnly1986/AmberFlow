@@ -25,7 +25,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { PilotRuntime, type PilotSink } from "../src/app/pilot-runtime.ts";
-import { resumeActionsFor } from "../src/app/pilot-handoff.ts";
+import { buildHandoff, resumeActionsFor, topLiftedFacts } from "../src/app/pilot-handoff.ts";
 import { hintMatch } from "../src/engine/rules.ts";
 import { abstainReasonOf as abstainReasonName } from "../src/app/pilot-attribution.ts";
 import { projectPilotIntent } from "../src/app/pilot-intent.ts";
@@ -455,8 +455,8 @@ async function scenarioNeedsValue(origin: string): Promise<void> {
     assert.equal(objectPlaceholder, "stay", "the object-shaped placeholder is refused too");
     assert.deepEqual(Object.keys(projectHandoff(handoff as unknown as PilotHandoff)), [
       "stop_code", "needs_value", "step_id", "goal_digest", "why_stuck", "what_would_unblock", "evidence_refs", "url", "final_signal", "signal_source",
-      "abstain_reason", "unblock_actions",
-    ], "the needs_value projection carries exactly its own locator key");
+      "abstain_reason", "unblock_actions", "forbidden", "pool_window",
+    ], "the needs_value projection carries its own locator key plus the lifted site facts that exist (no ledger without a recorded attempt)");
     const outcome = await rt.handleLine('{"cmd":"resume","hint":"#q","value":{"Search term":"amber"}}');
     assert.equal(outcome, "drive", "resume with explicit value re-enters driving");
     const stop2 = await rt.drive();
@@ -861,6 +861,14 @@ async function scenarioToggleLoop(origin: string): Promise<void> {
     const pre = top["precondition_named"] as Record<string, unknown> | undefined;
     assert.equal(pre?.["name"], "all-forbidden", "an exhausted pool is an engine-nameable precondition");
     assert.equal("low_confidence_kind" in top, false, "naming the precondition suppresses the low-confidence kind");
+    // 现场事实三项的顶层承载与证据块同源；会话投影把它们带到顶层（桥面只投影顶层）。
+    assert.deepEqual(top["ledger"], ev["ledger"], "已试账本在交接块顶层与证据块同源");
+    assert.deepEqual(top["forbidden"], ev["forbidden"], "禁选 ref 在交接块顶层与证据块同源");
+    assert.deepEqual(top["pool_window"], ev["pool_window"], "池窗口在交接块顶层与证据块同源");
+    const liftedView = projectHandoff(top as unknown as PilotHandoff);
+    for (const key of ["ledger", "forbidden", "pool_window"] as const) {
+      assert.deepEqual(liftedView[key], ev[key], `会话投影把 ${key} 带到顶层`);
+    }
     await rt.finish(null);
     const end = events.find((e) => e["type"] === "pilot_end");
     assert.equal(end!["precondition_named"], 1, "all-forbidden also increments the named-precondition count");
@@ -1095,6 +1103,12 @@ async function scenarioAbstainNoTarget(origin: string): Promise<void> {
     assert.equal(block["low_confidence_kind"], "observation-empty",
       "the low-confidence context and the engine abstain reason coexist");
     assert.equal("precondition_named" in block, false, "no precondition is named when the pool is empty");
+    const summary = String((block["why_stuck"] as Record<string, unknown>)["summary"]);
+    assert.ok(summary.includes("先查抽取/等渲染") && summary.includes("不要调题面"),
+      `an empty pool keeps the existing observation-empty direction (got ${summary})`);
+    const hints = block["what_would_unblock"] as string[];
+    assert.equal(hints.join(" ").includes("细化题面"), false,
+      "an empty pool is not a wording problem: no refine-the-goal hint");
     const view = projectHandoff(block as unknown as PilotHandoff);
     assert.equal(view["abstain_reason"], "no-valid-target", "the session projection keeps the abstain reason");
     assert.deepEqual(view["unblock_actions"], [{ cmd: "finish", args: {} }],
@@ -1162,7 +1176,8 @@ async function scenarioBudget(origin: string): Promise<void> {
     assert.deepEqual(stopFactKeysOf(block), [], "budget_exceeded owns none of the stop-specific facts");
     assert.deepEqual(Object.keys(projectHandoff(block as unknown as PilotHandoff)), [
       "stop_code", "step_id", "goal_digest", "why_stuck", "what_would_unblock", "evidence_refs", "url", "final_signal",
-    ], "the budget_exceeded projection keeps its pre-existing top-level key set");
+      "ledger", "forbidden", "pool_window",
+    ], "the budget_exceeded projection keeps its pre-existing keys and appends the lifted site facts");
     // 预算用尽 = 终态：续驾驶指令（resume/redirect）一律结构化拒绝，不再重试。
     const refused = await rt.handleLine('{"cmd":"resume","hint":"#detail-link"}');
     assert.equal(refused, "stay", "budget_exhausted is terminal: resume is refused");
@@ -1643,14 +1658,54 @@ async function scenarioContextText(_origin: string): Promise<void> {
   assert.ok(hints.length <= 3 && hints[0]!.includes("https://ogs.google.com"), "frame exclusion is the first unblock hint");
   const budgetHints = unblockHintsFor("budget_exceeded", { framesExcluded: ["https://ogs.google.com"] });
   assert.ok(!budgetHints[0]!.includes("iframe"), "a budget terminal must not lead with a frame hint (it misleads)");
-  // 模型显式弃权：第一条建议必须是"先核对是否已达成→声明 final_signal 后 finish"，
-  // 不能说"点名更精确的目标/换更具体的总目标"——目标已达成时那两条都是错的（事故现场 URL 已是 /maps）。
-  const abstainHints = unblockHintsFor("low_confidence", { modelAbstained: true });
-  assert.ok(abstainHints[0]!.includes("已达成") && abstainHints[0]!.includes("finish"),
-    `弃权的第一条解锁建议先核对达成并 finish（got ${abstainHints[0]!}）`);
-  assert.ok(!abstainHints.join(" ").includes("换更具体的总目标"),
-    "弃权时不再建议换更具体的总目标（那会把已达成读成目标不清）");
-  assert.ok(abstainHints.every((h) => h.length <= 200), "单条解锁建议 ≤200 字符（桥面 unblockItemMaxChars）");
+  // 模型显式弃权的 unblock 按池构成分流：
+  //   - 题面不可达（model-unsure：池里有可用候选、无到站证据）：第一条指向 resume{goal} 细化题面
+  //     （补背景/补目标），并保留"若其实已达成→声明 final_signal 后 finish"的安全网；不再说
+  //     "不是把目标换个说法"（池没问题、措辞/背景才是缺口），也不退化成"换更具体的总目标"。
+  const unreachableHints = unblockHintsFor("low_confidence", {
+    modelAbstained: true, lowConfidenceKind: "model-unsure",
+  });
+  assert.ok(unreachableHints[0]!.includes("题面不可达") && unreachableHints[0]!.includes("resume{goal}")
+    && unreachableHints[0]!.includes("细化题面") && unreachableHints[0]!.includes("补背景")
+    && unreachableHints[0]!.includes("补目标"),
+    `题面不可达的第一条解锁建议指向 resume{goal} 细化题面（got ${unreachableHints[0]!}）`);
+  assert.ok(unreachableHints.join(" ").includes("已达成") && unreachableHints.join(" ").includes("finish"),
+    "细化方向仍保留达成安全网：若目标其实已达成，声明 final_signal 后 finish（完成只认信号）");
+  assert.ok(!unreachableHints.join(" ").includes("不是把目标换个说法"),
+    "题面不可达不再说'不是把目标换个说法'（那正是这档要修的反向建议）");
+  assert.ok(!unreachableHints.join(" ").includes("换更具体的总目标"),
+    "题面不可达不再建议换更具体的总目标（细化是补背景/补目标，不是换更窄的目标）");
+  assert.ok(unreachableHints.every((h) => h.length <= 200), "单条解锁建议 ≤200 字符（桥面 unblockItemMaxChars）");
+  // 已声明完成信号时安全网改口"核对已声明的 final_signal"，不叫调用方重复声明。
+  const declaredHints = unblockHintsFor("low_confidence", {
+    modelAbstained: true, lowConfidenceKind: "model-unsure", finalSignalDeclared: true,
+  });
+  assert.ok(declaredHints.join(" ").includes("已声明的 final_signal"),
+    `已声明信号时提示核对已声明信号（got ${declaredHints.join(" ")}）`);
+  // 池召回（空池/全禁选）的弃权保留既有入口召回方向：不把抽取/排除问题误标成题面问题。
+  for (const kind of ["observation-empty", "observation-all-forbidden"] as const) {
+    const recallHints = unblockHintsFor("low_confidence", { modelAbstained: true, lowConfidenceKind: kind });
+    assert.ok(recallHints[0]!.includes("已达成") && recallHints[0]!.includes("finish")
+      && recallHints[0]!.includes("observe") && recallHints[0]!.includes("入口"),
+      `${kind} 池召回的弃权建议保留既有的达成确认+入口召回方向（got ${recallHints[0]!}）`);
+    assert.ok(recallHints.join(" ").includes("不是把目标换个说法"),
+      `${kind} 池召回（不是题面问题）仍保留既有的'不是把目标换个说法'`);
+    assert.equal(recallHints.join(" ").includes("细化题面"), false,
+      `${kind} 池召回不引向细化题面`);
+  }
+  // 已达成（到站证据）优先于弃权：即使模型弃权，到站档仍指向完成信号，不会被引向细化题面。
+  const arrivedHints = unblockHintsFor("low_confidence", {
+    modelAbstained: true, lowConfidenceKind: "model-unsure", arrivalSuspected: true,
+  });
+  assert.ok(arrivedHints[0]!.includes("--final-signal") && arrivedHints[0]!.includes("finish"),
+    `到站优先于弃权：第一条解锁建议指向完成信号（got ${arrivedHints[0]!}）`);
+  assert.ok(!arrivedHints.join(" ").includes("细化题面"), "到站时不引向细化题面");
+  // 遮挡前置条件优先于弃权：目标没达成、是点不动，不能被引向细化题面。
+  const modalHints = unblockHintsFor("low_confidence", {
+    modelAbstained: true, lowConfidenceKind: "model-unsure", modalBlocked: true,
+  });
+  assert.ok(!modalHints.join(" ").includes("细化题面"),
+    `遮挡停（点不动）不能被引向细化题面（got ${modalHints.join(" | ")}）`);
 }
 
 /**
@@ -1707,18 +1762,47 @@ async function scenarioObservationHealth(_origin: string): Promise<void> {
     observation: factsOf["model-unsure"], loopTrip: { desc: "y".repeat(200), tries: 3 },
   });
   assert.ok(worst.length <= 300, `the summary fits the bridge cap of 300 chars (got ${worst.length})`);
-  // ⑤ 弃权摘要：模型**明确说都不行**时不得再写"给分低于闸门/该调题面"（目标可能已达成），
-  //    并且要把票面分数带上（最高候选 vs 弃权槽）——这是"模型说都不行"的最强证据。
+  // ⑤ 弃权摘要按事实分流（摘要只留方向核心，调用形状交给 unblock 行）：
+  //    ① 题面不可达（模型弃权 + 池里有可用候选 + 无到站证据）：方向 = "该调题面或换问法"
+  //       （与 model-unsure 原文同措辞），弃权证据（候选数 + 票面分）原样保留；不再默认写
+  //       "先核对是否已达成"。显式弃权的现场是弃权票面，不照搬非弃权路径的"给分低于闸门"。
   const abstainSummary = whyStuckSummary({
     stop: "low_confidence", step: 2, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
     loopTrip: null, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
   });
-  assert.ok(!abstainSummary.includes("给分低于闸门"),
-    `弃权摘要不再把方向推给题面（got ${abstainSummary}）`);
+  assert.ok(abstainSummary.includes("该调题面或换问法"),
+    `题面不可达的弃权摘要恢复 model-unsure 方向（got ${abstainSummary}）`);
   assert.ok(abstainSummary.includes("弃权"), "弃权摘要点名弃权");
+  assert.ok(abstainSummary.includes(`${factsOf["model-unsure"].pool_size} 候选不推进`),
+    `弃权摘要带上候选数（与 observation 同一份读数，got ${abstainSummary}）`);
   assert.ok(abstainSummary.includes("0.01") && abstainSummary.includes("0.98"),
     `弃权摘要带上最高候选分与弃权槽分（got ${abstainSummary}）`);
-  assert.ok(abstainSummary.includes("先核对是否已达成"), "弃权方向 = 先核对是否已达成");
+  assert.equal(abstainSummary.includes("先核对是否已达成"), false,
+    `题面不可达的弃权摘要不再把默认方向推给"先核对是否已达成"（got ${abstainSummary}）`);
+  assert.equal(abstainSummary.includes("给分低于闸门"), false,
+    "显式弃权不照搬非弃权 model-unsure 的'给分低于闸门'（现场事实是弃权票面）");
+  //    ② 已达成（到站证据）优先于弃权：摘要仍走"已到站→声明信号"，不会被引向细化题面。
+  const arrivalAbstainSummary = whyStuckSummary({
+    stop: "low_confidence", step: 3, url: "https://www.google.com/maps", observation: factsOf["model-unsure"],
+    loopTrip: null, modelAbstained: true, arrivalSuspected: true,
+  });
+  assert.ok(arrivalAbstainSummary.includes("已到站") && arrivalAbstainSummary.includes("不要调题面/查抽取"),
+    `到站证据压过弃权方向（got ${arrivalAbstainSummary}）`);
+  assert.equal(arrivalAbstainSummary.includes("该调题面或换问法"), false, "到站时不说'该调题面或换问法'");
+  //    ③ 池召回（空池/全禁选）的弃权保留既有方向句（先核对是否已达成，再查池召回）与票面分；
+  //       无弃权时两档仍走原 LOW_CONFIDENCE_DIRECTION 文本（由上面的循环钉住，原文不动）。
+  for (const kind of ["observation-empty", "observation-all-forbidden"] as const) {
+    const recallAbstain = whyStuckSummary({
+      stop: "low_confidence", step: 3, url: "https://a.test/list", observation: factsOf[kind],
+      loopTrip: null, modelAbstained: true, abstainScores: { top: 0.01, abstain: 0.98 },
+    });
+    assert.ok(recallAbstain.includes("模型明确弃权") && recallAbstain.includes("先核对是否已达成，再查池召回"),
+      `${kind} 的弃权摘要保留池召回方向（got ${recallAbstain}）`);
+    assert.ok(recallAbstain.includes("0.01") && recallAbstain.includes("0.98"),
+      `${kind} 的弃权摘要保留票面分（got ${recallAbstain}）`);
+    assert.equal(recallAbstain.includes("该调题面或换问法"), false,
+      `${kind} 是池召回，不是题面问题（got ${recallAbstain}）`);
+  }
   // 概率头弃权（语料里 `top_k[0] === "<none>"` 却没有 `model_abstain` 的样本）：argmax 落在保留槽即认。
   assert.deepEqual(abstainVoteOf({ "<none>": 0.98, e4: 0.01, e23: 0.01 }),
     { abstained: true, top: 0.01, abstain: 0.98 }, "argmax 落在保留弃权槽 = 弃权（第二条证据面）");
@@ -2466,6 +2550,101 @@ async function scenarioLocatorFactsPure(_origin: string): Promise<void> {
 }
 
 /**
+ * 现场事实三项（账本 / 禁选 / 池窗口）的顶层承载：`buildHandoff` 产出的顶层三键与
+ * `why_stuck.evidence` 同名键同源；`projectHandoff` 按表界有界投影；无事实 = 键不出现。
+ */
+async function scenarioLiftedFactsPure(_origin: string): Promise<void> {
+  const pool: Record<string, Elem> = {
+    e0: { tag: "button", label: "Alpha" },
+    e1: { tag: "a", label: "Beta" },
+  };
+  const ledger = new PilotLedger();
+  for (const [i, label] of ["Alpha", "Beta", "Gamma"].entries()) {
+    ledger.bump({ tag: "button", label: `target ${String(i)}` }, label, "no_change");
+  }
+  const forbidden = new Set(["e0", "e1", "e2"]);
+  const produce = (a: { pool: Record<string, Elem> | null; forbidden: ReadonlySet<string>; ledger: PilotLedger }): Promise<Awaited<ReturnType<typeof buildHandoff>>> =>
+    buildHandoff({
+      stop: "stuck_inert", stepCount: 2, goal: "g",
+      page: async () => null, evidenceRefs: async () => ({}),
+      lastPool: a.pool, forbidden: a.forbidden, history: [], ledger: a.ledger, gate: null,
+      modelAbstain: null, policyRefused: null, modalCovered: null, lastError: null, inertRun: 1,
+      excludedFrames: [], expectUrl: null, valueNeed: null, missedHint: null, finalSignal: null,
+    });
+  // ① 同一份输入：顶层三键与证据块同名键逐值相等（同源，不是两套读数）。
+  const built = (await produce({ pool, forbidden, ledger })).handoff;
+  const evidence = built.why_stuck.evidence;
+  assert.deepEqual(built.ledger, evidence["ledger"], "顶层 ledger 与证据块同源");
+  assert.deepEqual(built.forbidden, evidence["forbidden"], "顶层 forbidden 与证据块同源");
+  assert.deepEqual(built.pool_window, evidence["pool_window"], "顶层 pool_window 与证据块同源");
+  assert.equal(built.ledger, evidence["ledger"], "顶层 ledger 直接取证据块同名键（同一对象）");
+  assert.equal(built.pool_window, evidence["pool_window"], "顶层 pool_window 直接取证据块同名键（同一对象）");
+  assert.equal((evidence["ledger"] as unknown[]).length, 3, "证据块保留同一份账本（三项仍在证据里）");
+  assert.equal((evidence["forbidden"] as unknown[]).length, 3, "证据块保留同一份禁选集");
+  const view = projectHandoff(built);
+  assert.deepEqual(view["ledger"], built.ledger, "投影把账本带到顶层");
+  assert.deepEqual(view["forbidden"], built.forbidden, "投影把禁选带到顶层");
+  assert.deepEqual(view["pool_window"], built.pool_window, "投影把池窗口按三键重建到顶层");
+  // ② 有界：账本 ≤8 / 禁选 ≤40（顶层与证据块同界）；池窗口固定三键。
+  const many = new PilotLedger();
+  for (let i = 0; i < 12; i += 1) {
+    many.bump({ tag: "button", label: `row ${String(i)}` }, `row ${String(i)}`, "no_change");
+  }
+  const manyForbidden = new Set(Array.from({ length: 60 }, (_, i) => `e${String(i)}`));
+  const poolWindow = { cap: POOL_CAP_ELEMENTS, pool_size: 31, at_cap: false };
+  const rawEvidence = handoffWhyEvidence({
+    inertRun: 0, forbidden: manyForbidden, ledgerEvidence: many.evidence(), framesExcluded: [],
+    expectUrl: null, valueNeed: null, missedHint: null, poolWindow,
+  });
+  const lifted = topLiftedFacts(rawEvidence);
+  assert.equal((rawEvidence["ledger"] as unknown[]).length, 8, "证据块账本 ≤8 条");
+  assert.equal((rawEvidence["forbidden"] as unknown[]).length, 40, "证据块禁选 ≤40 条");
+  assert.equal(lifted.ledger?.length, 8, "顶层账本 ≤8 条");
+  assert.equal(lifted.forbidden.length, 40, "顶层禁选 ≤40 条");
+  assert.deepEqual(lifted.ledger, rawEvidence["ledger"], "有界后的顶层账本与证据块同值");
+  assert.deepEqual(lifted.forbidden, rawEvidence["forbidden"], "有界后的顶层禁选与证据块同值");
+  assert.deepEqual(lifted.pool_window, rawEvidence["pool_window"], "顶层池窗口与证据块同值");
+  // ③ 投影只重建固定键：超界截到表列、畸形行/半截对象不进投影、多出的键不进投影。
+  const dirty = projectHandoff({
+    stop_code: "stuck_inert", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
+    ledger: [
+      ...Array.from({ length: 12 }, (_, i) => ({ desc: `t${String(i)}`, tries: i, last_outcome: "changed", extra: "SECRET" })),
+      { desc: "incomplete" },
+    ],
+    forbidden: [...Array.from({ length: 60 }, (_, i) => `e${String(i)}`), 42],
+    pool_window: { cap: 64, pool_size: 30, at_cap: false, extra: 1 },
+  } as unknown as PilotHandoff);
+  const dirtyLedger = dirty["ledger"] as Array<Record<string, unknown>>;
+  assert.equal(dirtyLedger.length, 8, "投影把账本截到 8 条");
+  assert.deepEqual(Object.keys(dirtyLedger[0]!), ["desc", "tries", "last_outcome"], "账本行只重建登记的三键");
+  const dirtyForbidden = dirty["forbidden"] as unknown[];
+  assert.equal(dirtyForbidden.length, 40, "投影把禁选截到 40 条");
+  assert.equal(dirtyForbidden.every((r) => typeof r === "string"), true, "非字符串条目被剔除");
+  assert.deepEqual(Object.keys(dirty["pool_window"] as object), ["cap", "pool_size", "at_cap"],
+    "池窗口只重建登记的三键");
+  // ④ 无事实 = 键不出现（不补默认值）；禁选集恒在（空集如实给 []）。
+  const bare = await produce({ pool: null, forbidden: new Set(), ledger: new PilotLedger() });
+  assert.deepEqual(bare.handoff.forbidden, [], "空禁选集如实给 []");
+  assert.equal("ledger" in bare.handoff, false, "无记账 = 顶层不出现 ledger");
+  assert.equal("pool_window" in bare.handoff, false, "无池 = 顶层不出现 pool_window");
+  const bareView = projectHandoff(bare.handoff);
+  assert.deepEqual(bareView["forbidden"], [], "空禁选集投影仍给 []");
+  assert.equal("ledger" in bareView, false, "无账本 = 投影不补 ledger");
+  assert.equal("pool_window" in bareView, false, "无池 = 投影不补 pool_window");
+  const partial = projectHandoff({
+    stop_code: "budget_exceeded", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
+    ledger: [{ desc: "incomplete" }], forbidden: "not-an-array", pool_window: { cap: 64, pool_size: 2 },
+  } as unknown as PilotHandoff);
+  for (const key of ["ledger", "forbidden", "pool_window"]) {
+    assert.equal(key in partial, false, `半截 ${key} 不进投影（不补齐成形状）`);
+  }
+  assert.deepEqual(topLiftedFacts({ forbidden: [] }), { forbidden: [] },
+    "无账本/无池只留禁选键（空集）");
+}
+
+/**
  * 决策桩：按剧本回一条 OpenAI Decisions 形状的答案（`null` = 空答案表）。
  * 只服务本 lane 的"模型说不行 / 模型没答"两个对照臂——不启模型、不外呼。
  */
@@ -2566,15 +2745,28 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
       "the abstain pool size is the same reading as the observation count (one pool, not two)");
     assert.ok(abstained.asks >= 1, "an abstain costs at least one model ask");
     const summary = String((h["why_stuck"] as Record<string, unknown>)["summary"]);
-    // 弃权摘要 = 模型明确弃权 + 候选数（与 observation 同一份读数）+ 票面分数；
-    // 不再把方向推给题面（"给分低于闸门/该调题面"在目标已达成时是错的）。
+    // 弃权摘要 = 模型明确弃权 + 候选数（与 observation 同一份读数）+ 票面分数 + 题面不可达方向
+    // （池里有可用候选、无到站证据）；"给分低于闸门"是非弃权 model-unsure 的措辞，显式弃权不照搬。
     assert.ok(summary.includes(`${counts.pool_size} 候选不推进`),
       `the summary's candidate count agrees with the observation counts (got ${summary})`);
     assert.ok(summary.includes("模型明确弃权"), `the abstain is attributed to the model (got ${summary})`);
+    assert.ok(summary.includes("该调题面或换问法"),
+      `a model-unsure abstain without arrival evidence points at tuning the prompt (got ${summary})`);
+    assert.equal(summary.includes("先核对是否已达成"), false,
+      `the old default direction is gone for an unreachable goal (got ${summary})`);
     assert.equal(summary.includes("给分低于闸门"), false,
-      "an explicit abstain no longer reads as 'below the gate (tune the question)'");
+      "an explicit abstain does not read as 'below the gate' (that wording is for the non-abstain path)");
     assert.ok(summary.includes("0.98") && summary.includes("0.01"),
       `the abstain summary keeps both scores (got ${summary})`);
+    // 运行期接线：handoff 把同一份 observation 的低置信档位传进 unblock，模型弃权 + 可用候选
+    // 走 resume{goal} 细化题面（不是旧的"达成确认或入口召回/不是换个说法"）。
+    const hints = h["what_would_unblock"] as string[];
+    assert.ok(Array.isArray(hints) && hints.some((x) => x.includes("resume{goal}") && x.includes("细化题面")),
+      `the runtime handoff routes a model-unsure abstain to refine hints (got ${JSON.stringify(hints)})`);
+    assert.equal(hints.join(" ").includes("不是把目标换个说法"), false,
+      "pool is not the bottleneck here: the old 'not a rewording' advice is gone");
+    assert.ok(hints.some((x) => x.includes("已达成") && x.includes("finish")),
+      "the refine hint keeps the already-reached safety net (declare the signal, then finish)");
     // 保留弃权槽不是候选：`top_k` 是给 Agent 的候选证据，不能把 `<none>` 混进去。
     const topK = h["top_k"] as Array<{ ref: string }> | undefined;
     assert.ok(Array.isArray(topK) && topK.length === 1 && topK[0]!.ref === "e999",
@@ -2582,13 +2774,20 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
     const view = projectHandoff(h as unknown as PilotHandoff);
     assert.deepEqual(view["model_abstain"], abstained, "the session projection passes the abstain fact through");
     assert.deepEqual(view["observation"], counts, "and the observation counts");
-    // 池窗口证据（evidence-only）：未触帽的池如实记 at_cap:false，且与 observation 同一份读数；
-    // 顶层键集不动（桥面只投影顶层，证据块不是新的可见面）。
+    // 池窗口事实与 observation 同一份读数：证据块记 at_cap:false，交接块顶层与证据块同源；
+    // 桥面只投影顶层，所以同一事实必须同时出现在顶层与 `projectHandoff` 视图里。
     const evidence = lastHandoffEvidence(voted.events);
     assert.deepEqual(evidence["pool_window"], { cap: POOL_CAP_ELEMENTS, pool_size: counts.pool_size, at_cap: false },
       "未触帽的池：证据里 at_cap:false，pool_size 与观测体检同一份读数");
-    assert.equal("pool_window" in h, false, "池窗口只进证据块，不进交接块顶层");
-    assert.equal("pool_window" in view, false, "会话投影的顶层键集同样不变");
+    assert.deepEqual(h["pool_window"], evidence["pool_window"],
+      "池窗口是交接块顶层事实（与证据块同名键同源）");
+    assert.deepEqual(view["pool_window"], evidence["pool_window"],
+      "会话投影把池窗口带到顶层（桥面只投影顶层）");
+    assert.deepEqual(h["forbidden"], evidence["forbidden"],
+      "禁选 ref 顶层与证据块同源（本步未禁选 = 空数组）");
+    assert.deepEqual(view["forbidden"], evidence["forbidden"], "会话投影保留禁选 ref");
+    assert.equal("ledger" in h, false, "无记账时顶层不出现 ledger（不补空数组）");
+    assert.equal("ledger" in evidence, false, "无记账时证据块同样不出现 ledger");
     assert.equal("evicted" in (evidence["pool_window"] as Record<string, unknown>), false,
       "被逐出数不可得（抽取面不回传 slice 前的行数）⇒ 字段缺席，不拿近似值冒充");
     await voted.rt.finish(null);
@@ -2609,6 +2808,11 @@ async function scenarioLowConfidenceFacts(origin: string): Promise<void> {
     assert.equal(h["low_confidence_kind"], "model-unsure", "same classification: only the abstain fact separates the two arms");
     assert.equal("model_abstain" in projectHandoff(h as unknown as PilotHandoff), false,
       "the session projection invents nothing the engine did not give");
+    // 非弃权的 model-unsure 仍走 LOW_CONFIDENCE_DIRECTION 完整原文（"给分低于闸门"在那里是对的）。
+    const quietSummary = String((h["why_stuck"] as Record<string, unknown>)["summary"]);
+    assert.ok(quietSummary.includes("给分低于闸门") && quietSummary.includes("该调题面或换问法"),
+      `non-abstain model-unsure keeps the original direction text (got ${quietSummary})`);
+    assert.equal(quietSummary.includes("模型明确弃权"), false, "no model_abstain fact = no explicit-abstain wording");
     await quiet.rt.finish(null);
   } finally {
     await quiet.rt.closeBrowser();
@@ -3547,10 +3751,11 @@ async function scenarioObserveNoTrigger(origin: string): Promise<void> {
 }
 
 /**
- * 池窗口证据（evidence-only，零行为变化）：交接的 `why_stuck.evidence.pool_window` 只记
- * 「本步决策池的规模 vs 总帽」——未达帽 ⇒ 总帽不可能逐出任何候选（精确）；达帽 ⇒ 规模等于帽。
+ * 池窗口事实：交接的 `why_stuck.evidence.pool_window` 只记「本步决策池的规模 vs 总帽」——
+ * 未达帽 ⇒ 总帽不可能逐出任何候选（精确）；达帽 ⇒ 规模等于帽。同一事实也在交接块顶层
+ * （`pool_window`，与证据块同名键同源；caps 表登记其键数），桥面才读得到。
  * 被逐出数**不可得**（抽取面只返回入选行，不回传 `slice(0, max)` 之前的行数），字段必须缺席，
- * 不用"观察面行数 − 池行数"这类近似值冒充。顶层键集、caps 表、停因与摘要方向句全部不动。
+ * 不用"观察面行数 − 池行数"这类近似值冒充。停因与摘要方向句不动。
  */
 async function scenarioPoolWindowEvidence(origin: string): Promise<void> {
   // ① 纯函数：未触帽的池只多出 pool_window，其余键与键序逐字节不变。
@@ -3587,10 +3792,11 @@ async function scenarioPoolWindowEvidence(origin: string): Promise<void> {
     assert.deepEqual(fact, { cap: POOL_CAP_ELEMENTS, pool_size: POOL_CAP_ELEMENTS, at_cap: true },
       `触帽的池：at_cap:true 且 pool_size 等于 cap（got ${JSON.stringify(fact)}）`);
     assert.equal("evicted" in fact, false, "触帽样本同样不带被逐出数（不可得）");
-    assert.equal("pool_window" in h, false, "池窗口只进证据块，不进交接块顶层");
+    assert.deepEqual(h["pool_window"], fact, "池窗口同时在交接块顶层（与证据块同源）");
     const counts = h["observation"] as { pool_size: number };
     assert.equal(counts.pool_size, POOL_CAP_ELEMENTS, "观测体检的池大小与池窗口同一份读数");
-    assert.equal("pool_window" in projectHandoff(h as unknown as PilotHandoff), false, "会话投影顶层键集不变");
+    assert.deepEqual(projectHandoff(h as unknown as PilotHandoff)["pool_window"], fact,
+      "会话投影把池窗口带到顶层（桥面只投影顶层）");
   } finally {
     await rt.closeBrowser();
     await stub.close();
@@ -3647,6 +3853,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["停因专属事实纯函数：只在对应停因出现（顶层/证据/投影三层）", scenarioStopFactsPure],
   ["行事实声明面：字段名只在声明里（两份声明走同一实现 + 缺值不猜 + 形状校验）", scenarioRowFactsPure],
   ["现场定位键纯函数：只在对应情形出现（顶层/投影/证据三层）", scenarioLocatorFactsPure],
+  ["现场事实三项纯函数：顶层与证据块同源 + 投影有界（账本/禁选/池窗口）", scenarioLiftedFactsPure],
   ["期望页可见性：声明后交接块顶层带 expect_url", scenarioExpectUrlVisible],
   ["低置信停因事实：弃权/没拿到选择两臂（顶层 observation+model_abstain）", scenarioLowConfidenceFacts],
   ["交接 evidence 超限保现场（off_envelope 不被切）", scenarioEvidenceKeysPriority],
@@ -3674,7 +3881,7 @@ const SCENARIOS: Array<[string, (origin: string) => Promise<void>]> = [
   ["观察等待：抽池时隐藏的目标出现后重问并执行（有界、不耗步）", scenarioObserveWaitReveal],
   ["观察等待：目标永久不可见 → 有界等待后显式 low_confidence + 证据", scenarioObserveWaitTimeout],
   ["观察等待：不触发 = 零 observe_wait（目标词不命中隐藏元素；隐藏控件非目标不误判）", scenarioObserveNoTrigger],
-  ["池窗口证据：触帽/未触帽只进 evidence（被逐出数不可得即缺席）", scenarioPoolWindowEvidence],
+  ["池窗口事实：触帽/未触帽与顶层同源（被逐出数不可得即缺席）", scenarioPoolWindowEvidence],
 ];
 
 async function main(): Promise<number> {

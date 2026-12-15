@@ -13,7 +13,7 @@ import { clipText } from "../support/text.ts";
 import type { EnvelopeStop } from "./pilot-evidence.ts";
 import {
   abstainVoteOf, finalSignalFact, handoffWhyEvidence, lowConfidenceKindOf, poolWindowFactOf, stopFactsOf,
-  topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary,
+  topHandoffFacts, topPicksOf, weakPicksFrom, whyStuckSummary, type PoolWindowFact,
 } from "./pilot-evidence.ts";
 import { attributionFacts, coveredFailureFromLedger } from "./pilot-attribution.ts";
 import { goalRelevant } from "./pilot-verify.ts";
@@ -73,6 +73,42 @@ function wallFaceOf(face: string): { host: string; path: string } {
   if (face.startsWith("/")) return { host: "", path: face };
   const slash = face.indexOf("/");
   return slash < 0 ? { host: face, path: "" } : { host: face.slice(0, slash), path: face.slice(slash) };
+}
+
+/**
+ * 交接顶层的**现场事实三项**（`ledger` / `forbidden` / `pool_window`）：从已装配的
+ * `why_stuck.evidence` 的同名键**提升**（不是另算一套）——同一对象、同一批读数、同一批界。
+ *
+ * 为什么要有顶层承载：桥面只投影交接块的顶层键（`why_stuck.evidence` 整体丢弃），只放证据块
+ * 等于副驾驶永远读不到「哪些目标试过几次、禁选了什么、池窗口怎样」。
+ *
+ * 界随证据块：账本 ≤8 条（`PilotLedger.evidence` 自身有界）、禁选 ≤40 条、池窗口三键；
+ * 无账本 / 无池 = 键不出现，禁选集恒在（空集如实给 `[]`）。
+ */
+export interface HandoffLiftedFacts {
+  /** 已试目标账本（≤8 条：人读摘要 + 累计次数 + 最近结果）。 */
+  ledger?: Array<{ desc: string; tries: number; last_outcome: string }>;
+  /** 当轮禁选 ref（≤40 条；空集 = `[]`，不省略）。 */
+  forbidden: string[];
+  /** 池窗口事实（无池 = 键不出现）。 */
+  pool_window?: PoolWindowFact;
+}
+
+/** 现场事实三项的顶层提升：入参 = 已装配的 `why_stuck.evidence`（同一批事实；无事实 = 键不出现）。 */
+export function topLiftedFacts(evidence: Record<string, unknown>): HandoffLiftedFacts {
+  const ledgerRaw = evidence["ledger"];
+  const forbiddenRaw = evidence["forbidden"];
+  const windowRaw = evidence["pool_window"];
+  const ledger = Array.isArray(ledgerRaw) ? ledgerRaw as HandoffLiftedFacts["ledger"] : undefined;
+  const forbidden = Array.isArray(forbiddenRaw)
+    ? forbiddenRaw.filter((r): r is string => typeof r === "string") : [];
+  const poolWindow = typeof windowRaw === "object" && windowRaw !== null
+    ? windowRaw as PoolWindowFact : undefined;
+  return {
+    ...(ledger === undefined ? {} : { ledger }),
+    forbidden,
+    ...(poolWindow === undefined ? {} : { pool_window: poolWindow }),
+  };
 }
 
 /**
@@ -163,6 +199,8 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
   const weakPicks = weakPicksFrom([...a.history]);
   // 账本证据单次取数：归因（遮挡失败现场）与 `why_stuck.evidence` 同源。
   const ledgerEvidence = a.ledger.evidence();
+  // 池窗口事实取自**本步决策池**（`lastPool`），纯读、零页面往返：无池 = 键不出现。
+  const poolWindow = poolWindowFactOf(a.lastPool);
   // `needs_value` 的归因面不翻账本（那一支的现场是值需求，不是遮挡）。
   const coveredFailure = a.stop === "needs_value" ? null : coveredFailureFromLedger(ledgerEvidence);
   const attribution = a.stop === "low_confidence" || a.stop === "stuck_inert" || a.stop === "needs_value"
@@ -220,6 +258,15 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         });
         return actions.length === 0 ? null : actions;
       })();
+  // 现场证据块单次装配：`why_stuck.evidence` 与顶层现场事实三项（`topLiftedFacts`）读同一批事实。
+  const evidence = handoffWhyEvidence({
+    inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence,
+    framesExcluded: a.excludedFrames, expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint,
+    stopFacts: facts, internalError: a.stop === "stuck_inert" ? a.lastError : null,
+    observeWait: a.observeWait ?? null,
+    poolWindow,
+  });
+  const lifted = topLiftedFacts(evidence);
   const handoff: PilotHandoff = {
     stop_code: a.stop,
     step_id: a.stepCount,
@@ -232,17 +279,12 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
         modelAbstained, abstainScores, observeWait: a.observeWait ?? null,
         coveredFailure,
       }),
-      evidence: handoffWhyEvidence({
-        inertRun: a.inertRun, forbidden: a.forbidden, ledgerEvidence,
-        framesExcluded: a.excludedFrames, expectUrl: a.expectUrl, valueNeed, missedHint: a.missedHint,
-        stopFacts: facts, internalError: a.stop === "stuck_inert" ? a.lastError : null,
-        observeWait: a.observeWait ?? null,
-        // 池窗口事实取自**本步决策池**（`lastPool`），纯读、零页面往返：无池 = 键不出现。
-        poolWindow: poolWindowFactOf(a.lastPool),
-      }),
+      evidence,
     },
     what_would_unblock: unblockHintsFor(a.stop, {
       framesExcluded: a.excludedFrames.map((f) => f.origin),
+      ...(observation === undefined ? {} : { lowConfidenceKind: lowConfidenceKindOf(observation) }),
+      ...(precondition === "modal-blocking" ? { modalBlocked: true } : {}),
       ...(valueNeed === null ? {} : { needsValueKey: valueNeed.key, needsValueTarget: valueNeed.target }),
       ...(a.stopReason === null || a.stopReason === undefined ? {} : { stopReason: a.stopReason }),
       ...(blockedBefore ? { blockedBeforeAction: true } : {}),
@@ -267,6 +309,7 @@ export async function buildHandoff(a: HandoffContext): Promise<HandoffResult> {
     ...(a.routeFromUrl === null || a.routeFromUrl === undefined ? {} : { from_url: a.routeFromUrl }),
     final_signal: finalSignalFact(a.finalSignal),
     ...(finalSignalFact(a.finalSignal) === null ? {} : { signal_source: "predeclared" as const }),
+    ...lifted,
   };
   return {
     handoff,

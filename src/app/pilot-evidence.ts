@@ -62,7 +62,9 @@ export function frameExclusionsOf(page: AnyPage, hosts: string[] | null): FrameE
 }
 
 /**
- * 池窗口事实（**只进 `why_stuck.evidence`**）：本步决策池的规模与总帽的关系。
+ * 池窗口事实：本步决策池的规模与总帽的关系。同一事实同时进 `why_stuck.evidence` 与交接块
+ * 顶层（顶层 `pool_window` 由 `topLiftedFacts` 从证据块同名键提升，两处同源，不是另算的事实；
+ * 桥面登记 `exposed` 后经顶层透传）。
  *
  * `at_cap` = `pool_size >= POOL_CAP_ELEMENTS`，**恒等变形，不含额外信息**——真正有信息量的
  * 是 `pool_size` 与"本步用的是哪个帽"。三条边界必须一起读：
@@ -111,7 +113,7 @@ export function handoffWhyEvidence(a: {
   internalError?: string | null;
   /** 观察等待事实（抽池时目标不可见；只进证据块，不进顶层/桥 cap 表）。 */
   observeWait?: ObserveWaitFact | null;
-  /** 池窗口事实（触帽/规模；只进证据块，不进顶层/桥 cap 表）。null/缺省 = 键不出现。 */
+  /** 池窗口事实（触帽/规模；同时进证据块与交接块顶层，顶层由同一批事实提升、桥面经顶层透传）。null/缺省 = 键不出现。 */
   poolWindow?: PoolWindowFact | null;
 }): Record<string, unknown> {
   const facts = a.stopFacts ?? {};
@@ -141,7 +143,7 @@ export function handoffWhyEvidence(a: {
     ...(facts.observation === undefined
       ? {}
       : { observation: facts.observation, low_confidence_kind: lowConfidenceKindOf(facts.observation) }),
-    // 池窗口：只进证据块（顶层键集与 caps 表不动）；追加在末尾，既有键的插入序不变。
+    // 池窗口：证据块与交接块顶层同源（顶层由 buildHandoff 从这同一批事实提升）；追加在末尾，既有键的插入序不变。
     ...(a.poolWindow === null || a.poolWindow === undefined ? {} : { pool_window: a.poolWindow }),
   };
 }
@@ -328,6 +330,10 @@ export function lowConfidenceKindOf(f: ObservationFacts): LowConfidenceKind {
 }
 
 /**
+ * `model-unsure` 的处置方向核心（非弃权与显式弃权两条路径共用同一措辞，避免漂移）。
+ */
+const MODEL_UNSURE_DIRECTION = "该调题面或换问法";
+/**
  * 三档各自的**处置方向**（一档一句人话；键闭集 = `LOW_CONFIDENCE_KINDS`，新增档位必须
  * 同时给出方向，否则编译期报缺键）。摘要进 Agent 上下文，所以写"下一步查什么"，
  * 不写档位名——档位名本身没有行动含义。
@@ -336,24 +342,30 @@ const LOW_CONFIDENCE_DIRECTION: Record<LowConfidenceKind, (f: ObservationFacts) 
   "observation-empty": () => "池里一个候选都没有——先查抽取/等渲染，不要调题面",
   "observation-all-forbidden": (f) => `抽到 ${f.pool_size} 个候选但全部被排除——先查为什么都被排除，不要调题面`,
   "model-unsure": (f) =>
-    `池里至少 ${Math.max(1, f.pool_size - f.forbidden)} 个可用候选、模型给分低于闸门——这才该调题面或换问法`,
+    `池里至少 ${Math.max(1, f.pool_size - f.forbidden)} 个可用候选、模型给分低于闸门——这才${MODEL_UNSURE_DIRECTION}`,
 };
 
 /**
  * 弃权方向句（**只用中文**：桥面 300 字符预算下，最坏拼装 = where 148 + 死目标 102，
- * 只剩 ~50 字符；英文版约 367 字符会被桥截断）。措辞回答"下一步查什么"：
- * 目标可能已达成 → 先核对；不是已达成 → 池里可能缺入口（recall），而不是题面措辞。
+ * 只剩 ~50 字符；英文版约 367 字符会被桥截断）。按池构成分流：
+ *   - 题面不可达（`model-unsure` 且无到站证据）：方向与 `LOW_CONFIDENCE_DIRECTION["model-unsure"]`
+ *     同措辞（`MODEL_UNSURE_DIRECTION`），同时保住弃权证据（候选数 + 最高候选分/弃权槽分）；
+ *     后者的整句「池里至少 N 个可用候选、模型给分低于闸门」描述的是非弃权路径，显式弃权
+ *     的现场事实是弃权票面，不照搬"给分低于闸门"；
+ *   - 池召回（空池/全禁选）：先核对是否已达成，再查池召回。
+ * 具体调用形状（resume{goal} / finish）由 `unblock` 行承载，摘要不重复。
  */
 function abstainDirectionOf(a: {
   observation: ObservationFacts | null;
   abstainScores?: { top: number; abstain: number } | null;
-}): string {
+}, goalUnreachable: boolean): string {
   const seen = a.observation === null ? "" : `${String(a.observation.pool_size)} 候选不推进`;
   const scores = a.abstainScores === null || a.abstainScores === undefined
     ? ""
     : `，最高 ${a.abstainScores.top.toFixed(2)}、弃权 ${a.abstainScores.abstain.toFixed(2)}`;
   const head = seen === "" ? `模型明确弃权${scores}` : `模型明确弃权（${seen}${scores}）`;
-  return `：${head}——先核对是否已达成，再查池召回`;
+  const direction = goalUnreachable ? MODEL_UNSURE_DIRECTION : "先核对是否已达成，再查池召回";
+  return `：${head}——${direction}`;
 }
 
 /**
@@ -391,8 +403,10 @@ export function whyStuckSummary(a: {
   /** 到站停（声明锚点）：方向是"完成信号"，不是"调题面/查抽取"。 */
   arrivalSuspected?: boolean;
   /**
-   * 模型**显式弃权**（`model_abstain` 事实，或概率头 argmax 落在保留弃权槽）：方向不再是
-   * "给分低于闸门、该调题面"——目标很可能**已经达成**，先核对再决定查什么。
+   * 模型**显式弃权**（`model_abstain` 事实，或概率头 argmax 落在保留弃权槽）：方向按池构成
+   * 分流——池召回（空池/全禁选）是"先核对是否已达成，再查池召回"；池里有可用候选
+   * （`model-unsure`）且无到站证据时这是**题面不可达**，方向改走该档既有措辞
+   * （该调题面或换问法）。到站证据在优先级链最前，已达成不会被引向细化。
    */
   modelAbstained?: boolean;
   /** 弃权票面（最高非弃权候选分 / 弃权槽分）：只有概率面可得时给，摘要据此带上量化证据。 */
@@ -413,7 +427,12 @@ export function whyStuckSummary(a: {
   const arrivalDirection = a.arrivalSuspected === true
     ? "：已到站（完成只认信号）——声明 --final-signal 后 finish 验信号才会 pass，不要调题面/查抽取"
     : null;
-  const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a) : null;
+  const lowConfidenceKind = a.observation === null ? null : lowConfidenceKindOf(a.observation);
+  // 题面不可达：模型弃权、无到站证据、池里有可用候选——方向不再走"先核对是否已达成"，
+  // 但弃权证据（候选数/票面分）留在摘要里（300 字符界下塞不下完整 model-unsure 整句）。
+  const goalUnreachableAbstain = a.modelAbstained === true
+    && a.arrivalSuspected !== true && lowConfidenceKind === "model-unsure";
+  const abstainDirection = a.modelAbstained === true ? abstainDirectionOf(a, goalUnreachableAbstain) : null;
   const observeDirection = a.stop !== "low_confidence" || a.observeWait === null || a.observeWait === undefined
     ? null : observeWaitDirectionOf(a.observeWait);
   const direction = arrivalDirection !== null
@@ -426,9 +445,9 @@ export function whyStuckSummary(a: {
     ? observeDirection
     : abstainDirection !== null
     ? abstainDirection
-    : a.observation === null
+    : a.observation === null || lowConfidenceKind === null
       ? ""
-      : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKindOf(a.observation)](a.observation)}`;
+      : `：${LOW_CONFIDENCE_DIRECTION[lowConfidenceKind](a.observation)}`;
   const trip = a.loopTrip === null ? "" : ` — dead target: "${clipText(a.loopTrip.desc, 40)}"`
     + ` driven ${String(a.loopTrip.tries)} time(s) without the signal holding`;
   const covered = a.coveredFailure === null || a.coveredFailure === undefined ? ""

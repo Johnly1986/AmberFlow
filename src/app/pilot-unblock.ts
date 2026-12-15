@@ -5,7 +5,7 @@
  * 条数 ≤3、单条 ≤200 字符（桥面 `unblockItemMaxChars`）——Agent 读到即可照抄执行。
  */
 import { PILOT_BUDGET_EXTEND_STEPS, PILOT_BUDGET_TOTAL_CEILING } from "./pilot-contract.ts";
-import type { PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
+import type { LowConfidenceKind, PilotStopCode, PilotStopReason } from "./pilot-contract.ts";
 import type { ObserveWaitFact } from "./pilot-observe.ts";
 
 /** 解锁建议的可选现场事实（确定性生成用；不是模型建议，也不进 hint 解析面）。 */
@@ -26,9 +26,21 @@ export interface PilotUnblockContext {
   needsValueTarget?: string;
   /**
    * 模型**显式弃权**（`model_abstain` 事实或概率头 argmax 落在保留弃权槽）：`low_confidence`
-   * 的第一条建议不再是"点名更精确的目标/换更具体的总目标"——目标很可能已经达成。
+   * 的建议按池构成分流——池里有可用候选（`model-unsure`）是题面不可达，先细化题面；
+   * 池召回（空池/全禁选）仍保留入口召回方向，不把抽取问题误标成题面问题。
    */
   modelAbstained?: boolean;
+  /**
+   * 低置信三义分类（与交接顶层 `low_confidence_kind` 同一读数）：弃权分支用它把
+   * 「题面不可达」（`model-unsure`）与「池召回」（`observation-empty` /
+   * `observation-all-forbidden`）分开；缺省 = 不猜档位（沿用既有分支）。
+   */
+  lowConfidenceKind?: LowConfidenceKind;
+  /**
+   * 遮挡前置条件（`precondition_named.name === "modal-blocking"`）：目标没达成、是点不动，
+   * 弃权分支不能被引向细化题面（摘要的遮挡方向优先级高于弃权）。
+   */
+  modalBlocked?: boolean;
   /**
    * 观察等待事实（抽池时目标在 DOM 但不可见）：`low_confidence` 的第一条建议指向
    * 动画/iframe/换入口，而不是调题面——题面改不出一个被 CSS 藏住的目标。
@@ -65,9 +77,19 @@ function baseUnblockHints(stop: PilotStopCode, ctx?: PilotUnblockContext): strin
           "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；否则 observe 核对池里缺的入口",
         ];
       }
-      // 弃权 = 模型看过候选仍说"都不推进"：目标可能已达成（实测目标页 URL 已是 /maps），
-      // 此时"点名更精确的目标/换更具体的总目标"都是错的方向——它是 Agent 读到的第一条建议。
+      // 弃权（模型看过候选仍说"都不推进"）按事实分流：到站证据已在上面返回，这里区分
+      // 池里有可用候选（题面不可达）与池召回（空池/全禁选）。题面不可达的出口是
+      // resume{goal} 细化题面；已达成仍以声明信号后 finish 收口（完成只认信号）。
       if (ctx?.modelAbstained === true) {
+        if (ctx.modalBlocked !== true && ctx.lowConfidenceKind === "model-unsure") {
+          const finish = ctx.finalSignalDeclared === true
+            ? "若目标其实已达成：核对已声明的 final_signal 后 finish（完成只认信号）"
+            : "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）";
+          return [
+            "题面不可达：resume{goal} 细化题面（补背景/补目标/补前置条件；步史与账本保留）",
+            `${finish}；否则先 observe 核对池里缺的入口再 resume 带 hint 点名`,
+          ];
+        }
         return [
           "若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；"
             + "否则先 observe 核对池里是否缺了入口，再 resume 带 hint 点名",
