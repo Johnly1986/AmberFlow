@@ -286,7 +286,7 @@ export function ambiguityStopReason(target: string, poolSize: number, amb: Ambig
     ? `the DOM fallback candidate set (${amb.candidates_total} distinct candidate(s); nothing matched the visible pool of ${poolSize})`
     : `a pool of ${poolSize} element(s) (${amb.candidates_total} distinct candidate(s))`;
   return `target ${JSON.stringify(target)} matches several candidates in ${where} — single-action resolution never guesses; `
-    + `re-observe and narrow the hint (unique #id / [data-test=…] / role word), `
+    + `re-observe and narrow the hint (unique #id / [data-test=…] / role word, or row-index:N for repeated same-tag+label items), `
     + `or use on_ambiguous:"act" (--on-ambiguous act) to act on the first actionable candidate (the old behaviour)`;
 }
 

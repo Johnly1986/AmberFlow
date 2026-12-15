@@ -648,9 +648,12 @@ export async function setRange(mw: BrowserMiddleware, page: AnyPage, target: str
     let last: RangeOutcome | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt > 0) await sleep(300);
-      const resolved = await _resolveOne(mw, page, target, "slider");
+      // 落空面开诊断（`判别:` + 诊断候选）；成功面不受影响，只在失败路径多一次只读 DOM 探测。
+      const resolved = await _resolveOne(mw, page, target, "slider", undefined, true);
       if ("error" in resolved) {
-        const isSliderish = /matched nothing/i.test(resolved.error);
+        // diagnostics 只在落空分支出现；探头命中 in_dom_but_not_admitted 时 reason 不再是
+        // `matched nothing`，但停因仍是落空（不得落到 stale_ref）。
+        const isSliderish = resolved.diagnostics !== undefined || /matched nothing/i.test(resolved.error);
         last = {
           ok: false,
           stopCode: isSliderish ? "target_not_found" : "stale_ref",

@@ -14,6 +14,7 @@
 import { urlOf } from "../engine/extraction.ts";
 import type { BrowserMiddleware, AnyPage } from "../engine/executor.ts";
 import { firstLoc } from "../engine/executor-pure.ts";
+import { HINT_CLOSED_SET_TEXT } from "../engine/grammar-prompt.ts";
 import type { RangeOutcome } from "../engine/range.ts";
 import { sessionSetRangeProblem, type SessionSetRangeValue } from "./session-runtime-contract.ts";
 
@@ -244,6 +245,16 @@ function handlePrescription(target: string, handles: HandleAddress[]): string {
 }
 
 /**
+ * 滑块落空时的专属指路（闭集文本之外）：池字段模型只认 `type→input_type`，
+ * `max`/`value`/`aria-valuetext` 永不命中；同 tag+label 重复组再按 `row-index:N` 选成员。
+ */
+const SLIDER_HINT_GUIDE =
+  "滑块寻址：input[type=range] 可匹配（type→input_type）；"
+  + "多个同 tag 滑块按池行序号写 row-index:N（如 input[type=range] row-index:2；"
+  + "row_index 只编在同 tag+label 重复组的成员上）；"
+  + "max/value/aria-valuetext 不在池字段模型里，永不命中";
+
+/**
  * act `set_range` 的完整执行体（返回值即会话协议的一行响应）。
  *
  * 形状校验先于页面交互：缺/非法 value = 结构化 `config_error`（零动作，不猜值）。
@@ -287,9 +298,11 @@ export async function doActSetRange(
     const code = String(r.stopCode ?? "slider_not_settable");
     // 引擎 reason 讲清了"为什么"（percent 在耦合组上没有唯一目标）与解法口径（`row-index:N`）；
     // 这里再补一段**逐柄可照抄**的处方（N 是实测的池行序号），让建议当场可执行。
-    const hintText = peers !== null && peers.length > 1
-      ? `${String(r.reason ?? "set_range failed")}\n${handlePrescription(target, peers)}`
-      : String(r.reason ?? "set_range failed");
+    let hintText = String(r.reason ?? "set_range failed");
+    // 落空（target_not_found）与其它会话 act 面同一份闭集文本（单一出处），再补滑块专属指路；
+    // 其余停因（value_out_of_range / slider_not_settable / stale_ref / config_error）逐字节不变。
+    if (code === "target_not_found") hintText += ` — ${HINT_CLOSED_SET_TEXT}；${SLIDER_HINT_GUIDE}`;
+    if (peers !== null && peers.length > 1) hintText += `\n${handlePrescription(target, peers)}`;
     deps.log(`act set_range ${JSON.stringify(target)} → ${code}${r.reason === undefined ? "" : ` (${r.reason.slice(0, 120)})`}`);
     return {
       ok: false, code, reason: hintText,

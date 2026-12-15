@@ -23,6 +23,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { exportSessionRecord } from "../src/app/session-export.ts";
+import { HINT_CLOSED_SET_TEXT } from "../src/engine/grammar-prompt.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const SESSION_TIMEOUT_MS = 180_000;
@@ -112,7 +113,13 @@ function script(origin: string): Step[] {
     { id: 19, request: { type: "act", op: "click", target: "button 音量" } },
     // 真 label 反例：整段裸词「音量」应正常命中（形状判别不得把真 label 误杀）。
     { id: 20, request: { type: "act", op: "click", target: "音量" } },
-    { id: 21, request: { type: "close" } },
+    // 滑块寻址：闭集外属性（max）永不命中 → target_not_found + 闭集/滑块指路；
+    // 再按指路用 row-index:2 命中同 tag+label 重复组第 2 个滑块并成功设值。
+    { id: 21, request: { type: "act", op: "set_range", target: "input[max=\"11\"]", value: { value: 50 } } },
+    { id: 22, request: { type: "act", op: "set_range", target: "input[type=range] row-index:2", value: { value: 60 } } },
+    { id: 23, request: { type: "read", what: "value", selector: "#dual-hi" } },
+    { id: 24, request: { type: "read", what: "value", selector: "#dual-lo" } },
+    { id: 25, request: { type: "close" } },
   ];
 }
 
@@ -286,6 +293,8 @@ function assertScript(run: SessionRun, steps: Step[]): string[] {
       `#6 requested 应如实带出 170（拿到 ${JSON.stringify(outOfRange["requested"])}）`);
     check(problems, numberField(outOfRange, "clamped_from") === 100,
       `#6 clamped_from 应记录被拒的钳制值 100（拿到 ${JSON.stringify(outOfRange["clamped_from"])}）`);
+    check(problems, !String(outOfRange["reason"] ?? "").includes(HINT_CLOSED_SET_TEXT),
+      "#6 非落空停因（value_out_of_range）的 reason 不得追加闭集尾巴");
   }
   const readAfterOutOfRange = expectResponse(run, steps, 7, problems);
   if (readAfterOutOfRange !== undefined) {
@@ -388,9 +397,47 @@ function assertScript(run: SessionRun, steps: Step[]): string[] {
     check(problems, !("shape_problem" in realLabel), "#20 成功路径不得带 shape_problem（键集不变）");
   }
 
-  // #21 close：干净收尾。
-  const close = expectResponse(run, steps, 21, problems);
-  if (close !== undefined) check(problems, close["ok"] === true, "#21 close 应 ok:true");
+  // #21 闭集外属性（max 不在池字段模型）→ target_not_found，reason 当场指路。
+  const missMax = expectResponse(run, steps, 21, problems);
+  if (missMax !== undefined) {
+    check(problems, missMax["ok"] === false, "#21 闭集外属性 max 的 set_range 必须 ok:false");
+    check(problems, missMax["code"] === "target_not_found",
+      `#21 应 code:"target_not_found"（拿到 ${JSON.stringify(missMax["code"])}）`);
+    check(problems, missMax["executed"] === false, "#21 落空应 executed:false（零动作）");
+    const reason = String(missMax["reason"] ?? "");
+    check(problems, reason.includes("判别:"), "#21 reason 应带落空判别（判别: 行）");
+    check(problems, reason.includes(HINT_CLOSED_SET_TEXT),
+      "#21 reason 应带闭集提示（与命令步同一份 HINT_CLOSED_SET_TEXT）");
+    check(problems, reason.includes("row-index:N") && reason.includes("input[type=range] row-index:2"),
+      "#21 reason 应给滑块 row-index 指路（含可照抄的示例）");
+    check(problems, reason.includes("max/value/aria-valuetext") && reason.includes("type→input_type"),
+      "#21 reason 应点名可匹配面（type→input_type）与永不命中的字段模型（max/value/aria-valuetext）");
+  }
+  // #22 指路可落地：row-index:2 命中同 tag+label 重复组的第 2 个滑块（#dual-hi）并成功设值。
+  const setByRow = expectResponse(run, steps, 22, problems);
+  if (setByRow !== undefined) {
+    check(problems, setByRow["ok"] === true,
+      `#22 按指路 input[type=range] row-index:2 应成功（code=${JSON.stringify(setByRow["code"])} reason=${JSON.stringify(setByRow["reason"])}）`);
+    check(problems, setByRow["executed"] === true, "#22 executed 应为 true");
+    check(problems, setByRow["accurate"] === true, "#22 60 在格点上应 accurate:true");
+    check(problems, numberField(setByRow, "achieved") === 60,
+      `#22 achieved 应为 60（拿到 ${JSON.stringify(setByRow["achieved"])}）`);
+    check(problems, numberField(setByRow, "row_index") === 2,
+      `#22 响应应回显 row_index:2（拿到 ${JSON.stringify(setByRow["row_index"])}）`);
+  }
+  const readHi = expectResponse(run, steps, 23, problems);
+  if (readHi !== undefined) {
+    check(problems, String(readHi["value"]) === "60",
+      `#23 第 2 个滑块 #dual-hi 页面值应读回 "60"（拿到 ${JSON.stringify(readHi["value"])}）`);
+  }
+  const readLo = expectResponse(run, steps, 24, problems);
+  if (readLo !== undefined) {
+    check(problems, String(readLo["value"]) === "20",
+      `#24 第 1 个滑块 #dual-lo 页面值应保持 "20"（拿到 ${JSON.stringify(readLo["value"])}）`);
+  }
+  // #25 close：干净收尾。
+  const close = expectResponse(run, steps, 25, problems);
+  if (close !== undefined) check(problems, close["ok"] === true, "#25 close 应 ok:true");
 
   return problems;
 }
@@ -413,8 +460,10 @@ function assertRecord(record: string, dir: string): string[] {
     return [`轨迹文件不可读/坏行：${e instanceof Error ? e.message : String(e)}`];
   }
   const rangeRows = actions.filter((a) => a["op"] === "set_range");
-  // 剧本里 6 次真正进入 mw.setRange 的请求（#2/#6/#8/#13/#15/#17）；#10/#11 是形状错，零动作不记账。
-  check(problems, rangeRows.length === 6, `轨迹里 set_range 行数应为 6（拿到 ${rangeRows.length}：${JSON.stringify(actions.map((a) => a["op"]))}）`);
+  // 剧本里 8 次真正进入 mw.setRange 的请求（#2/#6/#8/#13/#15/#17/#21/#22）；#10/#11 是形状错，零动作不记账。
+  check(problems, rangeRows.length === 8, `轨迹里 set_range 行数应为 8（拿到 ${rangeRows.length}：${JSON.stringify(actions.map((a) => a["op"]))}）`);
+  check(problems, rangeRows.some((a) => a["ok"] === false && a["code"] === "target_not_found"),
+    "轨迹里应记下落空失败行（ok:false + code:target_not_found）——失败也是事实");
   check(problems, rangeRows.some((a) => a["ok"] === false && a["code"] === "value_out_of_range"),
     "轨迹里应记下越界失败行（ok:false + code:value_out_of_range）——失败也是事实");
   check(problems, rangeRows.some((a) => typeof a["snapped_to"] === "number" && a["snapped_to"] === 10),
@@ -452,7 +501,7 @@ async function main(): Promise<number> {
       return 1;
     }
     assert.equal(run.exitCode, 0);
-    console.log("verify-session-range: OK — set_range 合法/percent/越界/形状错/格点吸附/多柄/轨迹录制+导出/形状判别 八条路径全部对上");
+    console.log("verify-session-range: OK — set_range 合法/percent/越界/形状错/格点吸附/多柄/轨迹录制+导出/形状判别/滑块寻址 九条路径全部对上");
     return 0;
   } catch (e) {
     console.error(`verify-session-range: FAIL — ${e instanceof Error ? e.message : String(e)}`);
