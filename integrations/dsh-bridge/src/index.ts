@@ -1269,7 +1269,9 @@ export function apply(ctx: Context, config: Config): void {
       goal: {
         type: 'string',
         description: 'open: with it, open + drive at once. drive: one-line goal (omit = reuse the segment, else '
-          + 'handoff_open / drive_terminal). explore: optional (adds a suggested entry).',
+          + 'handoff_open / drive_terminal). explore: optional (adds a suggested entry). '
+          + 'drive_command resume: refine the question in place — a sharper goal on the same open handoff '
+          + '(decision history kept; unlike redirect, nothing is reset).',
       },
       final_signal: {
         type: 'object', additionalProperties: true,
@@ -1410,6 +1412,36 @@ export function renderSessionEvidence(value: Record<string, unknown>): string {
       return `frame ${String(row['frame'] ?? '?')}/${String(row['pass'] ?? '?')}=${String(row['kind'] ?? '?')}`
     }).join(', ')
     lines.push(`attention: ${attention['kind']}${detail === '' ? '' : ` — ${detail}`}`)
+  }
+  return lines.length === 0 ? '' : `\n${lines.join('\n')}`
+}
+
+/**
+ * 交接的现场事实三行（池窗口 / 已试账本 / 禁选 ref）：把**已投影**的交接键文本化，让副驾驶拿到
+ * 回执就能判断「池窗口怎样、哪些目标试过几次、禁选了什么」，不必再 observe 一次。只读既有键、
+ * 不发明事实；键缺省 = 行不出现（没有这些键的交接回执与无交接的回执逐字节不变）。引擎投影已按
+ * 表界有界化（账本 ≤8 条、禁选 ≤40 条），桥面不裁剪，这里只排版。
+ */
+function renderHandoffFacts(h: Record<string, unknown> | undefined): string {
+  if (h === undefined) return ''
+  const lines: string[] = []
+  const window = h['pool_window']
+  if (typeof window === 'object' && window !== null) {
+    const w = window as Record<string, unknown>
+    if (typeof w['pool_size'] === 'number' && typeof w['cap'] === 'number' && typeof w['at_cap'] === 'boolean') {
+      lines.push(`pool_window: pool_size=${String(w['pool_size'])} cap=${String(w['cap'])} at_cap=${String(w['at_cap'])}`)
+    }
+  }
+  const ledger = Array.isArray(h['ledger'])
+    ? (h['ledger'] as unknown[])
+      .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null)
+      .filter((e) => typeof e['desc'] === 'string' && typeof e['tries'] === 'number' && typeof e['last_outcome'] === 'string')
+      .map((e) => `"${String(e['desc'])}" tries=${String(e['tries'])} last=${String(e['last_outcome'])}`)
+    : []
+  if (ledger.length > 0) lines.push(`ledger: ${ledger.join(' | ')}`)
+  if (Array.isArray(h['forbidden'])) {
+    const refs = (h['forbidden'] as unknown[]).filter((r): r is string => typeof r === 'string')
+    lines.push(`forbidden: ${refs.length === 0 ? 'none' : refs.join(', ')}`)
   }
   return lines.length === 0 ? '' : `\n${lines.join('\n')}`
 }
@@ -1806,6 +1838,43 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         ? ''
         : `\nactions: ${actionRows.join(' | ')}`
           + (driveEvents.length > actionRows.length ? ` (+${String(driveEvents.length - actionRows.length)} more)` : '')
+      // 交接自足的事实行：把**已投影**的交接键文本化，让副驾驶拿到回执就能判断「题面问的是什么、
+      // 模型看到了什么、池里有什么、完成判据是什么」，不必再 observe 一次。只读既有键、不发明
+      // 事实；键缺省 = 行不出现（没有这些事实的交接回执与无交接的回执逐字节不变）。
+      // 位置：题面回显 / 候选摘要 / 池构成在 `handoff:` 之前（先"问了什么、看到了什么"，再"为什么
+      // 停"）；完成判据现状接在 resume 之后、finish 指引之前。
+      const goalDigest = h === undefined ? undefined : h['goal_digest']
+      const goalLine = typeof goalDigest === 'string' && goalDigest !== '' ? `\ngoal: ${goalDigest}` : ''
+      const topK = h === undefined || !Array.isArray(h['top_k'])
+        ? []
+        : (h['top_k'] as unknown[])
+          .filter((p): p is Record<string, unknown> => typeof p === 'object' && p !== null)
+          .slice(0, 5)
+      const topKLine = topK.length === 0
+        ? ''
+        : `\ntop-k: ${topK.map((p) => `${String(p['ref'] ?? '?')} "${String(p['label'] ?? '')}" score=${String(p['score'] ?? '?')}`).join(' | ')}`
+      const observation = h === undefined ? undefined : h['observation']
+      const modelAbstain = h === undefined ? undefined : h['model_abstain']
+      const poolParts: string[] = []
+      if (typeof observation === 'object' && observation !== null) {
+        const o = observation as Record<string, unknown>
+        poolParts.push(`${String(o['pool_size'] ?? '?')} candidate(s), ${String(o['forbidden'] ?? '?')} forbidden, ${String(o['empty_labels'] ?? '?')} empty-label`)
+      }
+      if (typeof modelAbstain === 'object' && modelAbstain !== null) {
+        const a = modelAbstain as Record<string, unknown>
+        poolParts.push(`model abstained after ${String(a['asks'] ?? '?')} ask(s) on a pool of ${String(a['pool_size'] ?? '?')}`)
+      }
+      const poolLine = poolParts.length === 0 ? '' : `\npool: ${poolParts.join(' — ')}`
+      // 现场事实三行（池窗口 / 已试账本 / 禁选 ref）：接在池构成之后、`handoff:` 之前。
+      const liftedLines = renderHandoffFacts(h)
+      // 完成判据现状：`null` 是引擎的显式事实（本 run 没声明完成信号 → 结束态未被验证），不是缺键。
+      const finalSignal = h === undefined ? undefined : h['final_signal']
+      const signalSource = h === undefined || typeof h['signal_source'] !== 'string' ? '' : h['signal_source']
+      const criteriaLine = finalSignal === undefined
+        ? ''
+        : finalSignal === null
+          ? '\ncriteria: no final signal declared — the end state is unverified'
+          : `\ncriteria: final signal declared: ${String(finalSignal)}${signalSource === '' ? '' : ` (${signalSource})`}`
       // 续驾引导：本行是回执里**唯一**把「回主驾」与「走兜底」分开的地方。停驶后 `act` 只是
       // 一步的兜底（动作会执行，但驾驶段不因此接上），模型若把它当续驾就会一直手动做下去；
       // 想继续驾驶只能 `drive_command{cmd:"resume"}`，hint 逐字来自本次交接的 resume 行。
@@ -1829,10 +1898,15 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         // 多段会话：段号进文本回执（白名单已放行；不渲染等于调用方看不见）。
         + (typeof value.segment === 'number' ? `\nsegment: ${String(value.segment)}` : '')
         + actionsLine
+        + goalLine
+        + topKLine
+        + poolLine
+        + liftedLines
         + (h !== undefined && h.summary !== undefined ? `\nhandoff: ${String(h.summary)}` : '')
         + (unlock.length > 0 ? `\nunblock: ${unlock.join(' | ')}` : '')
         + (unblockActionRows.length > 0 ? `\nunblock_actions: ${unblockActionRows.join(' | ')}` : '')
         + (resumeLines.length > 0 ? `\nresume: ${resumeLines.join(' | ')}` : '')
+        + criteriaLine
         + finishLine
         + (continueLine === '' ? '' : `\nnext: ${continueLine}`)
         + doneNext

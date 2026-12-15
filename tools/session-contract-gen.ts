@@ -56,15 +56,17 @@ import {
   AMBIGUITY_MAX_CANDIDATES as ENGINE_AMBIGUITY_MAX_CANDIDATES,
   AMBIGUITY_ORIGIN_MAX as ENGINE_AMBIGUITY_ORIGIN_MAX,
 } from "../src/engine/ambiguity.ts";
-import { FULL_LABEL_MAX as ENGINE_FULL_LABEL_MAX, type ElemPool } from "../src/engine/elem-model.ts";
+import { FULL_LABEL_MAX as ENGINE_FULL_LABEL_MAX, type Elem, type ElemPool } from "../src/engine/elem-model.ts";
 import { frameChainValueProblem } from "../src/engine/hint.ts";
 import { OBSERVE_HARD_MAX as ENGINE_OBSERVE_HARD_MAX, OBSERVE_DEFAULT_MAX as ENGINE_OBSERVE_DEFAULT_MAX } from "../src/engine/observe.ts";
 import { EXTRACT_JS, OBSERVE_JS, ROW_CLIMB_JS, STRUCTURE_HELPERS_JS } from "../src/engine/pool-js.ts";
 import { suggestHints } from "../src/engine/rules.ts";
 import { projectFrameExclusions, projectHandoff, projectStarted } from "../src/app/session-driver.ts";
 import {
-  FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, topLocatorFacts, topPicksOf, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
+  FRAME_EXCLUSIONS_MAX, WEAK_PICKS_MAX, finalSignalFact, handoffWhyEvidence, topLocatorFacts, topPicksOf, topStopFacts, weakPicksFrom, HANDOFF_FACT_TEXT_MAX,
 } from "../src/app/pilot-evidence.ts";
+import { buildHandoff, topLiftedFacts } from "../src/app/pilot-handoff.ts";
+import { PilotLedger } from "../src/app/pilot-ledger.ts";
 import { ROUTE_CLASSES as ENGINE_ROUTE_CLASSES } from "../src/app/pilot-route.ts";
 import { PILOT_ABSTAIN_REASONS, PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts, type PilotHandoff } from "../src/app/pilot-contract.ts";
 
@@ -789,6 +791,9 @@ function checkHandoffEngineCoverage(): string[] {
     wall: { host: "accounts.example.com", path: "/signin" }, from_url: text,
     resume_actions: [{ cmd: "resume", args: { hint: "a[href=/next]" } }, { cmd: "resume", args: { skip: true } }],
     weak_picks: [{ step: 1, target: text, conf: 0.1, picked_by: "model" }],
+    ledger: [{ desc: "target", tries: 2, last_outcome: "no_change" }],
+    forbidden: ["e1"],
+    pool_window: { cap: 64, pool_size: 3, at_cap: false },
   } as unknown as PilotHandoff);
   const declared = new Set<string>();
   const allowedTop = new Set<string>();
@@ -810,6 +815,86 @@ function checkHandoffEngineCoverage(): string[] {
     if (!declared.has(key) && !allowedTop.has(key)) {
       problems.push(`handoff：引擎 projectHandoff 发 '${key}'，但 SESSION_HANDOFF_CAP_TABLE 未登记 exposed`);
     }
+  }
+  return problems;
+}
+
+/**
+ * 现场事实三项（账本 / 禁选 / 池窗口）的 cap 交叉校验：引擎列按投影实测（超界必须被截到表列、
+ * 多出的键不进投影），producer 列按生成侧实测（`PilotLedger.evidence` + `topLiftedFacts`），
+ * 顶层承载与 `why_stuck.evidence` 的同名键逐值相等；交接块不带这三键时投影一项都不出现。
+ */
+async function checkLiftedFactsCaps(): Promise<string[]> {
+  const problems: string[] = [];
+  const refs = Array.from({ length: 60 }, (_, i) => `e${String(i)}`);
+  const manyRows = Array.from({ length: 12 }, (_, i) => ({ desc: `target ${String(i)}`, tries: i, last_outcome: "changed" }));
+  const view = projectHandoff({
+    stop_code: "stuck_inert", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
+    ledger: manyRows, forbidden: refs,
+    pool_window: { cap: 64, pool_size: 30, at_cap: false, extra: 1 },
+  } as unknown as PilotHandoff);
+  // 引擎列按投影实测：条数（账本 / 禁选）与键数（池窗口）超界必须被截到表列。
+  const measured = (key: string): number => {
+    const value = view[key];
+    const count = Array.isArray(value) ? value.length
+      : (typeof value === "object" && value !== null ? Object.keys(value).length : -1);
+    if (count < 0) problems.push(`handoff ${key}：引擎投影没有给出可测的数组/对象（实测 ${JSON.stringify(value ?? null)}）`);
+    return count;
+  };
+  expectEngineCap(problems, "ledger", measured("ledger"));
+  expectEngineCap(problems, "forbidden", measured("forbidden"));
+  expectEngineCap(problems, "pool_window", measured("pool_window"));
+  const ledger = new PilotLedger();
+  for (let i = 0; i < 12; i += 1) {
+    ledger.bump({ tag: "button", label: `target ${String(i)}` } as unknown as Elem, `target ${String(i)}`, "changed");
+  }
+  const ledgerEvidence = ledger.evidence();
+  const poolWindow = { cap: 64, pool_size: 30, at_cap: false };
+  const evidence = handoffWhyEvidence({
+    inertRun: 0, forbidden: new Set(refs), ledgerEvidence, framesExcluded: [],
+    expectUrl: null, valueNeed: null, missedHint: null, poolWindow,
+  });
+  const top = topLiftedFacts(evidence);
+  const producerOf = (field: string): number | null => capRow(field)?.producer ?? -1;
+  if (producerOf("ledger") !== (top.ledger?.length ?? -1)) problems.push("handoff ledger：producer 列必须等于 topLiftedFacts 实测条数");
+  if (producerOf("forbidden") !== top.forbidden.length) problems.push("handoff forbidden：producer 列必须等于 topLiftedFacts 实测条数");
+  if (producerOf("pool_window") !== Object.keys(top.pool_window ?? {}).length) problems.push("handoff pool_window：producer 列必须等于 topLiftedFacts 实测键数");
+  for (const key of ["ledger", "forbidden", "pool_window"] as const) {
+    if (JSON.stringify(top[key]) !== JSON.stringify(evidence[key])) {
+      problems.push(`handoff ${key}：顶层承载与 why_stuck.evidence 同名键不同值（两项必须同源）`);
+    }
+  }
+  // 生产侧同一性：调真实 `buildHandoff`（同一份输入），顶层三键必须与它自己产出的
+  // `why_stuck.evidence` 同名键逐值相等——「顶层另算一份事实」在门禁里直接红，不只靠纯函数投影。
+  const builtLedger = new PilotLedger();
+  for (let i = 0; i < 12; i += 1) {
+    builtLedger.bump({ tag: "button", label: `row ${String(i)}` } as unknown as Elem, `row ${String(i)}`, "changed");
+  }
+  const builtPool: ElemPool = { e0: { tag: "button", label: "A" }, e1: { tag: "a", label: "B" } };
+  const built = (await buildHandoff({
+    stop: "stuck_inert", stepCount: 1, goal: "g",
+    page: async () => null, evidenceRefs: async () => ({}),
+    lastPool: builtPool, forbidden: new Set(refs), history: [], ledger: builtLedger,
+    gate: null, modelAbstain: null, policyRefused: null, modalCovered: null, lastError: null,
+    inertRun: 1, excludedFrames: [], expectUrl: null, valueNeed: null, missedHint: null, finalSignal: null,
+  })).handoff;
+  const builtEvidence = built.why_stuck.evidence;
+  for (const key of ["ledger", "forbidden", "pool_window"] as const) {
+    if (JSON.stringify(built[key]) !== JSON.stringify(builtEvidence[key])) {
+      problems.push(`handoff ${key}：buildHandoff 顶层与它自己产出的证据块同名键不同值（顶层另算了一份事实）`);
+    }
+  }
+  const bare = projectHandoff({
+    stop_code: "budget_exceeded", step_id: 1, goal_digest: "g",
+    why_stuck: { summary: "s", evidence: {} }, what_would_unblock: [], evidence_refs: {}, url: "u",
+  });
+  if (["ledger", "forbidden", "pool_window"].some((key) => key in bare)) {
+    problems.push("handoff 现场事实三项：交接块不带这三键时投影一项都不得出现");
+  }
+  const empty = topLiftedFacts({ forbidden: [] });
+  if (Object.keys(empty).join(",") !== "forbidden" || empty.forbidden.length !== 0) {
+    problems.push("handoff 现场事实三项：无账本/无池只留禁选键（空集如实给 []）");
   }
   return problems;
 }
@@ -1139,7 +1224,7 @@ function elementViewFieldsSource(): string[] {
   return lines;
 }
 
-function main(argv: readonly string[]): number {
+async function main(argv: readonly string[]): Promise<number> {
   const write = argv.includes("--write");
   const check = argv.includes("--check");
   if (write === check) {
@@ -1148,7 +1233,7 @@ function main(argv: readonly string[]): number {
   }
   const problems = [
     ...checkSets(), ...checkEngineContract(), ...checkOpMapping(), ...checkBounds(),
-    ...checkHandoffCaps(), ...checkHandoffProjection(), ...checkHandoffEngineCoverage(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
+    ...checkHandoffCaps(), ...(await checkLiftedFactsCaps()), ...checkHandoffProjection(), ...checkHandoffEngineCoverage(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
     ...checkElementViewLimits(), ...checkElementViewFields(),
   ];
   // 生成物快照先算齐（契约自检失败时也要能报错，故 render 只在通过后调用）。
@@ -1183,5 +1268,5 @@ function main(argv: readonly string[]): number {
 }
 
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(import.meta.filename)) {
-  process.exit(main(process.argv.slice(2)));
+  process.exit(await main(process.argv.slice(2)));
 }

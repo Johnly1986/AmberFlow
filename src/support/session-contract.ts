@@ -171,6 +171,8 @@ export const SESSION_WATCHDOG = {
  * `BRIDGE_HANDOFF_CAPS` 生成物（消费侧在桥 `session.ts` 的 `driveHandoff`；只有带
  * `bridgeKey` 的字符界行进生成物，**键数类**行没有字符界可生成——桥按固定键重建形状）；
  * `why_stuck.evidence` 只存在于引擎响应（桥面整体丢弃，故 `exposed:null`）——桥不是超集。
+ * 证据块里的三项现场事实另有**顶层承载**行（`ledger`/`forbidden`/`pool_window`，与证据块同名键
+ * 同源）：桥面原样透传、不裁剪（`bridge:null`，不进生成物）。
  *
  * 改一个值 = 改本表 + `tools/session-contract-gen.ts --write`；生成器会拿引擎投影的
  * 实测行为交叉校验引擎列（见 `tools/session-contract-gen.ts` 的 `checkHandoffCaps`）。
@@ -225,6 +227,12 @@ export const SESSION_HANDOFF_CAP_TABLE = [
   // 交接证据块：900 是**整块 JSON** 的界（超限退化为键名清单 ≤8）。
   { field: "why_stuck.evidence", exposed: null, producer: null, engine: 900, bridge: null, note: "现场证据块（整块 JSON 字符；桥面丢弃）" },
   { field: "why_stuck.evidence.keys", exposed: null, producer: null, engine: 8, bridge: null, note: "证据超限时的键名清单条数（桥面丢弃）" },
+  // 现场事实三项（账本 / 禁选 / 池窗口）：与 `why_stuck.evidence` 的同名键同源——桥面丢弃证据块，
+  // 只有交接块顶层到得了 Agent。登记**条数/键数**界（producer = 引擎实测）；文本项在生成侧已有界
+  // （账本摘要是驾驶目标的有界投影、禁选 ref 是池键、池窗口值域有界），桥面原样透传、不裁剪。
+  { field: "ledger", exposed: "ledger", producer: 8, engine: 8, bridge: null, note: "已试目标账本条数（≤8；`PilotLedger.evidence` 自身有界；无账本不出现）" },
+  { field: "forbidden", exposed: "forbidden", producer: 40, engine: 40, bridge: null, note: "当轮禁选 ref 条数（≤40；空集如实给 `[]`）" },
+  { field: "pool_window", exposed: "pool_window", producer: 3, engine: 3, bridge: null, note: "池窗口事实的键数（cap/pool_size/at_cap；无池不出现）" },
   // 解锁建议：条数 3（producer 闭集生成）→ 3 → 3；每条字符 null → 400 → 200。
   { field: "what_would_unblock", exposed: "what_would_unblock", bridgeKey: "unblockMaxItems", producer: 3, engine: 3, bridge: 3, note: "解锁建议条数（3 = 闭集生成上限）" },
   { field: "what_would_unblock[]", exposed: "what_would_unblock", bridgeKey: "unblockItemMaxChars", producer: null, engine: 400, bridge: 200, note: "单条解锁建议（字符）" },

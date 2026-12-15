@@ -149,6 +149,49 @@ function projectLocatorFacts(h: PilotHandoff): Record<string, unknown> {
   };
 }
 
+/** 现场事实三项的投影上界（账本条数 / 禁选条数；与 `SESSION_HANDOFF_CAP_TABLE` 的 engine 列同界）。 */
+const MAX_HANDOFF_LEDGER = 8;
+const MAX_HANDOFF_FORBIDDEN = 40;
+
+/** 账本行（结构完整才进投影；缺键的行不补默认值）。 */
+function isLedgerRow(v: unknown): v is { desc: string; tries: number; last_outcome: string } {
+  return isObj(v) && typeof v["desc"] === "string"
+    && typeof v["tries"] === "number" && Number.isFinite(v["tries"])
+    && typeof v["last_outcome"] === "string";
+}
+
+/** 池窗口事实（三键齐全且类型正确才进投影）。 */
+function isPoolWindow(v: unknown): v is { cap: number; pool_size: number; at_cap: boolean } {
+  return isObj(v) && typeof v["cap"] === "number" && Number.isFinite(v["cap"])
+    && typeof v["pool_size"] === "number" && Number.isFinite(v["pool_size"])
+    && typeof v["at_cap"] === "boolean";
+}
+
+/**
+ * 现场事实三项（账本 / 禁选 / 池窗口）的顶层投影：无事实 = 键不出现。
+ *
+ * 只重建登记的固定键（账本三键、池窗口三键），结构不完整的行/对象不进投影（不补默认值）；
+ * 条数按表界截断。文本项在生成侧已有界（账本摘要是驾驶目标的有界投影、禁选 ref 是池键），
+ * 引擎不再设字符界。
+ */
+function projectLiftedFacts(h: PilotHandoff): Record<string, unknown> {
+  // 交接块也可能来自事件行的未知 JSON（`projectEvent` 的强转），三项都做结构校验。
+  const ledger = Array.isArray(h.ledger)
+    ? h.ledger.filter(isLedgerRow).slice(0, MAX_HANDOFF_LEDGER)
+      .map((e) => ({ desc: e.desc, tries: e.tries, last_outcome: e.last_outcome }))
+    : [];
+  const forbidden = Array.isArray(h.forbidden)
+    ? h.forbidden.filter((r): r is string => typeof r === "string").slice(0, MAX_HANDOFF_FORBIDDEN)
+    : null;
+  const w = h.pool_window;
+  const window = isPoolWindow(w) ? { cap: w.cap, pool_size: w.pool_size, at_cap: w.at_cap } : null;
+  return {
+    ...(ledger.length === 0 ? {} : { ledger }),
+    ...(forbidden === null ? {} : { forbidden }),
+    ...(window === null ? {} : { pool_window: window }),
+  };
+}
+
 /**
  * evidence 超限退化后的键名清单（≤8 条）。
  *
@@ -167,7 +210,7 @@ function boundedEvidenceKeys(evidence: Record<string, unknown>): string[] {
 }
 
 /**
- * 交接块的有界投影：只保留 pilot-contract 闭集字段；evidence 超限退化为键名清单。
+ * 交接块的有界投影：只保留 caps 表登记的字段（`SESSION_HANDOFF_CAP_TABLE`）；evidence 超限退化为键名清单。
  *
  * 键名清单**保现场**：优先留能定位停驶原因的键（越界落地页 / 期望页 / 未决值 / 落空点名），
  * 其余按原序补足。纯按插入序截前 8 键会把越界落地 URL 这类现场事实切掉——键序是实现细节，
@@ -245,6 +288,7 @@ export function projectHandoff(h: PilotHandoff, unjudged = false): Record<string
       })),
     }),
     ...(h.weak_picks === undefined || h.weak_picks.length === 0 ? {} : { weak_picks: projectWeakPicks(h.weak_picks) }),
+    ...projectLiftedFacts(h),
   };
 }
 

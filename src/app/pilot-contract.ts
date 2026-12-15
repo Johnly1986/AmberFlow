@@ -16,6 +16,7 @@
 import type { PilotIntentSpec } from "./pilot-intent.ts";
 import type { RowFactsSpec } from "./row-facts-spec.ts";
 import type { TreeStateKind } from "../engine/decision-tree.ts";
+import type { PoolWindowFact } from "./pilot-evidence.ts";
 // 会话注入 seam 的类型面走 type-only import：契约叶子不得因这一字段把执行器/决策/浏览器
 // 那一串运行期模块拖进加载图（pilot-contract 被 CLI/导出面单独加载时也要能零副作用）。
 import type { BrowserSession } from "../engine/executor.ts";
@@ -354,6 +355,21 @@ export interface PilotHandoff extends PilotHandoffStopFacts {
   from_url?: string;
   /** 照抄即可执行的恢复动作（≤3；`args.hint` 自证唯一；`args.skip` 跳过上次目标）。 */
   resume_actions?: PilotResumeAction[];
+  /**
+   * 已试目标账本（可选，≤8 条；无记账不出现）：与 `why_stuck.evidence.ledger` 同源。
+   * 顶层字段——桥面丢弃 `why_stuck.evidence`，只有顶层到得了 Agent。
+   */
+  ledger?: Array<{ desc: string; tries: number; last_outcome: string }>;
+  /**
+   * 当轮禁选 ref（≤40 条；空集如实给 `[]`，不省略）：与 `why_stuck.evidence.forbidden` 同源。
+   * 顶层字段——桥面丢弃 `why_stuck.evidence`，只有顶层到得了 Agent。
+   */
+  forbidden?: string[];
+  /**
+   * 池窗口事实（可选，无池不出现）：与 `why_stuck.evidence.pool_window` 同源。
+   * 顶层字段——桥面丢弃 `why_stuck.evidence`，只有顶层到得了 Agent。
+   */
+  pool_window?: PoolWindowFact;
 }
 
 /**

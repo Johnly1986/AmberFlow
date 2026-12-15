@@ -1091,6 +1091,158 @@ test('渲染：未达成态回执除新增 actions: 行外逐字节不变（不�
   }
 })
 
+test('渲染：交接回执带本轮观察（题面回显 / 候选摘要 / 池构成 / 判据现状），既有行逐字节不变', () => {
+  // 交接自足：题面问的是什么、模型看到了什么、池里有什么、完成判据是什么——四组事实全部来自
+  // **已投影**的交接键（不新增键、不动 caps），只做文本化。行序：先"问了什么、看到了什么"，再
+  // `handoff:` 说为什么停；判据现状接在 resume 之后、finish 指引之前。
+  const resumeLine = 'next: continue driving with drive_command{cmd:"resume",hint:"<one of the resume hints above>"}; act is one step, not a continuation'
+  const handoff = {
+    step_id: 2, stop_code: 'low_confidence', low_confidence_kind: 'model-unsure',
+    goal_digest: 'find a restaurant with rating > 4.6 in the current map area',
+    summary: 'low_confidence @ step 2 — 模型弃权',
+    top_k: [
+      { ref: 'e12', label: 'Restaurants', score: 0.42 },
+      { ref: 'e7', label: 'Hotels', score: 0.31 },
+      { ref: 'e3', label: 'Things to do', score: 0.18 },
+    ],
+    observation: { pool_size: 36, forbidden: 0, empty_labels: 2 },
+    model_abstain: { pool_size: 36, asks: 2 },
+    final_signal: 'css_exists: #results .rating',
+    signal_source: 'predeclared',
+    what_would_unblock: ['细化题面（resume{goal}）或 resume 带 hint 点名'],
+    resume_actions: [{ cmd: 'resume', args: { hint: '#ucc-1' } }],
+  }
+  const value = {
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'low_confidence',
+    url: 'http://fixture.local/maps', steps: 2, model_asks: 3, out_dir: '/tmp/pilot-1',
+    handoff,
+    events: [{ type: 'drive', op: 'click', target: 'Google apps', ok: true, step: 1 }],
+  }
+  const text = renderSessionResult(value)
+  assert.equal(text, [
+    'ok drive [s-1]: handoff',
+    'url: http://fixture.local/maps',
+    'steps: 2 model_asks: 3',
+    'actions: click "Google apps" ok=true',
+    'goal: find a restaurant with rating > 4.6 in the current map area',
+    'top-k: e12 "Restaurants" score=0.42 | e7 "Hotels" score=0.31 | e3 "Things to do" score=0.18',
+    'pool: 36 candidate(s), 0 forbidden, 2 empty-label — model abstained after 2 ask(s) on a pool of 36',
+    'handoff: low_confidence @ step 2 — 模型弃权',
+    'unblock: 细化题面（resume{goal}）或 resume 带 hint 点名',
+    'resume: resume hint=#ucc-1',
+    'criteria: final signal declared: css_exists: #results .rating (predeclared)',
+    resumeLine,
+    'evidence: /tmp/pilot-1',
+  ].join('\n'), 'the four fact lines are added; every existing line keeps its bytes and its place')
+  // 候选摘要有界（≤5 条）：渲染面同样不把整池塞进回执。
+  const many = renderSessionResult({
+    ...value,
+    handoff: {
+      ...handoff,
+      top_k: Array.from({ length: 7 }, (_, i) => ({ ref: `e${String(i)}`, label: `row-${String(i)}`, score: 0.1 })),
+    },
+  })
+  assert.equal(many.split('\n').find((l) => l.startsWith('top-k: '))?.split(' | ').length, 5,
+    'the candidate summary shows at most 5 rows')
+  // 池构成两半独立出现：只有弃权事实时也有一行（模型不肯选是"看到了什么"的一部分）。
+  const abstainOnly = renderSessionResult({ ...value, handoff: { ...handoff, observation: undefined } })
+  assert.equal(abstainOnly.split('\n').find((l) => l.startsWith('pool: ')),
+    'pool: model abstained after 2 ask(s) on a pool of 36',
+    'the abstain half of the pool line stands on its own when the observation counts are absent')
+  // `final_signal: null` 是引擎的显式事实（本 run 没声明完成信号 → 结束态未被验证），不是缺键。
+  const undeclared = renderSessionResult({
+    ...value,
+    handoff: { ...handoff, final_signal: null, signal_source: undefined },
+  })
+  assert.equal(undeclared.split('\n').find((l) => l.startsWith('criteria: ')),
+    'criteria: no final signal declared — the end state is unverified',
+    'a declared-null end state renders as a fact line, not as a missing key')
+  // 已开交接的回显（handoff_open）与新开的交接带同一组事实。
+  const echo = renderSessionResult({ ...value, handoff: undefined, handoff_open: handoff })
+  assert.equal(echo.split('\n').find((l) => l.startsWith('goal: ')),
+    'goal: find a restaurant with rating > 4.6 in the current map area',
+    'an open-handoff echo carries the same facts as a newly opened handoff')
+  // 事实缺省 = 行不出现（没有这些事实的交接回执逐字节不变）。
+  const bare = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'unreachable',
+    handoff: { step_id: 1, stop_code: 'unreachable', summary: 'no connection' },
+  })
+  for (const label of ['goal:', 'top-k:', 'pool:', 'criteria:']) {
+    assert.equal(bare.includes(`\n${label}`), false, `no ${label} fact = no line (bare handoff receipt unchanged)`)
+  }
+})
+
+test('渲染：交接回执渲染现场事实三行（池窗口 / 已试账本 / 禁选），既有行逐字节不变', () => {
+  // 三项事实来自**已投影**的交接键：池窗口怎样、哪些目标试过几次、禁选了什么——副驾驶拿到
+  // 回执就能判断，不必再 observe。引擎已按表界有界化，桥面不裁剪，只排版。
+  const handoff = {
+    step_id: 2, stop_code: 'stuck_inert',
+    goal_digest: 'finish the walk',
+    summary: 'stuck_inert @ step 2 — dead target',
+    ledger: [
+      { desc: 'Open the detail page', tries: 2, last_outcome: 'no_change' },
+      { desc: 'Dead end', tries: 1, last_outcome: 'changed' },
+    ],
+    forbidden: ['e3', 'e7'],
+    pool_window: { cap: 64, pool_size: 31, at_cap: false },
+    final_signal: null,
+  }
+  const value = {
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'stuck_inert',
+    url: 'http://fixture.local/home', steps: 2, model_asks: 1, out_dir: '/tmp/pilot-2',
+    handoff,
+  }
+  const text = renderSessionResult(value)
+  assert.equal(text, [
+    'ok drive [s-1]: handoff',
+    'url: http://fixture.local/home',
+    'steps: 2 model_asks: 1',
+    'goal: finish the walk',
+    'pool_window: pool_size=31 cap=64 at_cap=false',
+    'ledger: "Open the detail page" tries=2 last=no_change | "Dead end" tries=1 last=changed',
+    'forbidden: e3, e7',
+    'handoff: stuck_inert @ step 2 — dead target',
+    'criteria: no final signal declared — the end state is unverified',
+    'next: continue driving with drive_command{cmd:"resume"}; act is one step, not a continuation',
+    'evidence: /tmp/pilot-2',
+  ].join('\n'), 'the site-fact lines are added; every existing line keeps its bytes and its place')
+  // 池窗口行在 `handoff:` 之前、池构成行之后：先"看到了什么"，再"为什么停"。
+  const withPool = renderSessionResult({
+    ...value,
+    handoff: { ...handoff, observation: { pool_size: 31, forbidden: 2, empty_labels: 0 }, model_abstain: { pool_size: 31, asks: 1 } },
+  })
+  const lines = withPool.split('\n')
+  assert.ok(lines.indexOf('pool: 31 candidate(s), 2 forbidden, 0 empty-label — model abstained after 1 ask(s) on a pool of 31')
+    < lines.indexOf('pool_window: pool_size=31 cap=64 at_cap=false'))
+  assert.ok(lines.indexOf('pool_window: pool_size=31 cap=64 at_cap=false') < lines.indexOf('handoff: stuck_inert @ step 2 — dead target'),
+    'the pool window line sits before handoff:')
+  // 空禁选集是事实（不是缺键）：渲染为 none；不是数组 = 无行。
+  const noneLine = renderSessionResult({ ...value, handoff: { ...handoff, forbidden: [] } })
+  assert.equal(noneLine.split('\n').find((l) => l.startsWith('forbidden: ')), 'forbidden: none',
+    'an empty forbidden set renders as an explicit none')
+  // 畸形行/半截对象不渲染（与桥投影同口径，不发明事实）。
+  const dirty = renderSessionResult({
+    ...value,
+    handoff: {
+      ...handoff,
+      ledger: [{ desc: 'incomplete' }, { desc: 'kept', tries: 1, last_outcome: 'changed' }],
+      forbidden: ['e1', 7],
+      pool_window: { cap: 64, pool_size: 2 },
+    },
+  })
+  assert.equal(dirty.split('\n').find((l) => l.startsWith('ledger: ')), 'ledger: "kept" tries=1 last=changed')
+  assert.equal(dirty.split('\n').find((l) => l.startsWith('forbidden: ')), 'forbidden: e1')
+  assert.equal(dirty.includes('\npool_window: '), false, 'a partial pool window renders no line')
+  // 键缺省 = 行不出现（没有这些事实的交接回执逐字节不变）。
+  const bare = renderSessionResult({
+    ok: true, op: 'drive', session_id: 's-1', status: 'handoff', stop_code: 'unreachable',
+    handoff: { step_id: 1, stop_code: 'unreachable', summary: 'no connection' },
+  })
+  for (const label of ['pool_window:', 'ledger:', 'forbidden:']) {
+    assert.equal(bare.includes(`\n${label}`), false, `no ${label} fact = no line (bare handoff receipt unchanged)`)
+  }
+})
+
 test('渲染：所有交接形状的 next: 行与 HEAD 逐字节相同（无分档，护栏句恒在）', () => {
   const resumeLine = 'next: continue driving with drive_command{cmd:"resume"}; act is one step, not a continuation'
   const resumeHintLine = 'next: continue driving with drive_command{cmd:"resume",hint:"<one of the resume hints above>"}; act is one step, not a continuation'
@@ -1436,6 +1588,77 @@ test('session drive：现场定位键缺键不补 / 半截对象不补 / 文本�
     const missed = bounded.resume_hint as Record<string, unknown>
     assert.equal(String(missed.hint).length, 300, 'the missed hint is bounded at the bridge cap')
     assert.equal(missed.missed, true, 'the flag stays a boolean fact, not text')
+  })
+})
+
+test('session drive：现场事实三项顶层透传（ledger/forbidden/pool_window）原样不裁剪、畸形不入投影', async () => {
+  const ledgerRows = Array.from({ length: 10 }, (_, i) => ({
+    desc: `target-${String(i)}`, tries: i + 1, last_outcome: i % 2 === 0 ? 'changed' : 'no_change',
+    pool: ['LEAK'],
+  }))
+  const forbiddenRefs = Array.from({ length: 50 }, (_, i) => `e${String(i)}`)
+  const handoff = {
+    stop_code: 'stuck_inert', step_id: 3,
+    ledger: ledgerRows,
+    forbidden: forbiddenRefs,
+    pool_window: { cap: 64, pool_size: 64, at_cap: true, evicted: 3 },
+    why_stuck: {
+      summary: 'stuck_inert @ step 3',
+      evidence: { ledger: ledgerRows, forbidden: forbiddenRefs, pool_window: { cap: 64, pool_size: 64, at_cap: true } },
+    },
+  }
+  await withHarness({
+    routes: [
+      { type: 'drive', lineIncludes: 'full lifted goal', respond: { ok: true, status: 'handoff', stop_code: 'stuck_inert', handoff } },
+      {
+        type: 'drive', lineIncludes: 'old shape goal',
+        respond: {
+          ok: true, status: 'handoff', stop_code: 'budget_exceeded',
+          handoff: { stop_code: 'budget_exceeded', step_id: 1, why_stuck: { summary: 'x' } },
+        },
+      },
+      {
+        type: 'drive', lineIncludes: 'partial lifted goal',
+        respond: {
+          ok: true, status: 'handoff', stop_code: 'needs_value',
+          handoff: {
+            stop_code: 'needs_value', step_id: 2,
+            ledger: [{ desc: 'incomplete' }, { desc: 'complete', tries: 2, last_outcome: 'no_change' }],
+            forbidden: [7, 'e1', null, 'e2'],
+            pool_window: { cap: 64, pool_size: 2 },
+            why_stuck: { summary: 'y' },
+          },
+        },
+      },
+      {
+        type: 'drive', lineIncludes: 'empty forbidden goal',
+        respond: {
+          ok: true, status: 'handoff', stop_code: 'final_signal_held',
+          handoff: { stop_code: 'final_signal_held', step_id: 1, forbidden: [], why_stuck: { summary: 'z' } },
+        },
+      },
+    ],
+  }, async (h) => {
+    const ho = (await h.call({ op: 'drive', goal: 'full lifted goal' })).handoff as Record<string, unknown>
+    assert.equal((ho.ledger as unknown[]).length, 10,
+      'the bridge carries the engine-bounded ledger as-is (no bridge-side cap)')
+    assert.deepEqual((ho.ledger as unknown[])[0], { desc: 'target-0', tries: 1, last_outcome: 'changed' },
+      'ledger rows are rebuilt from the three registered keys (extra keys do not leak)')
+    assert.deepEqual(ho.forbidden, forbiddenRefs, 'forbidden refs pass through untouched (no bridge-side cap)')
+    assert.deepEqual(ho.pool_window, { cap: 64, pool_size: 64, at_cap: true },
+      'the pool window is rebuilt from its three keys')
+    assert.equal('evidence' in ho, false, 'the bridge still drops why_stuck.evidence')
+    const plain = (await h.call({ op: 'drive', goal: 'old shape goal' })).handoff as Record<string, unknown>
+    for (const key of ['ledger', 'forbidden', 'pool_window']) {
+      assert.equal(key in plain, false, `no ${key} from the engine = no key (bridge invents nothing)`)
+    }
+    const partial = (await h.call({ op: 'drive', goal: 'partial lifted goal' })).handoff as Record<string, unknown>
+    assert.deepEqual(partial.ledger, [{ desc: 'complete', tries: 2, last_outcome: 'no_change' }],
+      'incomplete ledger rows are dropped, complete rows survive')
+    assert.deepEqual(partial.forbidden, ['e1', 'e2'], 'only string refs survive the shape check')
+    assert.equal('pool_window' in partial, false, 'a partial pool window is not padded into a shape')
+    const empty = (await h.call({ op: 'drive', goal: 'empty forbidden goal' })).handoff as Record<string, unknown>
+    assert.deepEqual(empty.forbidden, [], 'an empty forbidden set is a fact and stays an empty array')
   })
 })
 

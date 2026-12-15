@@ -457,6 +457,38 @@ function segmentEndedBy(response: Record<string, unknown>, goalProvided: boolean
   return !goalProvided
 }
 
+/**
+ * 交接的现场事实三项（账本 / 禁选 / 池窗口）的桥侧透传：引擎投影已按表界有界化，桥面
+ * **原样透传、不裁剪**（与 `evidence_refs` 同纪律：不加桥侧 cap）；只做形状校验——结构不完整的
+ * 行/对象不进投影，桥不补键。空禁选集是事实（`[]`），保留该键。
+ */
+function liftedHandoffFacts(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (Array.isArray(raw['ledger'])) {
+    const rows: Array<{ desc: string; tries: number; last_outcome: string }> = []
+    for (const e of raw['ledger'] as unknown[]) {
+      if (isObj(e) && typeof e['desc'] === 'string' && typeof e['tries'] === 'number' && typeof e['last_outcome'] === 'string') {
+        rows.push({ desc: e['desc'], tries: e['tries'], last_outcome: e['last_outcome'] })
+      }
+    }
+    if (rows.length > 0) out['ledger'] = rows
+  }
+  if (Array.isArray(raw['forbidden'])) {
+    const refs: string[] = []
+    for (const r of raw['forbidden'] as unknown[]) {
+      if (typeof r === 'string') refs.push(r)
+    }
+    out['forbidden'] = refs
+  }
+  if (isObj(raw['pool_window'])) {
+    const w = raw['pool_window']
+    if (typeof w['cap'] === 'number' && typeof w['pool_size'] === 'number' && typeof w['at_cap'] === 'boolean') {
+      out['pool_window'] = { cap: w['cap'], pool_size: w['pool_size'], at_cap: w['at_cap'] }
+    }
+  }
+  return out
+}
+
 export class SessionManager {
   private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs' | 'pendingMaxMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
@@ -2240,7 +2272,7 @@ export class SessionManager {
     }
   }
 
-  /** 交接块有界投影（step_id/stop_code/低置信分类/停因专属事实/现场定位键/被排除 frame/goal_digest/summary/url/≤3 条解锁建议/证据路径 + 结束态可见性）。 */
+  /** 交接块有界投影（step_id/stop_code/低置信分类/停因专属事实/现场定位键/现场事实三项（账本·禁选·池窗口）/被排除 frame/goal_digest/summary/url/≤3 条解锁建议/证据路径 + 结束态可见性）。 */
   private driveHandoff(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
     const out: Record<string, unknown> = {}
@@ -2325,6 +2357,12 @@ export class SessionManager {
         hint: clip(raw['resume_hint']['hint'], BRIDGE_HANDOFF_CAPS.resumeHintMaxChars),
         missed: true,
       }
+    }
+    // 现场事实三项（账本 / 禁选 / 池窗口）：引擎投影已按表界有界化，桥面原样透传、不裁剪；
+    // 形状校验在 liftedHandoffFacts（畸形行/半截对象不进投影，桥不补键）。
+    const lifted = liftedHandoffFacts(raw)
+    for (const k of ['ledger', 'forbidden', 'pool_window'] as const) {
+      if (lifted[k] !== undefined) out[k] = lifted[k]
     }
     if (typeof raw['goal_digest'] === 'string') out['goal_digest'] = clip(raw['goal_digest'], BRIDGE_HANDOFF_CAPS.goalDigestMaxChars)
     if (typeof raw['url'] === 'string') out['url'] = clip(raw['url'], BRIDGE_HANDOFF_CAPS.urlMaxChars)
