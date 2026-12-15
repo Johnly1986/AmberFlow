@@ -29,6 +29,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -1257,7 +1258,10 @@ export function apply(ctx: Context, config: Config): void {
         type: 'string', enum: ['rows', 'tree'],
         description: 'observe: rows (default) | tree',
       },
-      screenshot: { type: 'boolean', description: 'snapshot: screenshot; act: failure only; paths only' },
+      screenshot: {
+        type: 'boolean',
+        description: 'snapshot: screenshot; act: failure only; image attached inline when available (no read_image needed), else path only',
+      },
       tab_action: {
         type: 'string', enum: BRIDGE_TAB_ACTIONS,
         description: 'tab: list (no switch) | switch (the one match)',
@@ -1351,11 +1355,13 @@ export function apply(ctx: Context, config: Config): void {
     output: {
       // 结果形态按 op 不同（设计师 §2/§3）：只声明公共 ok/op/session_id 与额外的宽松键。
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [{ type: 'text', text: renderSessionResult(value as Record<string, unknown>) }],
+      render: (_args, value) => renderSessionContent(value as Record<string, unknown>),
     },
     async execute(args) {
       // 结果是按 op 不同的紧凑 JSON（schema 面宽松，见上）；这里只是把 unknown 收窄回 JsonValue。
-      return await handleSessionTool(args as SessionToolArgs, sessions) as unknown as Record<string, JsonValue>
+      const result = await handleSessionTool(args as SessionToolArgs, sessions)
+      const value = await attachSessionScreenshot(result, ctx)
+      return value as unknown as Record<string, JsonValue>
     },
   }))
 }
@@ -1444,6 +1450,148 @@ function renderHandoffFacts(h: Record<string, unknown> | undefined): string {
     lines.push(`forbidden: ${refs.length === 0 ? 'none' : refs.join(', ')}`)
   }
   return lines.length === 0 ? '' : `\n${lines.join('\n')}`
+}
+
+/**
+ * `amberflow_session` 的截图内联（attachments 服务是可选依赖：桥不 import 它的类型/实现）。
+ * 宿主挂载了 attachments 时把 `screenshot_file`（PNG）存成附件，把引用挂到机器键
+ * `screenshot_image`；无服务、读不到、非 PNG、超限或 `saveImage` 拒绝都返回原值——
+ * `screenshot_file` 路径事实保留，文本面退回 `screenshot: <path>`。
+ */
+interface SessionImageAttachmentStore {
+  saveImage(input: { data: Uint8Array; mediaType: 'image/png'; name?: string }): Promise<unknown>
+}
+
+const SESSION_IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+type SessionImageMediaType = typeof SESSION_IMAGE_MEDIA_TYPES[number]
+
+/** 与 DSH `ImageAttachmentRef` 同形的纯 JSON 字段（不含品牌类型，可进结果/日志）。 */
+interface SessionScreenshotImageRef {
+  attachmentId: string
+  mediaType: SessionImageMediaType
+  bytes: number
+  width: number
+  height: number
+  name?: string
+  originalDimensions?: { width: number; height: number }
+}
+
+/** 截图内联的字节上限：视口 PNG 远小于此；超限退回路径，不把大图塞进模型上下文。 */
+const SESSION_SCREENSHOT_MAX_BYTES = 5 * 1024 * 1024
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const
+
+function isPngBytes(data: Uint8Array): boolean {
+  if (data.byteLength < PNG_MAGIC.length) return false
+  return PNG_MAGIC.every((byte, index) => data[index] === byte)
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+}
+
+/**
+ * 校验并重建一份截图附件引用（纯函数，不信任外部 JSON）：字段齐全且媒体类型在闭集内才算
+ * 可内联；缺项/畸形 = undefined，调用方据此退回纯文本。
+ */
+function sessionImageRef(raw: unknown): SessionScreenshotImageRef | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const r = raw as Record<string, unknown>
+  const attachmentId = r['attachmentId']
+  if (typeof attachmentId !== 'string' || attachmentId === '') return undefined
+  const mediaType = r['mediaType']
+  if (typeof mediaType !== 'string' || !(SESSION_IMAGE_MEDIA_TYPES as readonly string[]).includes(mediaType)) return undefined
+  const { bytes, width, height } = r
+  if (!positiveInteger(bytes) || !positiveInteger(width) || !positiveInteger(height)) return undefined
+  const name = typeof r['name'] === 'string' && r['name'] !== '' ? r['name'] : undefined
+  const rawOriginal = r['originalDimensions']
+  const original = typeof rawOriginal === 'object' && rawOriginal !== null
+    ? rawOriginal as Record<string, unknown>
+    : undefined
+  const originalWidth = original?.['width']
+  const originalHeight = original?.['height']
+  const originalDimensions = positiveInteger(originalWidth) && positiveInteger(originalHeight)
+    ? { width: originalWidth, height: originalHeight }
+    : undefined
+  return {
+    attachmentId,
+    mediaType: mediaType as SessionImageMediaType,
+    bytes,
+    width,
+    height,
+    ...(name === undefined ? {} : { name }),
+    ...(originalDimensions === undefined ? {} : { originalDimensions }),
+  }
+}
+
+/** 从结果值的 `screenshot_image` 重建模型可见的 image block；不是合法引用 = undefined。 */
+export function sessionImageBlock(value: Record<string, unknown>): ContentBlock | undefined {
+  const ref = sessionImageRef(value['screenshot_image'])
+  if (ref === undefined) return undefined
+  // 桥不依赖 @deepseek-ai/dsh-attachment：attachmentId 在类型面是品牌串、运行时就是普通 JSON 字符串。
+  return { type: 'image', attachment: ref } as unknown as ContentBlock
+}
+
+/**
+ * 取可选 attachments 服务（Cordis `ctx.get` 不要求 inject；取不到 = 未挂载或未激活）。
+ * 窄结构校验只认 `saveImage`，避免把别的服务误当附件库。
+ */
+function sessionAttachmentStore(ctx: { get?: (name: string) => unknown }): SessionImageAttachmentStore | undefined {
+  if (typeof ctx.get !== 'function') return undefined
+  const store = ctx.get('attachments')
+  if (typeof store !== 'object' || store === null) return undefined
+  return typeof (store as { saveImage?: unknown }).saveImage === 'function'
+    ? store as SessionImageAttachmentStore
+    : undefined
+}
+
+/**
+ * 把会话结果里的 `screenshot_file`（PNG）存入 DSH 附件库，并把引用挂到新键 `screenshot_image`
+ * （机器面；文本面仍渲染路径与内联提示）。每一步失败都返回原值：无 attachments 服务、
+ * 文件不存在/非 PNG、超限、saveImage 拒绝，均不改变旧回执。
+ */
+export async function attachSessionScreenshot(
+  value: Record<string, unknown>,
+  ctx: { get?: (name: string) => unknown },
+): Promise<Record<string, unknown>> {
+  const file = value['screenshot_file']
+  if (typeof file !== 'string' || file === '') return value
+  try {
+    const store = sessionAttachmentStore(ctx)
+    if (store === undefined) return value
+    const stat = await fs.promises.stat(file)
+    if (!stat.isFile() || stat.size <= 0 || stat.size > SESSION_SCREENSHOT_MAX_BYTES) return value
+    const data = await fs.promises.readFile(file)
+    if (data.byteLength > SESSION_SCREENSHOT_MAX_BYTES || !isPngBytes(data)) return value
+    const saved = await store.saveImage({ data, mediaType: 'image/png', name: path.basename(file) })
+    const ref = sessionImageRef(saved)
+    return ref === undefined ? value : { ...value, screenshot_image: ref }
+  } catch {
+    return value
+  }
+}
+
+/**
+ * 截图的模型可见行：路径事实始终保留；只有同一回执真的携带合法内联图时才加内联提示。
+ * 未内联（无服务/失败/旧回执）输出与原有 `screenshot: <path>` 逐字节一致。
+ */
+function renderScreenshotLine(value: Record<string, unknown>): string {
+  if (typeof value['screenshot_file'] !== 'string') return ''
+  const inline = sessionImageRef(value['screenshot_image']) === undefined
+    ? ''
+    : ' (attached inline — no read_image needed)'
+  return `\nscreenshot: ${value['screenshot_file']}${inline}`
+}
+
+/**
+ * `amberflow_session` 的模型可见 content：原有文本回执 + 可选内联截图 image block。
+ * `render` 只调这一个纯函数；图片块与文本提示共用同一份引用校验，不会出现"文本说已内联
+ * 但没有图"或相反的半截事实。
+ */
+export function renderSessionContent(value: Record<string, unknown>): ContentBlock[] {
+  const text: ContentBlock = { type: 'text', text: renderSessionResult(value) }
+  const image = sessionImageBlock(value)
+  return image === undefined ? [text] : [text, image]
 }
 
 /** One context-cheap textual line (or block) for one `amberflow_session` result. */
@@ -1574,6 +1722,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       + wideLine
       + rememberedLine
       + terminalNext
+      + renderScreenshotLine(value)
       + renderSessionEvidence(value)
       + driveBlock
   }
@@ -1767,7 +1916,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       return `${tag}: ${String(value.url ?? '')}`
         + `\nsnapshot: ${String(value.snapshot_file ?? '')}`
         + `\npool: ${String(value.pool_file ?? '')}`
-        + (value.screenshot_file === undefined ? '' : `\nscreenshot: ${String(value.screenshot_file)}`)
+        + renderScreenshotLine(value)
     case 'drive':
     case 'drive_command':
     case 'drive_status':

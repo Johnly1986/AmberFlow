@@ -20,7 +20,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { SessionManager, handleSessionTool } from '../src/session.ts'
-import { renderSessionResult } from '../src/index.ts'
+import {
+  attachSessionScreenshot, renderSessionContent, renderSessionResult, sessionImageBlock,
+} from '../src/index.ts'
 import {
   BRIDGE_EVIDENCE_EXPLORE_FIELDS,
   BRIDGE_EVIDENCE_EXPLORE_OPTIONAL,
@@ -108,6 +110,12 @@ const wideScanResponse = (rows: Array<Record<string, unknown>>): Record<string, 
   url: 'http://fixture.local/page',
   wide_scan: { window: 128, pool_size: 45, candidates: rows },
 })
+
+/** 最小合法 PNG（1x1）：只为过截图签名/字节检查，不经过真实附件服务解码。 */
+const PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+  'base64',
+)
 
 test('wide_scan：hint 行优先 + ≤40 行裁剪 + clip + pool_size 如实', async () => {
   const rows: Array<Record<string, unknown>> = [{ ref: 'e0', tag: 'button', label: 'x'.repeat(60) }]
@@ -241,6 +249,194 @@ test('snapshot window：引擎不带键 = 桥结果缺键（形状不变）', as
     assert.ok(!('window' in without), 'no engine key = no bridge key')
     assert.equal((without['counts'] as Record<string, unknown>)['pool'], 3)
   })
+})
+
+/* ---- 4.2 `snapshot{screenshot:true}` 内联截图：文本提示 + image block ---- */
+
+test('snapshot 内联截图：screenshot_image → 文本内联提示 + 第二个 image block', () => {
+  const shot = {
+    attachmentId: 'sha256:abc123', mediaType: 'image/png', bytes: 1234, width: 800, height: 600,
+  }
+  const value: Record<string, unknown> = {
+    ok: true, op: 'snapshot', session_id: 's-1', url: 'http://fixture.local/page',
+    snapshot_file: 'snapshot-2.json', pool_file: 'pool-2.json',
+    screenshot_file: '/tmp/evidence/snapshot-2.png', screenshot_image: shot,
+  }
+  const content = renderSessionContent(value)
+  assert.equal(content.length, 2, 'text block + image block')
+  const text = (content[0] as { type: 'text'; text: string }).text
+  assert.ok(text.includes('screenshot: /tmp/evidence/snapshot-2.png (attached inline — no read_image needed)'))
+  assert.equal(text.includes('screenshot_image'), false, 'the machine key is not rendered as text')
+  assert.deepEqual(content[1], { type: 'image', attachment: shot })
+  assert.deepEqual(sessionImageBlock(value), content[1])
+  // name/originalDimensions 与 DSH imageRefFromValue 同形保留（附件库归一化降采样时会带后者）。
+  const rich = { ...shot, name: 'snapshot-2.png', originalDimensions: { width: 1600, height: 1200 } }
+  assert.deepEqual(sessionImageBlock({ ...value, screenshot_image: rich }), { type: 'image', attachment: rich })
+})
+
+test('snapshot 内联截图：无/坏 screenshot_image = 旧文本（无内联提示、无 image block）', () => {
+  const value: Record<string, unknown> = {
+    ok: true, op: 'snapshot', session_id: 's-1', url: 'http://fixture.local/page',
+    snapshot_file: 'snapshot-2.json', pool_file: 'pool-2.json',
+    screenshot_file: '/tmp/evidence/snapshot-2.png',
+  }
+  const content = renderSessionContent(value)
+  assert.equal(content.length, 1, 'no ref = text only')
+  const text = (content[0] as { type: 'text'; text: string }).text
+  assert.equal(
+    text,
+    'ok snapshot [s-1]: http://fixture.local/page\nsnapshot: snapshot-2.json\npool: pool-2.json'
+      + '\nscreenshot: /tmp/evidence/snapshot-2.png',
+    'the legacy screenshot line stays byte-for-byte when no image rides along',
+  )
+  assert.equal(text.includes('attached inline'), false)
+  assert.equal(sessionImageBlock(value), undefined)
+  // 畸形引用/非法媒体类型/缺字段/零尺寸都不能伪装成可内联图片。
+  for (const bad of [
+    null,
+    {},
+    { attachmentId: 'x', mediaType: 'image/svg+xml', bytes: 1, width: 1, height: 1 },
+    { attachmentId: 'x', mediaType: 'image/png', bytes: 0, width: 1, height: 1 },
+    { attachmentId: 'x', mediaType: 'image/png', bytes: 1, width: 1 },
+  ]) {
+    const malformed = { ...value, screenshot_image: bad }
+    assert.equal(sessionImageBlock(malformed), undefined, `malformed ref must not inline: ${JSON.stringify(bad)}`)
+    assert.equal(renderSessionContent(malformed).length, 1)
+  }
+  // 普通 snapshot（无 screenshot 参数）不出现 screenshot 行。
+  const plain = renderSessionContent({ ...value, screenshot_file: undefined })
+  assert.equal(plain.length, 1)
+  assert.equal((plain[0] as { type: 'text'; text: string }).text.includes('screenshot:'), false)
+})
+
+test('act 失败截图：路径进文本；有 ref 时同一行加内联提示并带 image block', () => {
+  const failure: Record<string, unknown> = {
+    ok: false, op: 'act', session_id: 's-1', code: 'target_not_found', reason: 'no match',
+    screenshot_file: '/tmp/evidence/act-1-failure.png',
+  }
+  const plain = renderSessionContent(failure)
+  assert.equal(plain.length, 1)
+  const plainText = (plain[0] as { type: 'text'; text: string }).text
+  assert.ok(plainText.includes('\nscreenshot: /tmp/evidence/act-1-failure.png'), 'failure path fact is visible')
+  assert.equal(plainText.includes('attached inline'), false)
+  const inlined = renderSessionContent({
+    ...failure,
+    screenshot_image: { attachmentId: 'sha256:act', mediaType: 'image/png', bytes: 10, width: 2, height: 2 },
+  })
+  assert.equal(inlined.length, 2)
+  assert.ok((inlined[0] as { type: 'text'; text: string }).text.includes(
+    'screenshot: /tmp/evidence/act-1-failure.png (attached inline — no read_image needed)',
+  ))
+})
+
+test('attachSessionScreenshot：读 PNG 存附件并返回 ref（不改写旧值）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-inline-'))
+  try {
+    const file = path.join(dir, 'snapshot-7.png')
+    fs.writeFileSync(file, PNG_1X1)
+    const saved: Array<Record<string, unknown>> = []
+    const store = {
+      async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
+        saved.push({ bytes: input.data.byteLength, mediaType: input.mediaType, name: input.name })
+        return {
+          attachmentId: 'sha256:inline-7', mediaType: 'image/png',
+          bytes: input.data.byteLength, width: 1, height: 1, name: input.name,
+        }
+      },
+    }
+    const ctx = { get: (name: string) => (name === 'attachments' ? store : undefined) }
+    const value: Record<string, unknown> = {
+      ok: true, op: 'snapshot', session_id: 's-1', url: 'http://fixture.local/page',
+      snapshot_file: 'snapshot-7.json', pool_file: 'pool-7.json', screenshot_file: file,
+    }
+    const out = await attachSessionScreenshot(value, ctx)
+    assert.deepEqual(saved, [{ bytes: PNG_1X1.byteLength, mediaType: 'image/png', name: 'snapshot-7.png' }])
+    assert.deepEqual(out['screenshot_image'], {
+      attachmentId: 'sha256:inline-7', mediaType: 'image/png',
+      bytes: PNG_1X1.byteLength, width: 1, height: 1, name: 'snapshot-7.png',
+    })
+    assert.equal(out['screenshot_file'], file, 'the path fact stays')
+    assert.equal('screenshot_image' in value, false, 'the old value object is not mutated')
+    const content = renderSessionContent(out)
+    assert.equal(content.length, 2, 'text hint and image block come from the same ref')
+    assert.ok((content[0] as { type: 'text'; text: string }).text.includes('(attached inline — no read_image needed)'))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('attachSessionScreenshot：无服务/文件缺失/非 PNG/超限/存档拒绝都退回旧值（不抛）', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-inline-fallback-'))
+  try {
+    const png = path.join(dir, 'ok.png')
+    fs.writeFileSync(png, PNG_1X1)
+    const notPng = path.join(dir, 'not.png')
+    fs.writeFileSync(notPng, Buffer.from('not a png'))
+    const huge = path.join(dir, 'huge.png')
+    const fd = fs.openSync(huge, 'w')
+    fs.ftruncateSync(fd, 5 * 1024 * 1024 + 1)
+    fs.closeSync(fd)
+    const value: Record<string, unknown> = {
+      ok: true, op: 'snapshot', session_id: 's-1', url: 'http://fixture.local/page',
+      snapshot_file: 'snapshot-1.json', pool_file: 'pool-1.json', screenshot_file: png,
+    }
+    let saves = 0
+    const okStore = {
+      async saveImage() {
+        saves += 1
+        return { attachmentId: 'sha256:x', mediaType: 'image/png', bytes: PNG_1X1.byteLength, width: 1, height: 1 }
+      },
+    }
+    const noService = await attachSessionScreenshot(value, { get: () => undefined })
+    assert.equal(noService, value, 'no service = the exact old value')
+    assert.equal('screenshot_image' in noService, false, 'no key is invented')
+    const wrongService = await attachSessionScreenshot(value, {
+      get: (name: string) => (name === 'attachments' ? {} : undefined),
+    })
+    assert.equal(wrongService, value, 'a service without saveImage is not used')
+    const missing = await attachSessionScreenshot({ ...value, screenshot_file: path.join(dir, 'nope.png') }, { get: () => okStore })
+    assert.equal('screenshot_image' in missing, false)
+    const nonPng = await attachSessionScreenshot({ ...value, screenshot_file: notPng }, { get: () => okStore })
+    assert.equal('screenshot_image' in nonPng, false)
+    const oversized = await attachSessionScreenshot({ ...value, screenshot_file: huge }, { get: () => okStore })
+    assert.equal('screenshot_image' in oversized, false)
+    assert.equal(saves, 0, 'none of the rejected files reached saveImage')
+    const failingStore = { saveImage: async () => { throw new Error('IMAGE_TOO_LARGE') } }
+    const failed = await attachSessionScreenshot(value, { get: () => failingStore })
+    assert.equal(failed, value, 'a save rejection leaves the old value intact')
+    assert.equal('screenshot_image' in failed, false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('snapshot screenshot：无 attachments 时 handleSessionTool 保留 screenshot_file 旧形状', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-snapshot-shot-'))
+  try {
+    const png = path.join(dir, 'snapshot-1.png')
+    fs.writeFileSync(png, PNG_1X1)
+    await withHarness({
+      routes: [{
+        type: 'snapshot',
+        respond: {
+          ok: true, url: 'http://fixture.local/page', title: 'Fixture',
+          snapshot_file: 'snapshot-1.json', pool_file: 'pool-1.json',
+          screenshot_file: png, counts: { pool: 4 },
+        },
+      }],
+    }, async (h) => {
+      const r = await h.call({ op: 'snapshot', screenshot: true })
+      assert.equal(r['screenshot_file'], png, 'the path fact survives')
+      assert.equal('screenshot_image' in r, false, 'handleSessionTool stays attachment-free; execute enriches')
+      const content = renderSessionContent(r)
+      assert.equal(content.length, 1, 'no inline image without the ref')
+      const text = (content[0] as { type: 'text'; text: string }).text
+      assert.ok(text.endsWith(`\nscreenshot: ${png}`), 'the legacy text line is unchanged')
+      assert.equal(text.includes('attached inline'), false)
+    })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('open/goto：基础往返 + engineFailure 投影', async () => {
