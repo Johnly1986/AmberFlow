@@ -45,6 +45,8 @@ interface Scenario {
   progress?: { everyMs?: number; lines?: Array<Record<string, unknown>> }
   /** 管理器选项覆盖（watchdogMs/reaperMs/idleMs/pendingMaxMs 才能测）。 */
   manager?: { watchdogMs?: number; reaperMs?: number; idleMs?: number; pendingMaxMs?: number }
+  /** 部署层有头（`Config.headful=true`）：验证 headless 提示不落到有头会话。 */
+  bridgeHeadful?: boolean
 }
 
 interface Harness {
@@ -70,7 +72,7 @@ async function withHarness(scenario: Scenario, body: (h: Harness) => Promise<voi
     repoPath: dir, nodeBin: process.execPath, timeoutMs: 60_000, allowDangerous: false,
     toolPrefix: 'amberflow', envMode: 'inherit', forwardEnv: [],
     decisionModel: { endpoint: '', apiKey: '', model: '' },
-    headful: false, appsEnv: {},
+    headful: scenario.bridgeHeadful === true, appsEnv: {},
   } as unknown as BridgeOptions
   const manager = new SessionManager({
     bridge,
@@ -892,6 +894,46 @@ test('open{goal}：委托驾驶把引擎带死时 open 不报成功（会话不�
     const list = await h.call({ op: 'list' })
     const rows = Array.isArray(list.sessions) ? list.sessions as Array<Record<string, unknown>> : []
     assert.equal(rows.some((s) => s['session_id'] === h.sid), false, 'a dead session must not stay registered')
+  })
+})
+
+test('headless open 的 advisory 追加受限页出口；有头（参数/部署）不追加；open{goal} 仍无 advisory', async () => {
+  const driveDone = {
+    ok: true, status: 'done', steps: 2, url: 'http://fixture.local/dash', out_dir: '/tmp/af-ev',
+    started: { attached: true, url: 'http://fixture.local/page', out_dir: '/tmp/af-ev' },
+  }
+  // 无头（默认）：DRIVE_NEXT 原样在前，后追加一句受限页出口。
+  await withHarness({}, async (h) => {
+    const text = String(h.open.advisory)
+    assert.ok(text.startsWith('next:'), 'the open advisory still starts with next:')
+    assert.ok(text.includes('product default'), 'DRIVE_NEXT is preserved')
+    assert.ok(text.includes('`op:"explore"` first'), 'DRIVE_NEXT explore line is preserved')
+    assert.ok(text.includes('read') && text.includes('extract'), 'DRIVE_NEXT data lines are preserved')
+    assert.ok(text.includes('open{headful:true}'), 'the hint names the copyable headful reopen call')
+    assert.ok(text.includes('limited view') && text.includes('login wall'), 'the hint names the limited-page symptoms')
+    assert.ok(text.includes('headful is fixed at spawn') && text.includes('cannot be switched on a live session'),
+      'the hint says headful is spawn-time fixed and cannot be switched mid-session')
+    assert.ok(renderSessionResult(h.open).includes(text), 'the text face renders the hint')
+  })
+  // 参数有头：提示不追加，DRIVE_NEXT 仍在。
+  await withHarness({ openArgs: { headful: true } }, async (h) => {
+    const text = String(h.open.advisory)
+    assert.ok(text.includes('product default'), 'DRIVE_NEXT still rides a headed open')
+    assert.equal(text.includes('open{headful:true}'), false, 'open{headful:true} carries no headless hint')
+  })
+  // 部署层有头（Config.headful=true）：同样不追加。
+  await withHarness({ bridgeHeadful: true }, async (h) => {
+    const text = String(h.open.advisory)
+    assert.ok(text.includes('product default'), 'DRIVE_NEXT still rides a deployment-headed open')
+    assert.equal(text.includes('open{headful:true}'), false, 'Config.headful=true carries no headless hint')
+  })
+  // open{goal}：原形状不变——无 advisory（提示只在无 goal 的 open 上）。
+  await withHarness({
+    openArgs: { goal: 'reach the dashboard' },
+    routes: [{ type: 'drive', respond: driveDone }],
+  }, async (h) => {
+    assert.equal(h.open.ok, true, 'the session still opens')
+    assert.equal('advisory' in h.open, false, 'open{goal} carries no advisory')
   })
 })
 

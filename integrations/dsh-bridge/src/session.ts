@@ -432,6 +432,15 @@ const DRIVE_NEXT = 'next: `op:"drive"` with a one-line goal is the product defau
   + '`observe`/`act` after a handoff or when the decision source is down; `read`/`extract` anytime.'
 
 /**
+ * 无头会话的受限页出口：只追加在 `open`（无 goal）的入场 advisory 后。headful 是 spawn 期参数，
+ * 活会话不能中途切——出口只能是关掉旧会话再用 `open{headful:true}` 重开；已是有头（`headful:true`
+ * 或部署 `Config.headful`）时不追加。`open{goal}` 走 drive 子块、本身不挂 advisory。
+ */
+const HEADLESS_LIMITED_NEXT = 'Page limited under headless (limited view / login wall)? '
+  + 'Reopen with `open{headful:true}` for a headed window — headful is fixed at spawn and cannot be '
+  + 'switched on a live session (close the old session first if the session limit is reached).'
+
+/**
  * 段级提醒（上一段已结束）：与 `DRIVE_NEXT` 是两个不同的事实（入场 vs 出段），二者互斥——
  * 首个 drive 之后 `DRIVE_NEXT` 消失，段终态之后本行出现在后续手工 op 上。段终态之后模型会
  * 自然继续 `observe`/`act`，但引擎只把「带新 goal 的 drive」算下一段，`act` 只走一步、不接
@@ -918,7 +927,7 @@ export class SessionManager {
         }
         return { ...opened, drive }
       }
-      return { ...opened, advisory: DRIVE_NEXT }
+      return { ...opened, advisory: headed ? DRIVE_NEXT : `${DRIVE_NEXT} ${HEADLESS_LIMITED_NEXT}` }
     } catch (error) {
       await this.discard(state)
       if (error instanceof SessionToolError) throw error

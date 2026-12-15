@@ -1156,7 +1156,7 @@ export function apply(ctx: Context, config: Config): void {
       },
       headful: {
         type: 'boolean',
-        description: 'open: headed window — for sites that hide content from headless (login walls, limited views); auto-Xvfb without DISPLAY.',
+        description: 'open: headed window — for sites that hide content from headless (login walls, limited views); auto-Xvfb without DISPLAY. Fixed at spawn: cannot be switched on a live session; close and reopen with headful:true to switch.',
       },
       window: {
         type: 'string', enum: BRIDGE_WINDOW_MODES,
