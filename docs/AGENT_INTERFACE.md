@@ -818,6 +818,11 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - **`act_op:"set_range"`**：范围/滑杆控件走引擎的 fill→keyboard→pointer 策略（与 `ctx.setRange`
   同一原语）；越界请求被拒为 `code:"value_out_of_range"` 且**零交互**，绝不钳制到边界。`value` 给
   `{value: <number>}` 或 `{percent: 0..100}` 二选一（`percent` 是区间比例，恒在值域内）。
+  **目标落空（`target_not_found`）会带诊断**：`reason` 含 `判别:` 行（池构成/近似候选）+ 同一份
+  6 形状闭集文本 + 滑块专句——`input[type=range]` 可用（`type→input_type`）；多个同 tag 滑块按池行
+  序号写 `row-index:N`（如 `input[type=range] row-index:2`，`row_index` 只编在同 tag+label 重复组的
+  成员上）；`max`/`value`/`aria-valuetext` 不在池字段模型里、永不命中（想按值/范围定位时先
+  `observe` 拿候选再按 `type` + `row-index:N` 点名）。它不再只说「匹配不到」。
 - **`target`**：hint 是六形状闭集（属性名只认 `test`→data-test / `type` / `aria-label` 等池字段，
   见 §3.2 与 `docs/APP_SCRIPT_AUTHORING.md` 的语法闭集条），**不是任意 CSS**——容器/后代选择器
   （如 `#outer input`）能解析但永不命中（`target_not_found`）。这类闭集表达不了的写法（后代、
@@ -832,7 +837,10 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - **`what`（read）**：`text` = innerText、`value` = inputValue、`count` = 匹配数、`attr` = 属性值
   （配 `attr` 参数给属性名；`what:"attr"` 缺 `attr` = `config_error`）。
 - **`screenshot`**：`snapshot` 写一张视口截图；`act` 只在动作失败时写
-  `<evidence_dir>/act-<n>-failure.png`；两者都只回路径。
+  `<evidence_dir>/act-<n>-failure.png`。桥通道下，宿主挂载了附件服务且图片可读时，截图**随回执
+  内联为 image block**（文本行 `screenshot: <path> (attached inline — no read_image needed)`），
+  不需要再调一次 `read_image`；宿主无附件服务 / 读不到 / 非 PNG / 超限时退回旧行为（只回路径、
+  逐字节不变）。路径事实始终保留（可再 `read_image` / 作产物）。
 - **`timeout_ms`**：只有 `wait_for` 接受（poll window = 调用方要求等信号多久）；其余 op 一直等到有
   结果或真引擎故障——调用方自带的传输期限会变成隐藏预算，所以其它 op 传入即 `config_error`。
 - **`final_signal`（drive）**：信号必须**动作之后**才成立；开跑前已成立的信号会让这一轮 0 步结束、

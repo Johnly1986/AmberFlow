@@ -1845,3 +1845,109 @@ P0 落地后同一任务重跑 **2 次**，任一条命中即停：
 3. 最大的可压成本仍是 **首次 headful 前的 headless detour**（A/B4 93 步、A/B5 128 步，前 ~1/3 轮次）与
    **大量观察操作**（M1 中位 114，act 94/126、snapshot 17/49、read_image 16/42）。这两项不由判据/文案决定。
 4. 重跑方法学（隔离约束 + 审计）已验证可用；后续任何 A/B 应沿用。
+
+---
+
+## 22. 方差源修复与 `resume{goal}` 受控验证（A/B4 vs A/B5 之后）
+
+> 输入：§21 两次干净重跑。A/B4 = 242 轮 / M1 83 / 36.28M；A/B5 = 336 轮 / M1 145 / 52.82M；均 CLEAN。
+
+### 22.1 方差归因（实测）
+
+| 阶段 | A/B4 | A/B5 |
+|---|---|---|
+| 应用菜单 → Maps → Restaurants | ~13 步 | ~15 步 |
+| 筛选项（headless） | 15–36（21） | 19–86（67） |
+| 受限页排查（headless） | 36–92（56） | 89–127（38） |
+| 首次 headful | 93 | 128 |
+| headful 阶段（重做筛选 + 5 家评论） | 93–242（149） | 128–336（208） |
+| 其中评论采集 | 137–242（105） | 166–336（170） |
+
+1. **M1 差的 94% 是 `snapshot`+`read_image`**：A/B4 33（17+16）vs A/B5 91（49+42）；成对 16 vs 42。
+   按步增量 token：read_image 0.9k / 0.8k，snapshot 0.7k / 0.6k，act 1.1k / 0.7k——**单图不比文本贵**；
+   成本是轮数（每轮重读 ~10–15 万上下文）。截图是 agent 的核对习惯（它已有 `5 stars` 文本 24 次），
+   减少轮数最快的产品杠杆是 **snapshot 直接内联图片（省掉 read_image 一轮）**。
+2. **滑块寻址**：A/B5 12 次 `set_range` 前 9 次失败：`input[max="11"]`、`input[value="11"]`、
+   `input[aria-valuetext="SGD 100.00+"]`、`input~100.00+` 等。根因三层：
+   - `MATCHABLE_POOL_ATTRS` 只有 `test/type/aria-label/href/name/id/role/near`（`grammar-prompt.ts`）；
+     `max`/`value`/`aria-valuetext` 不是池字段，attrEq 永不命中；
+   - `executor-actions.setRange` 调 `_resolveOne(mw, page, target, "slider")` **不传 `wantDiagnostics`**，
+     所以落空只有 `matched nothing in a pool of N`（没有 `判别:` 行/候选）；
+   - `session-act-range.doActSetRange` 把 `r.reason` 原样返回，**不追加** `HINT_CLOSED_SET_TEXT`
+     （会话 act 的闭集尾巴在 `actFailureEvidence`，set_range 不走那里），也从不提 `row-index:N`。
+
+### 22.2 决策（本批实施）
+
+#### A. 滑块寻址（改 set_range 目标失败面；不扩池字段模型）
+1. `setRange` 落空带诊断：`_resolveOne(..., "slider", undefined, true)` → reason 带 `判别:` 行；
+   仅失败路径多一次只读 DOM 探测（`probeHintInDom`），成功面逐字节不变。
+2. `doActSetRange` 对 `target_not_found` 追加：`HINT_CLOSED_SET_TEXT`（单一出处）+ 滑块专句——
+   `input[type=range]` 可匹配（`type→input_type`）；同 tag 多滑块按池序 `row-index:N`
+   （如 `input[type=range] row-index:2`）；`max`/`value`/`aria-valuetext` 不在池字段模型、永不命中。
+   其它停因（`value_out_of_range`/`slider_not_settable`）逐字节不变。
+3. `target_ambiguous` 建议文本补 `row-index:N`（`ambiguityStopReason`）；同步断言。
+- **不做**：把 `max/value/aria-valuetext` 加入 Elem 池字段（牵动 pool-js 四处行构造、Elem、
+  `modelProjectionOf`、`MATCHABLE_POOL_ATTRS`/`ATTR_MATCH_MODEL_TEXT`、docs、golden/lane）——
+  留作下一批；诊断已把「9 次盲试」收敛到「1 次明确指路」，先验证收益。
+
+#### B. 观察面成本（`snapshot` 内联截图）
+- `amberflow_session` 的 `snapshot{screenshot:true}` 结果带 `screenshot_file`。桥 `execute` 读该 PNG →
+  DSH `attachments.saveImage({data, mediaType, name})` → 返回值带 `screenshot_image`（ref 字段）→
+  `render` 返回 `[{type:'text',...},{type:'image',attachment:ref}]`（与 `read_image` 同机制）。
+- 无 attachments 服务 / 读文件失败 / 存附件失败 → 退回旧行为（文本只给路径），不报错。
+- 文本面仍留 `screenshot: <path>`，并在内联成功时加一句"image attached inline — no read_image needed"；
+  `snapshot`/`screenshot` 参数描述同步（注意 `op` 描述 800 预算；`amberflow_session` 工具描述预算由 prompt-hit 看）。
+- 预期省轮数：AB4 ~16 轮、AB5 ~42 轮（截图成对时一轮替代两轮；若 agent 因此更愿意截图，省得更多但轮数口径另看）。
+- **不做**：默认截图（仍 `screenshot:true` 显式）；不改 `read_image`。
+- 风险：`attachments.saveImage` 路由门控/持久化未在桥测试里跑过——dev 需用 live 会话验证截图真被模型看到。
+
+#### C. 受控验证场景：`resume{goal}` 通道（目标在池里但题面模糊）
+- 新非门禁 lane：`tools/verify-refine-goal.ts` → `npm run verify:refine-goal`；fixture 可复用
+  `fixtures/engine/pilot/`（或新增 `refine-goal.html`）。
+- 决策桩按**题面事实**投票（OpenAI Decisions）：读 `body.input` 的 `Goal:` 行；含糊题面 → 明确弃权
+  `choice:"none"`（0.98）；`Goal:` 含细化短语（如 `zenfrob`）→ 投目标 ref。**不按请求序号预设**。
+- 流程：`drive`（含糊题面）→ 交接（`model_abstain` + 新双分支文案）→ `drive_command{cmd:"resume",goal:"<细化>"}`
+  → 引擎以新题面再问（桩在 `input` 里看到新 `Goal:`）→ 选目标执行 → done/信号。
+- 断言：
+  1. 首次弃权 `low_confidence_kind:"model-unsure"`、`abstain_reason:"no-valid-target"`、`model_abstain` 在；
+     摘要「先看池里有没有目标元素」+ `unblock` 首条含「在 → 题面不可达，resume{goal}」；
+  2. `resume{goal}` 回执 `goal_digest` = 细化题面；下一次决策 `input` 的 `Goal:` 行 = 细化题面（桩记录）；
+  3. **步史/账本保留**：第二次决策 `input` 含 `已执行:` 段（与 `redirect{goal}` 对照：`redirectReset` 后不含）；
+  4. 细化后桩投票 → 动作执行 → 到达/信号；不出现重试风暴；
+  5. 对照（目标不在池里）：含糊题面 + 目标词在池中无候选 → `unblock` 走「不在 → 换入口」分支，不推 `resume{goal}`。
+- 诚实边界：证明通道生效（题面真的被改写、历史真的保留、模型确实据此改选）；不证明真实任务里
+  「题面不可达」是常见瓶颈。
+
+### 22.3 实施结果（本批已落地）
+
+| 线 | 文件 | 内容 |
+|---|---|---|
+| A 滑块 | `src/engine/executor-actions.ts` | `setRange` 的 `_resolveOne(..., "slider", undefined, true)` 开诊断；落空拒 `stale_ref` 判据补 `diagnostics !== undefined` |
+| A 滑块 | `src/app/session-act-range.ts` | `target_not_found` 时 `reason` 追加 `HINT_CLOSED_SET_TEXT` + `SLIDER_HINT_GUIDE`（`input[type=range]`；`row-index:N`；`max/value/aria-valuetext` 不可寻址）；其它停因不变 |
+| A 滑块 | `src/engine/executor.ts` | `ambiguityStopReason` 建议补 `row-index:N for repeated same-tag+label items` |
+| A 滑块 | `tools/verify-session-range.ts` | 加 `input[max="11"]` 落空（带诊断/闭集/滑块指路）与 `input[type=range] row-index:2` 落地两条真场景 |
+| B 观察 | `integrations/dsh-bridge/src/index.ts` | `snapshot{screenshot:true}`（及 act 失败截图）在宿主挂 attachments 时内联 image block：`attachSessionScreenshot`→`saveImage`→`screenshot_image`；`renderSessionContent` 返回 `[text, image]`；无服务/读失败/非 PNG/>5MB 退回旧行为；`screenshot` 参数描述同步 |
+| B 观察 | `integrations/dsh-bridge/test/passthrough.test.ts` | 6 个新测例（image block 重建、畸形 ref 退回、act 失败文本、attach 成功/无服务/缺文件/非 PNG/超限/拒绝/旧形状） |
+| C 场景 | `tools/verify-refine-goal.ts` + `fixtures/engine/pilot/refine-goal*.html` + `package.json` | 新非门禁 lane `verify:refine-goal`：三臂（`resume{goal}` 细化 / `redirect{goal}` 清史对照 / 目标不在池里对照），决策桩按 `input` 的 `Goal:` 行事实投票 |
+| 文档 | `docs/AGENT_INTERFACE.md` | `set_range` 落空诊断与滑块指路；`screenshot` 内联与回退 |
+
+**实跑（lead 复跑）**：`tsc` 0；`verify:pilot` 78/78；`verify:session-drive` 27；`verify:session-range`
+九条路径；`verify:refine-goal` 两跑全过；`verify:runtime:offline` 8 场景；`bridge:test` 82/82；
+`prompt-hit` 十三组（bridge_desc 13319 字符、>800: 0）；`maintain:check` OK；`session-contract:check` 一致。
+
+**live 抽查**：`amberflow_session snapshot{screenshot:true}` 回执内联 1280×720 image block
+（文本 `screenshot: … (attached inline — no read_image needed)`，无需 `read_image`）；
+`act set_range target input[max="11"]` 落空回执含 `判别:` + 闭集 + 滑块专句。
+
+**受控场景证据**（`verify:refine-goal` 决策桩记录）：首问 `Goal: finish the task | 当前页… | 已执行: 1.Finish[no_change]`
+→ 桩 `choice=none`；`resume{goal:"tap the confirm-order button (zenfrob)"}` 回执 `goal_digest` 同值，
+次问 `Goal: tap the confirm-order button (zenfrob) | … | 已执行: 1.Finish[no_change]` → 桩改投
+`确认订单` → 点击到完成页、预声明信号成立；`redirect{goal}` 对照次问**无** `已执行:`；目标不在池里
+对照仍给双分支、`unblock_actions` 仅 `finish`、`resume{goal}` 未被自动触发。
+
+**遗留风险**：
+1. 内联图片未做模型路由门控——纯文本路由下 DSH 会投影为占位文本，而回执仍写 attached inline（当前路由支持 image，实测到达）。
+2. `set_range` 落空 `reason` 变长（~700+ 字符）；`target_not_found` 的 `probeHintInDom` 在 2 次尝试循环里会跑两遍（间隔 300ms）。
+3. `row-index:N` 只对同 tag+label 重复组成员可命中：两个滑块 label 不同时宜用 `type`+`row-index` 或 `aria-label`（夹具 `range.html` 的双柄即重复组）；
+   `max/value/aria-valuetext` 仍不可寻址（扩池字段模型留作下一批）。
+4. 内联截图的真实省轮收益需在 A/B 里量（A/B 任务族另论）；受控场景只证明通道生效，不证明真实任务里「题面不可达」是常见瓶颈。
