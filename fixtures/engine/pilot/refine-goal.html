@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>pilot acceptance: refine goal</title>
+</head>
+<body>
+  <main>
+    <h1>Order review</h1>
+    <!-- 含糊题面 "finish the task" 会先被规则档命中到这条死按钮（点击无变化）：
+         它让首轮在模型弃权前留下一条已执行步史，供 resume{goal} 保留历史 / redirect{goal} 清历史对照。
+         刻意只用 label 与题面词面碰撞，不加 data-test、不写目标词，避免干扰后续细化题面的选点。 -->
+    <button id="finish" type="button">Finish</button>
+    <!-- 目标候选：一直在池里（可点），但含糊题面不点名它；细化题面含 zenfrob 时，决策桩按题面事实投它。
+         点击导航到完成页，是「动作真的执行」的证据。不要加数据属性/英文 label，否则细化题面会先被规则档命中。 -->
+    <button id="confirm-order" type="button" onclick="window.location.href='refine-goal-done.html'">确认订单</button>
+    <!-- 第二个可点候选：池里不止一个候选（model-unsure 档成立），且与两臂题面词都无关。 -->
+    <a id="back-cart" href="home.html">返回购物车</a>
+  </main>
+</body>
+</html>
