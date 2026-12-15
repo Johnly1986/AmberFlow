@@ -1181,3 +1181,350 @@ app 是"重复执行"的终局；把二者混为一谈才是真正的方向错�
 - 16.4 的 token 下界（0.44–0.59M）**在 app-first 下才可达**；agent 轮数下界（14–17 轮）在本任务族
   没有被 drive 路径实现——A/B2 是 232 轮。
 - 16.5 的 kill criteria 已按 17.4 执行：**该任务族停止投入 drive 优化**。
+
+---
+
+## 18. 题面可达性：弃权即细化请求
+
+> 状态：**评审 + 实施方案**（不实施）。输入：第 4 轮 / A/B1 / A/B2 实测、引擎源码、桥面投影与渲染、
+> `docs/DECISION_ENGINE_TREE_DESIGN.md` 与 `docs/DECISION_ENGINE_ROADMAP.md` 的既有设计。
+> 红线：完成只认信号；不新增停因（13 值）/ `abstain_reason` 值（4 值）/ handoff 顶层键；不动 caps 表；
+> 不降 `conf_floor`（弃权在 `passesFloor` 之前短路）。
+
+### 18.0 结论摘要
+
+1. **这个方向不是新想法，是引擎里已经被写好、但被弃权分支抢占掉的意图**。`pilot-evidence.ts` 的
+   `LOW_CONFIDENCE_DIRECTION` 三档里，`model-unsure` 档的处置方向原文就是「**这才该调题面或换问法**」；
+   另两档（`observation-empty` / `observation-all-forbidden`）明写「不要调题面」。但停因摘要的方向句
+   是一条**优先级链**：`arrivalDirection` → `routeDirection` → `modal-blocking` → `observeWait` →
+   **`abstainDirection`** → `LOW_CONFIDENCE_DIRECTION[kind]`。模型弃权时 `abstainDirection` 恒非空，
+   于是 `model-unsure` 那句**在它唯一适用的场景里被抢占**——实际落到 Agent 上下文的是「先核对是否已
+   达成，再查池召回」，`pilot-unblock` 的弃权分支还追加一句「缺的是达成确认或入口召回，**不是把目标
+   换个说法**」。**引擎同时持有两个相反的答案，弃权分支赢。**
+2. **题面已经带决策历史，弃权时丢的不是历史而是出口**。驾驶问句由 `drivingGoalText` 单源拼装：
+   `goal | 当前页 | 期望页 | 已执行: 1.{target}[changed/no_change/failed] ×N`（步史 ≤`DECISION_HISTORY_STEPS`
+   折叠）。`redirectReset()` 清 `history` / `ledger` / 调 `noteRedirect()`，正是"细化题面后清掉本轮决策
+   历史"；而 `opts.goal` **全仓只有一处**会被改（`pilot-commands` 的 `redirect{goal}`），且紧接着就是
+   `redirectReset()`——**细化题面今天没有调用形状**。
+3. **交接不是缺观察，是观察没进文本面**。桥 `driveHandoff` 投影 **32 个键**，文本面只渲染 **5 个**
+   （`summary` / `what_would_unblock` / `unblock_actions` / `abstain_reason` / `resume_actions`）；
+   账本（已试 N 次 · outcome，≤8 条）、禁选集合、池窗口在 `why_stuck.evidence` 里，**桥面整体丢弃**。
+   副驾驶要分析只能去读证据文件（`pool.json` ~20KB / `observe.json` ~37KB / `dom.html` ~490KB）——
+   按 §16.1，每多一轮 agent 调用 ≈ +104k token。
+
+### 18.1 复核：四条主张逐条回源码
+
+| 主张 | 复核结果 |
+|---|---|
+| `redirectReset()` 清决策历史 | **成立**。清 `history` / `forbidden` / `ledger`，调 `askAdapter.noteRedirect()`（leg 自增 + 账本实例重建），并清 `opts.finalSignal` / `expectArrival` |
+| handoff 已有 `top_k[].observation` | **不成立（需更正）**。`PilotHandoffTopPick` 只有 `ref` / `label` / `score`；`observation?: ObservationFacts` 是**交接顶层**字段，且只有三个数：`pool_size` / `forbidden` / `empty_labels`。`model_abstain` 也只有 `pool_size` / `asks` |
+| 桥面文本只渲染一小部分 | **成立且更严重**：投影 32 键、渲染 5 键；`why_stuck.evidence` 整块不投影（契约注释自述「桥面整体丢弃 evidence」，停因专属事实是靠"同时展开进交接块顶层"才活到桥面的） |
+| `arrival-suspected` 怎么解释 | 生产者唯一是 `selectTool` 里 `this.expectArrival !== null && expectArrivalHit(...)`（声明式、零模型、抽池后任何选点之前）；语料 0 次触发是因为**从未被喂过** |
+
+**新核出的三条（既有文档没有）**：
+
+1. **`resume{goal}` 今天会被静默丢弃**。`driveCommandLine` 无条件透传 `goal`，`driveCommandProblem`
+   已校验它非空，但 `pilot-commands` 的 `resume` 分支只读 `value` / `target` / `skip` / `hint`——
+   **从不读 `goal`**。任何"用 `resume{goal}` 细化题面"的说法在今天都是空操作。
+2. **跨轮决策记忆在 `ledger`，不在 `forbidden`**。`extractPoolForDrive` 每轮 `this.forbidden.clear()`
+   后从 `poolForDriveOf({ledger})` 重建禁选；`PilotLedger` 按 `esig` 键记账（ref 重编号不失效），
+   同时喂三处：`notesFor`（模型看到的「已试 N 次 · outcome」）、禁选平移、`guardStop`
+   （`PILOT_REPEAT_LIMIT = 3` → `stuck_inert`）。**保留历史 = 保留 `history` + `ledger` + 不调
+   `noteRedirect()`；`forbidden` 无需特殊处理。**
+3. **树里已经给"重述题面"留了位置**。`pilot-tree.ts` 的 `select --abstain--> handoff` 边上写着
+   「abstain 的落点就是"重述题面"将来的挂载位：把这条边改指一个新状态即可，不必动 walker」；
+   `docs/DECISION_ENGINE_TREE_DESIGN.md` §3 的应用树写明 `below-floor → [rephrase?] → 重述 → 回注入面
+   ｜穷尽 → [handoff]`，并在"树形态解锁"里把 `rephrase` 列为可放置单元（Roadmap F3a，L 级，依赖 F2b 数据）。
+
+### 18.2 重新定义弃权：四个 `abstain_reason` 在新语义下
+
+**一句话**：弃权 = 引擎在说「**按这个题面我无法决策**」，正确响应是**细化题面**（补背景 / 补值 /
+补前置条件），不是接管任务。四个值在新语义下**够用**，但必须与随附事实一起读——单看值会把两类
+不同处境混在一起。
+
+| 值 | 生产条件（`abstainReasonOf`） | 新语义 | 细化题面能修吗 |
+|---|---|---|---|
+| `needs-human-value` | `stop === "needs_value"` | **题面缺值**：值只来自声明/观察，引擎按红线不猜 | **能，且是最纯粹的一类**——把值写进题面或 `slots` |
+| `no-valid-target` + `model_abstain` | `low_confidence` 且模型看过候选后弃权 | **题面不可达**（或目标已达成）——两者必须靠观察事实分辨 | **能**：补背景/前置条件；已达成则 `finish` 验信号 |
+| `no-valid-target` + `pool_size === 0` | `low_confidence` 且池空（无 `model_abstain`） | **不是题面问题**：抽取/渲染没给候选 | **不能**——先查抽取/等渲染（`observation-empty` 档已明写「不要调题面」） |
+| `arrival-suspected` | 声明式 `expect_arrival` 命中 | **题面可能已达成**：到站 ≠ 完成 | 不需要细化题面——声明 `final_signal` 后 `finish`（完成只认信号） |
+
+**`no-valid-target` 的二分必须靠随附事实**（都在交接里、都不在文本面）：`model_abstain` 是否存在、
+`observation.pool_size` / `forbidden` / `empty_labels`、`top_k`（模型给了分的候选）、`low_confidence_kind`
+（`observation-empty` / `observation-all-forbidden` / `model-unsure`）、`url` / `from_url`。
+
+**实测支持**（两轮都是真数据，不是推断）：
+
+- run2 / run3 的弃权是**目标已达成**（页面已在 `/maps`、已在 `/maps/search/Restaurants`、筛选面板已开）——
+  "先核对是否已达成"是对的；
+- A/B2 的 3 次 step-0 弃权是**题面不可达**：点 Restaurants chip（chip 要先缩放地图才进池 → 题面缺前置条件）、
+  搜索框输入 Singapore（`needs_value` → 题面缺值）、展开评论 More（64 候选、弃权 0.66 → 需看池才能判断）。
+  **3 次里 2 次细化题面可修，1 次需要池事实。**
+
+**不变的部分**：`blocking-precondition`（遮挡）不是弃权——`abstainReasonOf` 在 `hasPrecondition` 时
+返回 `null`，方向句是「先关闭遮罩或换入口，不要调题面」。新语义不动它。
+
+### 18.3 题面契约：背景与目标怎么进题面
+
+**现状**：题面 = `drivingGoalText(goal, history, url, expectUrl)`，即 `goal | 当前页 | 期望页 | 已执行: …`。
+背景只有三样：当前页、期望页、步史。此外 `pilot-ask-adapter` 的 ports 已提供三条背景通道：
+`rowFacts`（L1 候选事实，声明式）、`siteFacts`（L4 站点知识，按 hosts 匹配）、`stepNotes`（上一步动作）。
+
+**结论：本轮不需要新增请求字段。** 背景与目标都由调用方写进 `goal` 自由文本（引擎无法替调用方判断
+"这个页面上什么算背景"），引擎侧要补的是**让题面可见**——`goal_digest` 已投影但**不在文本面**，副驾驶
+看不到自己上一轮问的是什么，也就无从判断"题面哪里不可达"。
+
+**若将来要结构化背景**（不在本轮）：`drive.background` 字段的代价是五处同步
+（`driveStartProblem` + `session-runtime-contract` + `src/support/session-contract.ts` + 生成物 + 桥参数与描述），
+且 `drivingGoalText` 是 run/pilot **两面同源**的题面单源，改它会同时动 run 面——**触发条件**是
+实测出现"调用方写了背景但引擎仍 step-0 弃权、且背景在题面里可辨识"的样本，本轮没有这样的证据。
+
+### 18.4 细化题面 ≠ 换语境
+
+**调用形状（推荐）**：`drive_command{cmd:"resume", goal:"<细化后的题面>"}`
+
+理由（逐条可核）：
+
+- `goal` **已在** `driveCommandLine` 白名单与 `driveCommandProblem` 校验里——**零枚举、零生成物、零 caps**；
+- `resume` 要求有未决交接（model 模式），而弃权交接正是那个请求——**语义天然对齐**；
+- 与既有 `resume{hint}`（点名一步、唯一命中即确定性、零模型）成对：**`hint` = 更尖的目标，`goal` = 更可达的题面**；
+- `redirect{goal}` 保持"换语境"语义不变（清历史/账本/leg），**两种意图不再共用一个调用**。
+
+**必须改的实现**：`pilot-commands` 的 `resume` 分支读 `args.goal` → 写 `target.opts.goal`，
+**不调 `redirectReset()`**（这是与 redirect 的唯一实质差别），并回执标出"题面已细化、决策历史保留"。
+`pilot-runtime` 的 `drivingGoal()` 每轮从 `this.opts.goal` 现取，细化后的题面下一轮即生效。
+
+**保留决策历史的具体后果与防护**（不是"保留就好"）：
+
+| 保留项 | 保留后的行为 | 防护（已存在，不新增） |
+|---|---|---|
+| `history`（≤6 步折叠） | 题面 `已执行:` 段继续显示做过什么、结果如何 | 折叠同名同结果步（`foldSteps`），不重复占题面预算 |
+| `ledger`（esig 键记账） | 模型在题面看到每个候选「已试 N 次 · outcome」；禁选平移继续生效 | **`guardStop` 在 `PILOT_REPEAT_LIMIT = 3` 停 `stuck_inert`**（13 值闭集内）——重试风暴的硬界 |
+| leg 作用域（不调 `noteRedirect()`） | 决策账本实例不重建，跨轮记账连续 | 账本实例按 lifetime 绑定，leg 不变则不重置 |
+| `forbidden` | 每轮从 ledger 重建，**无跨轮副作用** | 不需要特殊处理 |
+
+**已知代价（必须写进回执/文档，不许靠清账本绕过）**：细化后的正确目标若恰好已被试满 3 次，
+`guardStop` 会停 `stuck_inert`。这是**诚实结果**——回执带账本证据，逃生口是 `redirect`（真换语境）
+或换目标。**不许**为了 refine 去清 `ledger` 的 tries 计数：那正是重试风暴的入口。
+
+**`cbec7ef` 与本方向的关系**：`redirect` 作废 `final_signal` / `expect_arrival` 是**完成判据**语义
+（"什么证明做完了"），与**决策历史**（"我试过什么"）是两条正交的线，**可以也必须分开**：
+
+- `redirect`（换语境）= 换目标 → 判据作废 + 历史清空（现状，保留）；
+- `refine`（`resume{goal}`）= 同一目标补背景 → **判据保留**（目标意图没变、页面没变）+ **历史保留**。
+
+`refine` 保留判据的残余风险：调用方借 refine 把目标收窄成子目标，而旧 `final_signal` 描述的是整体
+目标 → 可能提前判完成。**缓解**：回执必须回显**当前生效的完成判据**（`final_signal` /
+`expect_arrival`），让副驾驶看得见；真要换判据就用 `redirect` 或起新段。
+
+### 18.5 决策树：弃权路由
+
+**本轮不动树**。理由：`TREE_STATE_KINDS` 是 5 值闭集且注明「新增 kind = 改引擎（须过架构评审）」；
+`validateTree` 要求**每个已声明结果都有出边**（`handoff` kind 零结果，故不需要边），新增
+`rephrase` 单元要么加 kind（引擎改动）、要么借用 `handoff` kind 返回 `{suspend}`（语义借用）。
+Roadmap 把 F3a（步级 done + 阶梯第 5 档重述题面）定为 **L 级、依赖 F2b 数据**。
+
+**树侧的可选路径（P1，需架构评审）**：`StateOutcome` 已有 `{suspend}`，`walkTree` 返回
+`{kind:"suspend", reason}`，`pilot-runtime` 把 `await-consult` 映射成 `PILOT_AWAIT_CONSULT`、其余映射成
+`PILOT_AWAIT_PICK`，`session-driver` 把后者映射成 `status:"await_pick"`——**"题面不可达，请细化"
+可以是一个挂起而不是停因**，因此**不需要新停因**。`select --abstain-->` 这条边改指新状态即可，
+walker 不动（`pilot-tree.ts` 注释已如此预告）。
+
+**P0 用交接内容表达同一语义**（不动树）：弃权交接的文本面直接说"题面不可达：请用
+`resume{goal}` 细化题面（保留决策历史）；若目标其实已达成，声明信号后 `finish`"。
+
+### 18.6 交接携带本轮观察：最小事实集
+
+**目标**：副驾驶拿到交接后**不需要再 observe / 读证据文件**就能开始分析。
+
+**缺口分两层**：
+
+- **渲染缺口（零契约、零 caps）**：已投影未渲染的键里，与"判断题面可达性"直接相关的是
+  `goal_digest`（题面回显）、`top_k`（≤5：ref/label/score）、`observation`（pool_size/forbidden/empty_labels）、
+  `model_abstain`（pool_size/asks）、`low_confidence_kind`、`precondition_named`、`needs_value`、
+  `from_url`、`stop_reason`、`blocked_before_action`、`wall`、`frames_excluded`、`evidence_refs`、
+  `weak_picks`、`policy_refused`、`nav_error`、`off_envelope`、`expect_url`、`final_signal` / `signal_source`。
+- **投影缺口（需动 caps 表，本轮不做）**：`why_stuck.evidence` 里的 `ledger`（≤8：desc/tries/last_outcome）、
+  `forbidden`（≤40）、`pool_window`（cap/pool_size/at_cap）、`observe_wait`、`inert_run`。
+  `BRIDGE_HANDOFF_CAPS` 在**生成物**里，新增带界的投影键 = 动 caps 表 + 重生成 → **须显式批准**。
+  引擎侧已有先例（停因专属事实"既进 `why_stuck.evidence` 也展开进交接块顶层"），账本可照此上提。
+
+**P0 最小事实集（全部来自已投影键）**，按"副驾驶要回答的三个问题"组织：
+
+| 副驾驶要判断 | 需要的已投影事实 |
+|---|---|
+| 题面问的是什么 | `goal_digest` + `url` / `from_url` / `expect_url` |
+| 模型看到了什么、为什么不肯选 | `top_k`（≤5：label + score）+ `model_abstain`（pool_size/asks）+ `observation`（pool_size/forbidden/empty_labels）+ `low_confidence_kind` |
+| 目标在不在池里 / 是不是遮挡 / 是不是缺值 | `precondition_named` + `needs_value` + `frames_excluded` + `wall` + `stop_reason` |
+| 完成判据现在是什么 | `final_signal` / `signal_source` / `expect_url` |
+
+渲染位置建议：题面回显与候选摘要放在 `handoff:` 之前（先"问了什么、看到了什么"，再"为什么停"）；
+其余按现有行序追加。**不新增 handoff 顶层键、不动 caps 表**——全部是既有键的文本化。
+
+### 18.7 与已推送三个 commit 的冲突处置
+
+| commit | 判定 | 处置 |
+|---|---|---|
+| `cbec7ef` fix(engine)：redirect 作废段级 `final_signal` / `expect_arrival` | **保留，不改** | 它清的是完成判据（防假完成），与决策历史正交。`refine` 走 `resume{goal}`，**不经过** `redirectReset()`，因此天然不受影响 |
+| `a826d7e` feat(explore)：`next` 建议以段为单位、drive 首选 | **保留，补一句** | 它把建议单位从元素改成段，方向一致；但段级建议目前只说"这一段用 `drive{goal}` 一次走完"，**未覆盖"题面不可达时该细化题面"**。P0-2 改弃权方向句时一并覆盖 |
+| `fdf9e60` feat(bridge)：`done` 段账 + 段终态段级提醒 | **保留，不改** | `done`（段终态）与弃权交接（未决）是两条不同出口；段级提醒挂在段终态之后，语义正确。P0-1 的渲染增量与它同文件同函数，注意不破坏"无交接回执逐字节不变"的既有纪律 |
+
+**三者都不需要回滚**。本方向是在它们之上补"弃权交接的语义与事实"，不是改它们的结论。
+
+### 18.8 实施方案
+
+#### 做（按此顺序）
+
+| # | 做什么 | 落点 | 契约代价 |
+|---|---|---|---|
+| **P0-1** | 交接文本面渲染已投影事实（18.6 最小事实集）：题面回显 + 候选摘要 + 池构成 + 判据现状 | 桥 `renderSessionResult`（`integrations/dsh-bridge/src/index.ts`）+ `passthrough.test.ts` | 零（不新增键、不动 caps、不动生成物） |
+| **P0-2** | 弃权方向句改为"题面不可达 → 细化题面"：把 `abstainDirectionOf` 与 `pilot-unblock` 弃权分支里「不是把目标换个说法」改成按事实分流（已达成 → `finish` 验信号；未达成 → `resume{goal}` 细化题面），并让 `model-unsure` 档既有的「这才该调题面或换问法」不再被抢占 | `src/app/pilot-evidence.ts`（`abstainDirectionOf` / 优先级链）、`src/app/pilot-unblock.ts`（`baseUnblockHints` 弃权分支） | 零（只改文本，不改停因/弃权值/键集） |
+| **P0-3** | `resume{goal}` = 细化题面：读 `goal` 写 `opts.goal`、**不调 `redirectReset()`**、回执标出"题面已细化、决策历史保留" | `src/app/pilot-commands.ts`（`resume` 分支）+ 桥回执 + `docs/AGENT_INTERFACE.md` | 零（`goal` 已在白名单与校验里；不新增指令枚举） |
+| **P0-4** | 账本进交接（可选，需批准）：`ledger` / `forbidden` / `pool_window` 从 `why_stuck.evidence` 上提到交接顶层 + 桥投影 + caps 条目 | `src/app/pilot-handoff.ts`（沿用 `PilotHandoffStopFacts` 先例）+ `src/support/session-contract.ts` + 生成物 + 桥 | **动 caps 表**（须显式批准） |
+| **P1-5** | 决策树 abstain 路由：`select --abstain--> rephrase`（挂起而非停因） | `src/app/pilot-tree.ts` + 引擎 `TREE_STATE_KINDS`（若新增 kind） | **改引擎**，须过架构评审（Roadmap F3a，L 级） |
+
+#### 不做
+
+| 不做 | 理由 |
+|---|---|
+| 新增停因 / 新增 `abstain_reason` 值 | 红线；四个值 + 随附事实已够（18.2） |
+| 新增 handoff 顶层键（除 P0-4 显式批准外） | 红线；P0-1 只做既有键的文本化 |
+| 让模型判定完成 / 引擎自动重述题面 | 红线（完成只认信号）；自动重述会把"卡住停驶交接"变成隐式推进 |
+| 降 `conf_floor` | 弃权在 `passesFloor` 之前短路，改闸门不改变弃权 |
+| 用词面表判"题面是否可达" | 过拟合 + 误伤；可达性由事实（池构成/候选/账本）判断 |
+| 让 `refine` 清 `ledger` 的 tries 以避开 `stuck_inert` | 重试风暴入口；`guardStop` 是硬界 |
+| 改 `drivingGoalText`（run/pilot 两面同源题面单源） | 会同时动 run 面；本轮无证据支持 |
+
+#### 契约同步清单
+
+| 改动 | 会红的 lane / 生成物 |
+|---|---|
+| P0-1 | `npm run bridge:test`（回执断言 + "无交接逐字节不变"纪律）；`verify:session-drive` 的 explore/handoff 断言（若钉了文案） |
+| P0-2 | `verify:pilot`（停因摘要/解锁文案断言）、`verify:app-stop-context`（若钉了弃权方向句） |
+| P0-3 | `verify:pilot`（`resume` 分支行为）、`verify:session-drive`（`drive_command` 场景）、`npm run bridge:test` |
+| P0-4 | `src/support/session-contract.ts` + `session-contract.generated.ts` + `bridge:drift` + `bridge:test` |
+| P1-5 | `verify:pilot`（树结构）、引擎 `validateTree` 相关 lane |
+
+#### 验收（同一 Maps 任务、零提示、与 A/B2 同口径）
+
+| 指标 | 基线（A/B2） | P0 目标 |
+|---|---|---|
+| 弃权交接后 1 次调用内出现 `resume{goal}` 的比例 | **0 / 3** | ≥ 1/3 |
+| M1 决策支撑观察轮数 | 78 | ≤ 40（P0-1 直接砍掉"交接后重新 observe"） |
+| agent 轮数 | 232 | ≤ 150 |
+| 细化后重试风暴（同一 esig 试满 `guardStop` 的次数） | 0 | 仍为 0（>1 即失败） |
+| 交接后读证据文件的轮数（bash 扒池） | 有（未计数） | 0 |
+
+#### 回滚
+
+P0-1 / P0-2 / P0-3 各自独立：P0-1 是渲染增量（还原函数即可）；P0-2 是两句文本 + 一条优先级链分支；
+P0-3 是 `resume` 分支的一个 `if`。三者不共享状态，可逐条回滚。P0-4 需连生成物一起还原。
+
+#### Kill criteria
+
+P0 落地后同一任务重跑 **2 次**，任一条命中即停：
+
+1. **弃权交接后 `resume{goal}` 比例 < 1/3** → 题面细化这条路不通（副驾驶宁可手驾），停止在该方向投入；
+2. **M1 未降到 ≤ 40** → 说明"交接自足"没成立（副驾驶仍在替引擎看页面），回到 §17 的 app-first 结论；
+3. **细化后出现重试风暴**（同一 esig 试满 `guardStop` ≥ 1 次）→ 保留历史的代价不可控，改为
+   "细化时清 `history` 但保留 `ledger`"的折中再测一轮，仍风暴则停。
+
+### 18.9 反证
+
+1. **如果细化题面后引擎仍然 step-0 弃权**，说明不可达不在题面而在**池召回**：目标根本不在决策池里
+   （A/B2 的 Restaurants chip 就是这种——题面写"先放大地图直到分类 chip 出现"能修，但那是**改变页面
+   状态**的指令，引擎的动作面未必做得了）。判别式：细化后 `observation.pool_size` 不变且 `top_k`
+   里没有目标相关候选 → 池召回缺口，题面层到顶。
+2. **如果保留历史导致重试风暴**，早期信号是 `ledger` 的 tries 在细化后继续增长到 `guardStop`、
+   或 `inert_run` 上升；这两个事实都在 `why_stuck.evidence` 里——**所以 P0-4（账本进交接）不是可选项，
+   而是 P0-3 的可观测性前提**：没有账本，kill criteria 第 3 条测不了。
+3. **如果副驾驶根本不读文本**（宿主把结构化 `value` 也注入上下文），P0-1 的收益归零——但 P0-2 / P0-3
+   仍在。
+4. **如果"已达成"与"题面不可达"在事实层仍分不开**（`top_k` 只有 label/score，没有 role/tag/hint，
+   副驾驶看不出"这个候选是不是我要的那个"），则细化会退化成"再试一次"——此时 P0-4 的账本 + 候选
+   hints 上提是必要条件，而不是可选。
+5. **如果任务本身是读多写少**（本任务 5 家评论 = 数据读取为主），题面细化的收益上限本来就低——
+   §17 的 app-first 结论不受本方向推翻。
+
+### 18.10 实测与既有结论不符
+
+| # | 既有说法 | 实测 | 影响 |
+|---|---|---|---|
+| 1 | handoff 的 `top_k[]` 每条带 `observation` | **不成立**：`PilotHandoffTopPick` 只有 `ref` / `label` / `score`；`observation` 是交接顶层字段且只有 `pool_size` / `forbidden` / `empty_labels` 三个数 | "交接已带观察"被高估；候选摘要里没有 role/tag/hint，副驾驶无法判断"这个候选是不是目标" |
+| 2 | 桥面文本只渲染"一小部分"已投影键 | **成立且更严重**：投影 32 键、渲染 5 键；`why_stuck.evidence`（账本/禁选/池窗口）**整块不投影** | 18.6 拆成"渲染缺口（零契约）"与"投影缺口（动 caps）"两层 |
+| 3 | 弃权时引擎建议"先核对是否已达成，再查池召回" | **是其中一条分支的文本，不是引擎的判据**：`LOW_CONFIDENCE_DIRECTION.model-unsure` 原文是「这才该调题面或换问法」，但被 `abstainDirection` 在优先级链上抢占 | 本方向 = 恢复被抢占的既有设计意图，不是新造语义 |
+| 4 | 细化题面可以用 `resume{goal}` | **今天会被静默丢弃**：`driveCommandLine` 透传 `goal`，`resume` 分支从不读它 | P0-3 必须改实现，否则文档承诺是空操作 |
+| 5 | 保留决策历史要处理 `forbidden` | **不必**：`extractPoolForDrive` 每轮清空并从 `ledger` 重建；跨轮记忆在 `ledger`（esig 键）+ `history`（题面） | 保留项从三项收敛为两项，防护靠既有 `guardStop` |
+| 6 | `redirectReset()` 清历史与本方向冲突 | **部分冲突**：它同时清"完成判据"与"决策历史"，两者正交；`refine` 不走 `redirectReset()` 即天然分离 | `cbec7ef` 保留不改 |
+
+---
+
+## 19. 实施计划：让「细化题面」真的可达（两刀）
+
+> 依据 §18。本章是**可开工**的落地清单：上游/下游现状已复核到符号级，两刀的写面互不重叠。
+
+### 19.0 两刀与判据
+
+| 刀 | 做什么 | 现状（已核） |
+|---|---|---|
+| **刀一** | `drive_command{cmd:"resume", goal}` 真的生效 | 通道**物理通、语义不可见、功能死**：桥参数面有 `goal`（描述只提 `open`/`drive`/`explore`，未提 `drive_command`）；`driveCommandProblem` 只验非空即放行；`driveCommandLine` 透传；**`resume` 分支只读 `value`/`target`/`skip`/`hint`，从不读 `goal`** → 静默丢弃，无错误无效果 |
+| **刀二** | 弃权方向句按事实分流（已达成 → `finish`；题面不可达 → 细化题面） | `abstainDirectionOf` 是**常量句**「先核对是否已达成，再查池召回」，只要 `modelAbstained` 就非空；优先级链把 `LOW_CONFIDENCE_DIRECTION["model-unsure"]`（「这才该调题面或换问法」）挡在后面 → **那句话在它唯一适用的场景里取不到**；`pilot-unblock` 弃权分支还追加「不是把目标换个说法」 |
+
+**判据（两刀共用）**：`HandoffContext` 里可取 `arrivalSuspected` / `finalSignal` / `observation`（`pool_size` / `forbidden` / `empty_labels`）/ `modelAbstain`（`pool_size` / `asks`）/ `stepCount` / `ledger` / `history`。
+
+- **已达成**：`arrivalSuspected === true`，或已声明的 `finalSignal` 成立 → 出口是 `finish{signal}`（既有分支，优先级链里已在最前）。
+- **题面不可达**：`low_confidence_kind === "model-unsure"`（池里有可用候选、模型弃权）且无到站证据 → 出口是 `resume{goal}` 细化题面。**这正是 `LOW_CONFIDENCE_DIRECTION["model-unsure"]` 原文描述的条件**，只是被抢占。
+- **池召回**：`observation-empty` / `observation-all-forbidden` → 既有文本已对（查抽取/查排除原因），**不改**。
+
+### 19.1 刀一：`resume{goal}` 生效
+
+- **落点**：`src/app/pilot-commands.ts` 的 `resume` 分支——读 `args["goal"]`，非空则写 `target.opts.goal`（与 `redirect` 分支同一写法），**不调 `redirectReset()`**：细化题面不是换语境，`history` / `ledger` / `forbidden` 全部保留。
+- **保留历史的防护**（不是"保留就好"）：跨轮记忆在 `ledger`（esig 键，ref 重编号不失效）与 `history`（题面 `已执行:` 段）；`forbidden` 每轮从 `ledger` 重建；重试风暴的硬界是既有 `guardStop`（`PILOT_REPEAT_LIMIT` → `stuck_inert`，13 值闭集内）。
+- **不做**：不为 refine 清 `tries`；细化后的正确目标若已试满上限而停 `stuck_inert`，那是诚实结果，逃生口是 `redirect`。
+- **参数面**：桥 `goal` 的描述补 `drive_command resume` 一档（细化题面）——**描述面改动，不新增参数**。
+- **红线**：`cbec7ef`（`redirect` 作废段级 `final_signal` / `expect_arrival`）**保留不改**——它清的是"什么证明做完了"，与"我试过什么"正交；refine 不走 `redirectReset()` 即天然分离。
+
+### 19.2 刀二：弃权方向按事实分流
+
+- **落点**：`src/app/pilot-evidence.ts`（`abstainDirectionOf` + 方向句优先级链）、`src/app/pilot-unblock.ts`（`baseUnblockHints` 弃权分支）。
+- **改法**：`modelAbstained` 且**无到站证据**且 `low_confidence_kind === "model-unsure"` 时，不再用常量句抢占——落到 `LOW_CONFIDENCE_DIRECTION["model-unsure"]`（「这才该调题面或换问法」）；`pilot-unblock` 同判据下把「不是把目标换个说法」改成「题面不可达 → `resume{goal}` 细化题面（补背景/补目标）；若目标其实已达成 → 声明信号后 `finish`」。
+- **不改**：停因码、`abstain_reason` 四值闭集、handoff 顶层键、caps 表；到站 / 路由 / 遮挡 / 观察等待四个更高优先级分支逐字不动。
+
+### 19.3 与钉住测试的冲突（**这是设计反转，必须显式记录**）
+
+现有弃权方向句**不是疏漏，是有意设计且有断言钉住**：`verify-pilot` 断言「模型明确说都不行时**不得**再写'给分低于闸门/该调题面'（目标可能已达成）」，并断言弃权摘要含「先核对是否已达成」；`pilot-unblock` 的「不是把目标换个说法」同源。
+
+本刀**反转**这条设计决定，理由（实测）：A/B2 的三次 step-0 弃权**池里都有可用候选**（30 / 36 / 64）且**无到站证据**——它们是题面不可达，不是已达成；而引擎三次都让调用方「先核对是否已达成」，调用方只能自己推断出"目标不在池里 / 我得给值"，最终结论是 "The drive engine seems weak."。
+
+**反转后的安全网**：到站证据（`arrivalSuspected` / 已成立的 `finalSignal`）仍在优先级链最前，已达成时不会被引向细化；「疑似达成」在无证据时不再**默认**成立，而是要求调用方**声明**信号来确认——与"完成只认信号"同向。
+
+断言处置：按新语义更新，逐条说明新断言不弱于旧断言；**不允许**为了让旧断言通过而保留常量句。
+
+### 19.4 契约同步清单
+
+| 改动 | 会红的 lane / 生成物 |
+|---|---|
+| 刀一（`resume` 读 `goal`） | `verify:session-drive`（resume 语义场景）；`bridge:test`（桥 `goal` 描述若进断言） |
+| 刀二（方向句分流） | `verify:pilot`（弃权摘要 / unblock 断言）；`prompt-hit` 若消费这些文本 |
+| 两刀都不动 | `schema-gen` 生成物、caps 表、停因/弃权闭集、handoff 键集 |
+
+### 19.5 验收与 kill
+
+**基线 A/B2**（232 轮 / M1 78 / drive 4 次里 3 次 step-0 弃权 / 24.68M）：
+
+| 指标 | 基线 | 目标 |
+|---|---|---|
+| 弃权交接后 `resume{goal}` 比例 | 0 / 3 | **≥ 1/3** |
+| M1 决策支撑观察轮数 | 78 | ≤ 40 |
+| agent 轮数 | 232 | ≤ 150 |
+| 重试风暴（同一 esig 试满 `guardStop`） | 0 | **仍须 0** |
+
+**Kill**（重跑 2 次，任一命中即停）：① `resume{goal}` 比例 < 1/3；② M1 未降到 ≤ 40（回到 §17 的 app-first 结论）；③ 细化后出现重试风暴。
+
+**可观测性前提**：kill 第 ③ 条要靠账本才测得了，而账本今天不在交接文本面（引擎 `projectHandoff` 已投影 `why_stuck.evidence`，**桥 `driveHandoff` 只保留 `summary`、把 `evidence` 丢了**）。渲染这一层是零引擎契约的桥面改动，与两刀同批或紧随。
+
+### 19.6 回滚
+
+- 刀一：还原 `resume` 分支一处读取 + 桥描述一句。
+- 刀二：还原 `abstainDirectionOf` 与优先级链、`pilot-unblock` 弃权分支。
+- 两条互不共享状态，可分别回滚。
