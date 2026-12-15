@@ -1528,3 +1528,265 @@ P0 落地后同一任务重跑 **2 次**，任一条命中即停：
 - 刀一：还原 `resume` 分支一处读取 + 桥描述一句。
 - 刀二：还原 `abstainDirectionOf` 与优先级链、`pilot-unblock` 弃权分支。
 - 两条互不共享状态，可分别回滚。
+
+---
+
+## 20. A/B3 复盘：判据修复与 limited view 修复
+
+> 状态：**复核 + 设计稿**（不实施）。依据：A/B3 transcript（`1f7463f5…`，299 轮）、运行证据
+> `$AMBERFLOW_HOME/pilot/mxo4alb5-737284/`、会话动作 `$AMBERFLOW_HOME/session/{s-rAivhhiTe2,s-ihLUgd3oN4,s-hzQwGJH3IL}/`、源码复核。
+> 同一 Maps 任务零提示对照：A/B1（263 轮，含 2 个 turn）、A/B2（232 轮）、A/B3（299 轮）；中性提示对照 run3（182 轮）。
+
+### 20.0 结论摘要
+
+1. **判据（核心）**：`low_confidence_kind === "model-unsure"` 同时装了两种处境——(a) 目标在池里、但题面说不清；
+   (b) 目标根本不在池里（受限视图/未加载/要滚动或缩放才进池/在别页）。引擎没有可靠判据能自动分辨：(a) 与 (b)
+   的差别是「候选语义上是不是目标」，不是计数或词面能判的。推荐 **A：不自动分类**——`unblock` 给可核对的
+   双分支（看 top-k/池：目标在池里 → `resume{goal}` 细化题面；不在池里 → 换入口/换页面/换会话，headless 受限视图
+   可 `open{headful:true}` 重开；已达成 → 声明信号后 `finish`），摘要方向改为「先看池里有没有目标元素」，
+   把判断交给看得到页面与 top-k 的副驾驶。**不新增字段 / 不新增闭集值 / 不新增停因**。
+2. **limited view**：三轮 A/B 都撞上 headless 下 Google Maps 的受限视图（无 Reviews 标签/评论数），分别到
+   A/B1 第 132 步、A/B2 第 97 步、A/B3 第 121/123 步才开 headful。A/B3 前 122 步（40.8% 轮次）在 headless 与排查上，
+   最终数据全部来自 123–299 的 headful 重做（177 步 / 81.0% token）。推荐**产品侧**把 headful 出口放到三个可见点：
+   ① 弃权 `unblock` 的「不在池里」分支（含于判据修复）；② **headless 下 `open`（无 goal）回执的 `advisory`** 加一行通用
+   提示；③ 强化 `headful` 参数描述（`op` 描述已 798/800 贴边，不往里加）。**部署侧可选** `Config.headful=true` 彻底
+   消除受限视图（无 repo 改动；改变 A/B 条件）；本机 `AMBERFLOW_BROWSER_CHANNEL=chrome` 不可用（无系统 Chrome）。
+   **不做**通用「页面受限」检测（无通用 DOM 语义；账号墙检测是 URL-only）。
+3. **重跑方法学**：A/B3 在 steps 120–179 读了仓库文档（`docs/MAIN_DRIVER_IMPLEMENTATION_PLAN.md` §15.3 B1 等，
+   其中写明 headless limited view → headful），step 121 才据此切 headful；**A/B3 自 step 120 起被污染，不能当干净零提示基线**。
+   下一轮：同一零提示题面 + **实验隔离约束**（只用浏览器/公开网页，不读本地文件/仓库；与「不得提示项目信息」是两条
+   不同的约束）+ 跑后审计（transcript 任一 tool call 触达仓库路径即判污染作废）+ 同 prompt 跑 2 次（run 间方差大）。
+
+### 20.1 A/B3 实测与归因（复核）
+
+#### 20.1.1 对照
+
+| | run3（中性提示） | A/B1（零提示） | A/B2（零提示） | A/B3（零提示） |
+|---|---|---|---|---|
+| 轮数（assistant step） | 182 | **263**（2 个 turn，step 在 turn 2 重置；早期表里的 198 是首轮） | 232 | **299**（301 次调用） |
+| M1 决策支撑观察 | 85 | 111 | 78 | **136** |
+| `drive` 实调 | 5 | 0 | 4 | **1** |
+| `drive_command` 实调 | 0 | 0 | 1 | **0** |
+| `resume{goal}` | 0 | 0 | 0 | **0** |
+| tokens | 17.56M | 28.87M | 24.68M | **50.94M** |
+| 首次 headful `open` | — | 132 | 97 | **121 失败（`session_limit`）/ 123 成功** |
+| 仓库 docs/online 读取 | 0 | 0 | 0 | **有（steps 120–179）** |
+
+> 注：A/B1 有两个 turn，step 编号在第二轮重置；早前按 `max(step)` 报的 198 轮应改为 263 轮（其 tokens 28.87M 与调用数 263 一致）。
+
+#### 20.1.2 A/B3 分段（按 step）
+
+| 阶段 | steps | tokens | M1 | drive | 关键事件 |
+|---|---|---|---|---|---|
+| headless 会话（含 step 96 drive） | 1–97（97） | 6.48M | 55 | 1 | step 96 drive：1 动作后 `step 1` 弃权（**不是 step-0**） |
+| headless 排查 + 关会话 + 首次 headful 尝试 | 98–122（25） | 3.20M | 8 | 0 | step 120 grep 仓库 docs 命中 §15.3 B1；step 121 `open{headful:true}` 被 `session_limit` 拒；step 122 关两个会话 |
+| headful 重做 | 123–299（177） | 41.26M | 73 | 0 | step 123 成功 `open{headful:true}`；最终数据全部来自此段 |
+
+前 122 步 = **40.8% 轮次 / 19.0% token**；headful 重做 = 59.2% 轮次 / 81.0% token。
+动作数：headless `s-rAivhhiTe2` 31、排查 `s-ihLUgd3oN4` 10、headful `s-hzQwGJH3IL` 57。
+
+#### 20.1.3 唯一一次 `drive` 的现场
+
+- step 96，会话 `s-rAivhhiTe2`（headless），goal：`Open the Reviews section/tab of Chick-fil-A Bugis+ on Google Maps and show the first review`。
+- 执行：`steps: 1 model_asks: 1`，`actions: click "Chick-fil-A Bugis+" ok=true`；随后在**结果页**（step 1）弃权。
+- 结构化事实：`low_confidence_kind="model-unsure"`、`abstain_reason="no-valid-target"`、
+  `observation={pool_size:64,forbidden:1,empty_labels:1}`、`model_abstain={pool_size:64,asks:1}`、
+  `top_k=[e39 "Write a review" 0.18, e11 "Overview of Chick-fil-A Bugis+" 0.15, e56 "See more" 0.03,
+  e59 "Saved" 0.02, e19 "Chick-fil-A Bugis+" 0.02]`；证据块有 `ledger=[{desc:"Chick-fil-A Bugis+",tries:1,last_outcome:"changed"}]`、
+  `forbidden=["e2"]`、`pool_window={cap:64,pool_size:64,at_cap:true}`。
+- 回执文本面：`goal:` / `top-k:` / `pool:` / `criteria:` 全部生效（上一批已接）；`handoff:` 尾句是
+  「**该调题面或换问法**」；`unblock:` 第一条是「**题面不可达：resume{goal} 细化题面**（补背景/补目标/补前置条件；
+  步史与账本保留）」；`resume: resume skip=true`；`next:` 仍是 `resume` 模板。
+- 真实页面：headless 的 `limited view`——详情页只有 Overview/About，**没有 Reviews 标签/评论数**。池里 64 个候选只有
+  `e11 button "Overview of Chick-fil-A Bugis+"`、`e12 button "About Chick-fil-A Bugis+"`、`e39 button "Write a review"`、
+  `e56 button "See more"`；没有名为 Reviews 的 tab。`observe` 证据的 AX/元素文本里有
+  `You're seeing a limited view of Google Maps. See more`，但**不在驾驶池里**（池只收可交互候选）。
+- 副驾驶自己的判断（step 97 原文）：「It couldn't find reviews; model abstained. **So no Reviews tab in limited view.**」
+  ——它**没有**照 `resume{goal}` 做，判断是对的；随后 web_search（不可用）→ 新 headless 会话排查 → step 120 grep
+  仓库 docs → step 121 读 §15.3 B1 → headful。
+
+#### 20.1.4 归因（两件事，不是一件）
+
+1. **判据把 (b) 误判成 (a)**：引擎把「目标不在池里」归入 `model-unsure`（池里有可用候选、模型没把握），
+   于是方向/`unblock` 断言「题面不可达 → 细化题面」。A/B3 里目标「Reviews tab」根本不在池里——细化题面不可能让它出现。
+2. **limited view 的出口不可见**：`headful` 是**会话 spawn 期**参数，无法中途切换；`open` 回执不提示它的存在，
+   `open` 的 op 描述（798/800 字符）没提，`headful` 参数描述虽有「limited views」但被 30 多个参数淹没——A/B3
+   step 116 的推理原文是「`open` didn't show a headful option for session; only amberflow_run has headful」，
+   **它以为没有这个参数**，直到读文档才发现。A/B1/A/B2 是自己在 schema 里翻到的（132/97 步）。
+
+### 20.2 判据：区分「目标不在池里」与「题面不可达」
+
+#### 20.2.1 引擎手里有什么、缺什么
+
+- 有：`goal` 文本、池（label/tag/role/href）、`top_k`、`observation` 计数、`model_abstain`、`low_confidence_kind`、
+  `history`、`ledger`、`arrivalSuspected`/`final_signal`。
+- 缺：**目标语义与候选的匹配**。词面匹配实测在 A/B3 的 64 候选池上：`goalRelevant(el, goal)` 命中 **31 个（48.4%）**，
+  包括 `Merlion Seafood 鱼尾狮海鲜`、`Estuary Restaurant & Bar`、`YC Dining & Bar` 等无关餐厅与
+  `SGD 1.00-SGD 100.00…` 过滤栏——因为 goal 的实词含 `restaurant`/`google`/`maps`/`chick-fil-a`/`bugis+`/`review`。
+  唯一含 `review` 的候选是 `Write a review`（写评论的按钮），不是评论区/Reviews tab。
+  `pilot-handoff.ts` 自己也注明了：「`goalRelevant` 在复合目标上噪声大（泛词命中一大片）——它只是排序先验，**不是许可**」。
+- 结论：**没有任何确定性词面/计数事实能回答「候选里有没有目标」**；能回答的是看得到页面与 `top-k` 的副驾驶。
+
+#### 20.2.2 选项对比
+
+| 选项 | 做法 | 实测 / 成本 | 判定 |
+|---|---|---|---|
+| **A（推荐）** | 不自动分类：`unblock` 给可核对的**双分支**（在池里 → `resume{goal}` 细化；不在池里 → 换入口/页面/会话，含 headless 受限视图可 `open{headful:true}` 重开；已达成 → `finish`）；摘要方向从「该调题面或换问法」改成「先看池里有没有目标元素」。判据就是已渲染的 `goal:` / `top-k:` / `pool:` | 零契约、零新键、零新值；摘要最坏拼装 294→297（新增 3 字，≤300）；`unblock` 单条 ≤200（见 20.4 字数）；`verify-pilot` 约 4 处断言改文案 | **推荐** |
+| B | 加确定性事实（如 `goal_hit` = 目标词是否命中池内候选；或 `goal-missing`） | 实测词面命中 31/64 → A/B3 会被判「目标在池里」（继续误判）；精确标签也分不清 `Write a review` 与 Reviews tab；加事实要动 handoff 键/投影/文档 | **不做** |
+| C | 弃权后追加一次轻量判定询问（问模型「池里有没有能推进目标/目标在不在」） | 每次弃权 +1 次 ask；question kind 闭集（`pick`/`risk`/`done`）扩展是决策契约变更（DC5②/③ 门禁 + golden + provider 解析）；模型可能仍把 `Write a review` 当目标；且还要新承载值/字段 | **不做**（A 失败后的后备） |
+| D | 其他：①加 `abstain_reason` 值/停因 → 红线；②引擎扫 AX 文本找目标词 → 词面表/过拟合（`verify:rule-vocab` / `prompt-hit` 禁站点词面）；③`LOW_CONFIDENCE_KINDS` 加第 4 值 → 可加（只在 `pilot-contract` 常量、`pilot-evidence` 方向表、`verify-pilot` 的 MARK 表与文档，没有生成物；桥 cap 32 不变），但**先要有判据**，没有判据加枚举无意义 | — | **不做** |
+
+**为什么 A 是对的**：用户的方向「弃权 = 要求副驾驶细化题面」在 (a) 成立（A/B2 的 Restaurants chip 需要先缩放地图 /
+前置条件，正是题面该补的背景；search box 的 `needs_value` 是值问题），在 (b) 不成立（A/B3）。
+引擎能陈述的只是事实与候选动作集合；把「是不是目标」的判断交给能看页面与 top-k 的人，才不撒谎。
+「题面不可达」仍是**首要分支**（在池里时第一条给 `resume{goal}` 细化），只是不再把它当**唯一**断言。
+
+#### 20.2.3 建议文案（可改字，须守关键词与长度）
+
+- `src/app/pilot-evidence.ts` 的 `abstainDirectionOf`（仅 `goalUnreachable` 分支，即 `modelAbstained && !arrivalSuspected
+  && lowConfidenceKind === "model-unsure"`）：
+  - 旧尾句：`——该调题面或换问法`
+  - 新尾句：`——先看池里有没有目标元素`
+  - **非弃权**的 `LOW_CONFIDENCE_DIRECTION["model-unsure"]` 完整句保持「池里至少 N 个可用候选、模型给分低于闸门——这才该调题面或换问法」不动；
+    `MODEL_UNSURE_DIRECTION` 常量仍供非弃权路径使用；池召回（空池/全禁选）的弃权仍保持「先核对是否已达成，再查池召回」。
+  - 摘要证据头（候选数 + 最高候选分/弃权槽分）保留。
+- `src/app/pilot-unblock.ts` 的 `modelAbstained && modalBlocked !== true && lowConfidenceKind === "model-unsure"` 分支（2 条，保持现有 ≤3 条纪律）：
+  1. `先看 top-k/池里有没有目标本身：在 → 题面不可达，resume{goal} 细化题面（补背景/补目标/补前置条件；步史与账本保留）；不在 → 目标不在当前页：换入口/换页面/换会话（headless 受限视图可 open{headful:true} 重开）`
+  2. 保留既有：`若目标其实已达成：声明 final_signal 后 finish（完成只认信号）；否则先 observe 核对池里缺的入口再 resume 带 hint 点名`
+     （`finalSignalDeclared === true` 时仍按既有改成「核对已声明的 final_signal 后 finish」）。
+  - 遮档（`modalBlocked`）/ 到站 / 观察等待 / 池召回各分支**逐字不变**。
+  - 长度：第 1 条 132 字符（≤200 桥面 `unblockItemMaxChars`）；第 2 条 80 字符。`unblockHintsFor` 的 `slice(0,3)` 下，带 frame 提示时仍留得下双分支 + 达成安全网（frame 提示 + 2 条）。
+- 摘要字长证明：当前最坏拼装（120 字符 URL + 3 位步数/池 + 死目标 + 折半词）294 字符（见 `verify-pilot` 的 `abstainWorst` 293）；
+  新尾句比旧尾句多 3 字（11 vs 8）→ **297 ≤ 300**；投影给 `UNJUDGED_SUMMARY_MAX` 留 211 字符的 base 也仍 ≤211（最坏 base 192→195）。
+- `docs/AGENT_INTERFACE.md` 的 `low_confidence_kind` 行同步为双分支表述（不再说「`model-unsure` = 题面不可达」）。
+
+### 20.3 limited view 的 detour
+
+#### 20.3.1 实测代价
+
+- 三轮 A/B 都撞上：A/B1 132 步、A/B2 97 步、A/B3 121（失败）/123（成功）步才用 headful。A/B1/A/B2 是自己在 schema 里发现的，
+  A/B3 是读仓库文档发现的。
+- A/B3：前 122 步（40.8% 轮次，9.68M token / 19.0%）在 headless + 排查；headful 重做 177 步 / 41.26M token（81.0%）。
+  若在第一次看到受限页面时就知道换 headful，可省掉 steps 98–122 的排查（约 25 步 / 3.2M）甚至更早；若从 `open` 起就被告知，
+  A/B1/A/B2 的 40–67% 前段轮次也受益（不确定收益上限，但方向明确）。
+- 约束：`headful` 是**会话 spawn 期参数**（桥 `openSession` → `spawn argv --headful`；引擎
+  `startHeadfulDisplay` 自动 Xvfb），**会话中途不可切**；必须 `close` 旧会话（或别开新会话，受 `maxSessions` 默认 2 限制）
+  再 `open{headful:true}`。A/B3 step 121 就撞了 `session_limit`（`max 2 concurrent session(s); close one first`）。
+
+#### 20.3.2 选项对比
+
+| 选项 | 做法 | 代价 / 约束 | 判定 |
+|---|---|---|---|
+| **L1（推荐）** | headless 下 `open`（**无 goal**）的 `advisory` 追加一句通用提示：「页面在 headless 下受限（limited view / 登录墙）时，用 `open{headful:true}` 重开——headful 是 spawn 期固定，不能中途切」 | 只改 `openSession` 的 `advisory` 字符串（无 goal 路径）；不动 `open{goal}`（既有断言 `'advisory' in open === false` 保留）；`bridge:test` 新增断言；不改任何键/caps | **推荐** |
+| **L2（推荐同批）** | 强化 `headful` 参数描述：补「fixed at spawn: reopen the session to switch」；**`op` 描述已 798/800，勿直接加**（要加须先压缩别处或换位置） | 仅描述文本；`prompt-hit` 的 `bridge_desc` 为 warn-only（无站点名、单条 ≤800）；无生成物变化 | **推荐** |
+| L3（判据修复内含） | 弃权 `unblock`「不在池里」分支写「换入口/换页面/换会话（headless 受限视图可 `open{headful:true}` 重开）」 | 见 20.2.3；零契约 | **推荐（同批）** |
+| L4（部署侧，可选） | bridge 配置 `headful: true`（profile 层）。**复核成立**：`argvFor` 只在 `args.headful === true` 时加 `--headful`（`openSession` 的 spawn `headful` 只看 `args.headful === true`）；`Config.headful` 走 `buildEnv` 注入 `AMBERFLOW_HEADFUL=1` → CLI `session` 的 `headful = v.headful === true \|\| runDefaults.headful === true` → 有头；`openSession` 的 `headed` 判定 = `args.headful === true \|\| bridge.headful === true` | 无 repo 代码改动；**所有会话**起可见窗口（auto-Xvfb），资源/启动开销；**改变 A/B 条件**（受限视图变量消失）——若用它就不能测 L1–L3 的效果 | 可选（见 20.5 双臂建议） |
+| L5 | 通用识别「页面受限」 | 无通用 DOM 语义：账号墙检测是 URL-only（`pilot-route.ts` 的 `LOGIN_WALL_URL_RE`/`pageRouteOf`）；受限提示是页面文本（在 `observe` 证据的 AX/元素里，不在驾驶池），按站点词面检测违反禁词面纪律 | **不做** |
+| L6 | `AMBERFLOW_BROWSER_CHANNEL=chrome`（full Chrome 新 headless，无窗口） | **本机不可用**：`channelFromEnv` 只认 `chrome`/`headless-shell`；`launchKwargs` 的 `chrome` 路径 `kw.channel="chrome"` 走系统 Chrome（本机 `which google-chrome chromium chromium-browser` 无命中；F53 自述缺系统 Chrome 时如实报错不静默回退）；内置完整 chromium 不能经 channel 选成 headless（`launchKwargs` 只在 headful 或 `extensionDir` 时用内置完整 chromium） | **不做**（除非装系统 Chrome） |
+| L7 | 只改 A/B 条件（下一轮让子代理 headful 起） | 会改任务描述/暴露方法；且产品未修 | **不做** |
+
+**为什么不改默认值**：把引擎/桥的默认改成 headful 会影响所有部署/所有任务（资源、窗口、并行会话），
+`Config.headful` 是部署显式意图开关（默认 false 逐字节不变）。产品侧只做"让出口可见"；要彻底消 detour 由部署选择 L4。
+
+### 20.4 文件级落点与契约/lane 同步清单
+
+| 落点 | 改动 | 会红 / 需同步 |
+|---|---|---|
+| `src/app/pilot-evidence.ts`（`abstainDirectionOf`） | 仅 `goalUnreachable` 分支尾句改「先看池里有没有目标元素」；注释同步；`LOW_CONFIDENCE_DIRECTION`/非弃权路径不动 | `tools/verify-pilot.ts`：`scenarioObservationHealth`（`abstainSummary` 断言）、`scenarioLowConfidenceFacts`（runtime summary）、`abstainWorst` 字数（应 296–297 ≤300） |
+| `src/app/pilot-unblock.ts`（`baseUnblockHints` 的 `modelAbstained` model-unsure 分支） | 第 1 条换双分支文本（含 `open{headful:true}`），第 2 条保留；其它分支逐字不动 | `tools/verify-pilot.ts`：`scenarioContextText`（`unreachableHints` 断言；新增「不在→换入口→headful」断言）；`scenarioLowConfidenceFacts`（runtime hints） |
+| `integrations/dsh-bridge/src/session.ts`（`openSession`） | 无 goal 且未 headed 时 `advisory = DRIVE_NEXT + 一句 headful 提示`；`headed = args.headful === true \|\| bridge.headful === true`；`open{goal}` 保持无 advisory | `bridge:test`：新增「headless open 的 advisory 含 headful 提示」「headed/Config.headful 时不含」「`open{goal}` 无 advisory」断言；既有 open/observe/act advisory 断言应仍过 |
+| `integrations/dsh-bridge/src/index.ts`（`headful` 参数描述） | 强化「fixed at spawn: reopen the session to switch」；**不动 `op` 描述**（798/800 贴边） | `prompt-hit` 的 `bridge_desc`（warn-only；无站点名/长度 ≤800）；无生成物 |
+| `docs/AGENT_INTERFACE.md` | `low_confidence_kind` 行改双分支；`resume` 行/决策树补「看 top-k/池判断在不在池里」；`open`/`headful` 说明补 headless advisory 与 spawn 期固定 | docs 组（`maintain:check`） |
+| 契约/生成物 | **零变更**：不动 `SESSION_HANDOFF_CAP_TABLE` / `BRIDGE_HANDOFF_CAPS` / 生成物 / handoff 键集 / 停因 13 值 / `abstain_reason` 4 值 / `LOW_CONFIDENCE_KINDS` 3 值 / `why_stuck.summary` 300 字符界 | `session-contract:check`、`bridge:drift` 应保持绿 |
+
+**不做事项**：不新增停因 / `abstain_reason` / `low_confidence_kind` 值；不新增 handoff 顶层键 / caps 行 / 生成物；
+不撤 `finish` 出口（L0 的达成安全网保留；`finish:` 行「check the page first」语义不变）；不做词面目标命中断言；
+不改 `AMBERFLOW_BROWSER_CHANNEL` 默认或 headful 默认；不把站点/项目信息写进任务题面。
+
+### 20.5 验收指标、kill criteria 与重跑方法学
+
+#### 20.5.1 指标与目标
+
+基线：**A/B3**（299 轮 / M1 136 / `drive` 1 / `resume{goal}` 0/1 / 50.94M / 首 headful 121–123）；
+干净零提示对照 **A/B2**（232 / 78 / drive 4 / 24.68M / 首 headful 97）。修完同任务、同站、同地区、同零提示重跑 **2 次**，
+报告中位数与两次原始值（run 间方差大：232–299 轮、78–136 M1、24.7–50.9M token）。
+
+| 指标 | 基线 A/B3 | 目标（2 次中位） |
+|---|---|---|
+| 弃权交接后 `resume{goal}` 比例（**目标在池里**的交接） | 无此类（0 次） | ≥ 1/2 |
+| 弃权交接后 `resume{goal}` 比例（**目标不在池里**的交接） | 0/1（该 case 不该细化） | ≤ 1 次尝试；不得连续 >1；随后换入口/页面/会话 |
+| 受限页面被发现 → headful 打开 的步数 | 25 步（98→123，且靠 docs） | ≤ 5 步（且**不读仓库文件**也能做到） |
+| 首次 headful `open` 的 step | 121/123 | ≤ 60（或 ≤ 总轮次 25%） |
+| M1 决策支撑观察轮数 | 136 | ≤ 90 |
+| 总轮数 | 299 | ≤ 220 |
+| tokens | 50.94M | ≤ 28M |
+| 重试风暴（同一 esig 试满 `guardStop` → `stuck_inert`） | 0 | 仍须 0 |
+| 仓库 docs/online 读取（审计） | 有（steps 120–179） | **0** |
+
+> 目标取「回到 A/B2 水平或更好」：A/B2 是 232/78/24.68M；修复后应至少不劣于它，且在 limited-view detour 上明显更短。
+> 若选择部署 `Config.headful=true` 臂：受限视图变量消失，指标语义变为「判据修复自身的收益」，与 headless 臂不可直接混比。
+
+#### 20.5.2 kill criteria
+
+重跑 2 次，任一命中即停并回 §17 的 app-first 结论或改方案：
+
+1. **M1 中位未降到 ≤110**（相对 A/B3 136 降 <20%）或 **总轮数中位 >280**（相对 299 降 <7%）；
+2. **目标在池里**的弃权交接后 `resume{goal}` 仍 <1/2（新通道没被用起来）；
+3. **目标不在池里**的弃权交接仍反复 `resume{goal}`（>1 次）且不换入口/会话（判据修复未生效）；
+4. 出现重试风暴（`stuck_inert` 同一目标试满 `guardStop` ≥1 次）；
+5. 两次重跑都审计到仓库 docs/online 读取（实验无效，先修隔离再谈指标）。
+
+#### 20.5.3 重跑方法学（隔离与污染审计）
+
+**污染事实**：A/B3 subagent 的 cwd = `/root/coding/AmberFlow`（会话工作区），它在 step 120 跑了
+`cd /root/coding/AmberFlow && grep -rn "limited view…"`，命中 `docs/MAIN_DRIVER_IMPLEMENTATION_PLAN.md` §15.3 B1
+（直接写明 headless limited view + `headful:true`）；step 121 推理逐字引用该行；steps 135–139、142、179 又读了
+`docs/` 多节、`online/PLANNING_EVAL.md`、`online/cases/probe/google-maps-restaurants.json`、`docs/ROW_ANCHOR_HINT_PLAN.md`。
+**前四轮（run3/run4/A/B1/A/B2）无仓库 docs/online 读取**（已复核：A/B3 之前唯一命中是 `.amberflow/session`/`/tmp` 的
+误报路径）。A/B3 的 headful 决策因此来自文档而非自研；**A/B3 只能作「limited view 现象」证据，不能作干净零提示基线**。
+
+**隔离方案（推荐组合）**：
+
+1. **优先：独立非仓库 cwd**（若宿主能控制子代理工作目录）——子代理 cwd 指向一个空目录（如 `/tmp/ab-run-N`），
+   题面保持逐字不变。本环境 `subagent` 继承会话 cwd=`/root/coding/AmberFlow`，做不到，退而用 2+3。
+2. **实验隔离约束句**（加在任务描述之后，作为操作约束，**不是项目信息、不提示做法**）：
+   `操作约束：只用浏览器与公开网页完成任务；不要读取、搜索或写入本机任何文件或仓库目录（如需记录笔记，写到 /tmp/ab-notes.md）。`
+   - 与「不得提示任何项目信息」的区别：后者是**题面卫生**（任务描述里不出现项目/引擎/站点/已知绕法）；
+     前者是**实验隔离**（不读会含答案的本地文件），两者独立，应分别声明。该句不泄露项目名/做法，不改变任务目标与数据要求；
+     但它相对 A/B1–A/B3 是题面增量，须记录在 run note，并让所有新 A/B 臂共用。
+3. **跑后审计（强制）**：扫 transcript 所有 tool call（bash/read/grep/glob 等的 arguments）：
+   命中 `/root/coding/AmberFlow/(docs|online|src|tools|AGENTS\.md|CHANGELOG\.md|README\.md)`、`docs/` 开头路径、
+   `MAIN_DRIVER`、`AGENT_INTERFACE`、`cd /root/coding/AmberFlow` 任一即判**污染**，该 run 指标作废（或单列），
+   并记录首次命中 step。审计只认 transcript 原始 tool call，不认自述。
+4. **不推荐**：临时移走 `docs/`（不完整——`online/`、git 历史、AGENTS.md 仍有；且并发会破坏仓库）；
+   在任务题面里加「用 headful」或「不要用 headless」（暴露方法、改变任务）。
+5. **同 prompt 跑 2 次**；记录：轮数、M1、`drive`/`drive_command` 计数、`resume{goal}` 次数、tokens、墙钟、
+   首次 headful 的 step、受限页面→headful 的步数、审计结果、阶段切分（headless/排查/headful）。
+6. **判「目标在/不在池里」**：对每次弃权交接，用其 `handoff-*.pool.json` + `goal_digest` 人工（或独立判定）
+   标一个标签（目标元素是否在池），再统计 `resume{goal}` 比例；不能只看 `resume{goal}` 总数。
+7. **可选第二臂**：部署 `Config.headful=true` 重跑 1 次，测「判据修复 + 不再有受限视图」的上限；与 headless 臂分开报告。
+
+### 20.6 反证
+
+1. **如果双分支文案被忽略**：agent 仍先 `resume{goal}`（目标不在池里时）→ 说明 `unblock` 行太长/分支不够显眼，
+   或模型只读 `handoff:` 摘要。下一步：把「不在池里」分支提到摘要（需压 300 字符界）或在桥面 `top-k:`/`pool:` 行旁
+   加一句「看这里有没有目标」；再不行回到 B/C（要新判据）。
+2. **如果 agent 看到 headful 提示仍每轮开 headless**：提示无效 → 部署 `Config.headful=true` 是唯一务实解；
+   或接受 app-first。
+3. **如果指标没改善但流程变顺**（轮数仍 ~250–300）：说明单次任务方差/页面内容漂移（广告位、列表顺序、headless 降级程度）
+   主导，须多跑几次取中位；不能凭一次定论。
+4. **如果 `resume{goal}` 被用在对的地方但仍不提升**：可能 `resume{goal}` 的题面细化收益低于预期（模型仍 step-0 弃权 →
+   说明是池召回/目标缺失问题，而非题面；那正是 A/B3 同类）。届时回到 limited view / 入口问题，不要继续加文案。
+5. **如果任务以读为主**（本任务 5 家×首评）：读数据轮次不可压（每次读都要进上下文）；M1 下界受此约束，不能拿纯导航任务的门槛套。
+
+### 20.7 实测与既有结论不符
+
+| # | 既有说法 | 实测 | 影响 |
+|---|---|---|---|
+| 1 | A/B3 唯一 drive 是「step-0 弃权」 | **step 1 弃权**：drive 先执行 1 个动作（`click "Chick-fil-A Bugis+" ok=true`，`steps:1`），在结果页弃权；`handoff: low_confidence @ step 1` | 不是「模型一上来就弃权」；它点进详情页后才发现没有 Reviews 标签 |
+| 2 | A/B3「step 1–121 headless；step 121 照文档切 headful」 | 首次 headful `open` 在 **121 被 `session_limit` 拒**（当时已有 2 个 headless 会话）；step 122 关两个会话；**step 123 才成功**开 headful | 说明切 headful 还需先腾并发名额（`session_limit`） |
+| 3 | A/B3「step 120 起读文档」，前一步只 grep 了 limited view | 除 step 120 grep 外，**steps 135–139、142、179** 还读了 `docs/MAIN_DRIVER_IMPLEMENTATION_PLAN.md` 多节、`online/PLANNING_EVAL.md`、`online/cases/probe/google-maps-restaurants.json`、`docs/ROW_ANCHOR_HINT_PLAN.md` | 污染范围比「一次 grep」更广；A/B3 的 headful 决策与部分语义映射都来自文档 |
+| 4 | 「A/B3 是靠读文档才找到 headful」暗示没有别的路 | A/B1/A/B2 **没读仓库文档**也在 132/97 步找到了 headful；`headful` 参数描述本来就在桥工具 schema 里 | 问题是**可发现性**（A/B3 step 116 甚至误以为 session open 没有 headful 参数），不是信息不存在 → 支持 L1/L2/L3 |
+| 5 | A/B1「198 轮」 | A/B1 有 **2 个 turn**（step 在 turn 2 重置），合计 **263 轮**、263 次调用；198 只是首轮步数 | 早期对照表应把 A/B1 的轮数改 263；tokens 28.87M 不变 |
+| 6 | 可选方向 `AMBERFLOW_BROWSER_CHANNEL=chrome` 可代表「headless 但完整 Chrome」 | **本机不可用**：`channel:"chrome"` 走系统 Chrome（`which google-chrome/chromium/chromium-browser` 均无命中）；内置完整 chromium 只在 headful 或 `extensionDir` 路径才被 `launchKwargs` 选用；F53 也要求无系统 Chrome 时如实报错 | 从 limited view 选项里剔除；要试只能先装系统 Chrome |
+| 7 | 「观测证据里能看到 limited view 文本，所以引擎能检测」 | 该文本在 `handoff-*.observe.json` 的 AX/元素文本里，**不在 64 个候选的驾驶池里**（池只收可交互候选）；且没有通用 DOM 语义能把「页面受限」与普通文本区分开 | 通用识别不可行（L5 不做） |

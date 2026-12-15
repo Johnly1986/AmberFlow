@@ -741,6 +741,12 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   3. **未声明完成信号的段**：`handoff:` 摘要尾句会带「本段未声明 final_signal / expect_arrival：无法
      裁决完成」——这一段跑完也没有完成裁决，`finish`（带信号）是唯一能把"引擎其实做成了"落成终态的出口；
      `abort` 停在已走轨迹，`resume` 回去再赌一轮模型。
+  4. **模型弃权（`low_confidence_kind:"model-unsure"` 且 `abstain_reason:"no-valid-target"`）**：摘要尾句是
+     「先看池里有没有目标元素」；`unblock:` 首条给双分支——**在** top-k/池里 → 题面不可达：
+     `resume{goal}` 细化题面（补背景 / 补目标 / 补前置条件；步史与账本保留）；**不在**池里 → 目标不在当前页：
+     换入口 / 换页面 / 换会话（headless 受限视图可 `open{headful:true}` 重开，`headful` 是 spawn 期参数、活会话
+     不能中途切）。引擎没有可靠的"目标是否在池里"语义匹配，所以不替你二选一。池召回（空池 / 全禁选）
+     是另一条既有分支：「先核对是否已达成，再查池召回」。
 - **段终态 ≠ 运行终态**（`handoff_open`）：**段终态** = `done` | `aborted` | 未决交接；
   **运行终态** = `drive_closed`（driveClose）| `drive_terminal`（`browser_dead`）——**只有
   driveClose / browser_dead 终结整个会话驾驶面**（session 本身仍可 `act/observe`）。未决交接时
@@ -802,7 +808,8 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - **`open{goal}`** = 打开成功后立即在同一会话跑一轮 `drive{goal}`，回执 = open 字段 + `drive` 子块
   （驾驶失败不把 open 判失败；见「`drive` 系列 op」的入场委托条）。
 - **`headful`**：有头窗口在引擎主机上由 auto-Xvfb 提供（主机无 `DISPLAY` 时自动起）；用在站点对
-  无头浏览器隐藏内容的场景（登录墙、受限视图、交互检查）。
+  无头浏览器隐藏内容的场景（登录墙、受限视图、交互检查）。**spawn 期固定**：活会话中途不能切，要换需
+  `close` 旧会话再 `open{headful:true}`。headless 下 `open`（无 goal）的 `advisory` 会让出这条出口。
 - **`window`**：`maximized` 保留浏览器外框、`fullscreen` 铺满屏幕；需要可见窗口（`headful` 或部署
   配置），无头会话传入会被拒。
 - **`record`**：动作轨迹 JSONL 写在会话证据目录下；`close` 回执返回记录路径，供
@@ -1110,7 +1117,7 @@ lane 直接驱动）。交互式常驻驾驶（跨调用同现场、逐交接喂
 | 字段 | 口径 | 说明 |
 |---|---|---|
 | `stop_code` | 闭集 13 码 | `final_signal_held` / `budget_exceeded` / `off_task_page` / `host_not_allowed` / `unreachable` / `config_error` / `low_confidence` / `target_ambiguous` / `needs_value` / `stuck_inert` / `no_model_runtime` / `browser_dead` / `page_builtins_clobbered` |
-| `low_confidence_kind` | 可选，仅 `low_confidence` 且未被 `precondition_named` 命名 | 三义分类闭集 `observation-empty` / `observation-all-forbidden` / `model-unsure`：池里没候选 / 抽到但全被排除 / 有可用候选但模型没把握（**声明式到站停时模型未被询问，此处仍按池计数发 `model-unsure`——读到它请先看 `abstain_reason`**）。同一码的三种处置方向相反；`summary` 里带同档位的人话方向（"先查抽取/等渲染，不要调题面" / "先查为什么都被排除" / "这才该调题面或换问法"）。**模型显式弃权时方向按池构成分流**：`model-unsure` 且无到站证据 = **题面不可达** → 方向是"该调题面或换问法"（`resume{goal}` 细化题面，步史与账本保留）；空池 / 全禁选 = 池召回 → 仍"先核对是否已达成，再查池召回"。两种都带票面分数（最高候选 / 弃权槽）——弃权证据始终留在摘要里。其它停因**键不出现**（旧形状不变）；必须放顶层（桥面丢 `why_stuck.evidence`） |
+| `low_confidence_kind` | 可选，仅 `low_confidence` 且未被 `precondition_named` 命名 | 三义分类闭集 `observation-empty` / `observation-all-forbidden` / `model-unsure`：池里没候选 / 抽到但全被排除 / 有可用候选但模型没把握（**声明式到站停时模型未被询问，此处仍按池计数发 `model-unsure`——读到它请先看 `abstain_reason`**）。同一码的三种处置方向相反；`summary` 里带同档位的人话方向（"先查抽取/等渲染，不要调题面" / "先查为什么都被排除" / "这才该调题面或换问法"）。**模型显式弃权时方向按池构成分流**：`model-unsure` 且无到站证据 → 方向是"**先看池里有没有目标元素**"（**不自动断言题面不可达**——目标在 top-k/池里才是题面问题，用 `resume{goal}` 细化；不在池里是目标不在当前页：换入口/换页面/换会话，headless 受限视图可 `open{headful:true}` 重开；判断交给看得到 top-k 与池的调用方）；空池 / 全禁选 = 池召回 → 仍"先核对是否已达成，再查池召回"。两种都带票面分数（最高候选 / 弃权槽）——弃权证据始终留在摘要里。其它停因**键不出现**（旧形状不变）；必须放顶层（桥面丢 `why_stuck.evidence`） |
 | `observation` | 可选，仅 `low_confidence` | `{pool_size,forbidden,empty_labels}`（三个整数，取自当场池与禁选集）：档位说处境，计数说"是不是真的"——两者必须一起读。必须放顶层（理由同 `low_confidence_kind`） |
 | `model_abstain` | 可选，仅 `low_confidence` 且模型显式弃权 | `{pool_size,asks}`：区分「模型看了 N 个候选说都不行」与「引擎根本没拿到选择」——两者同落一个码，没有它摘要可能对第二种说"该调题面"。摘要同时认**概率头**：`argmax(probs)` 落在保留弃权槽（`<none>`）即按弃权走方向，所以个别没有本键的样本也不会被误判。`pool_size` 与 `observation.pool_size` 同一份读数，`asks` 与 `drive_close.summary.model_asks` 同口径 |
 | `top_k` | 可选，≤5 条，仅 `low_confidence` 且拿到模型投票信号 | 低置信时模型实际给分的候选 `[{ref,label,score}]`（按 score 降序；`ref` ≤24、`label` ≤40 字符、`score` 三位小数；保留弃权槽 `<none>` 不是候选，永不出现在这里）：回答「差在哪、该补什么题面」——`observation` 说池子本身有没有病，`top_k` 说模型把票投给了谁。无模型信号（连池都没抽到、`no_model`）时**键不出现**；必须放顶层（桥面整体丢弃 `why_stuck.evidence`） |
