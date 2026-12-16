@@ -10,10 +10,13 @@
  *   - 夹具 `fixtures/engine/pilot/review-cards.html`：5 张评论卡（author/stars/time/body），
  *     默认全文；`?more=1` 时正文截断 + More 按钮，点击展开该卡全文。
  *   - 策略 A（逐条配方）：observe 一次 + 每卡 read text 整卡 + read attr 取星级。
- *   - 策略 B（批量替代）：一次 extract（rows=article.review，4 字段，maxItems=5）。
+ *   - 策略 B（批量替代）：一次 extract（rows=article.review，4 字段，maxItems=5；星级走行内
+ *     子元素属性 `stars: ".stars@aria-label"`——夹具的 aria-label 只在子 `.stars` 上，行自身无）。
  *   - 策略 C1/C2（动作后观察）：`?more=1`，C1 每卡 act 点 More + read 正文；C2 先点完 5 次
  *     More 再用一次 extract 合并读取；另测 act 默认回执 / post:true 回执是否带正文。
- *   - 探针：分页（maxItems=4 → offset=4）、`@attr` 行作用域、`@` 闭集拒入（@innerText）。
+ *   - 探针：分页（maxItems=4 → offset=4）、`@attr` 行作用域（.meta 行 → 全空）、
+ *     `selector@attr` 子元素属性（`.meta` 行内 `.stars@aria-label` → 5/5；`span[role=img]@aria-label`）、
+ *     `@` 闭集拒入（@innerText 与 `.stars@innerText`）。
  *
  * 口径与边界：
  *   - rounds = 观察/动作类协议请求数（read/observe/extract/act；不含 open/close）；
@@ -108,7 +111,11 @@ const starsLabel = (stars: number): string => `${stars} stars`;
 /** 策略 A 从整卡 `innerText` 里解析字段时用的相对时间行形状。 */
 const TIME_RE = /^\d+ (?:day|week|month|year)s? ago$/;
 
-const READ_FIELDS = { author: ".author", stars: "@aria-label", time: ".time", body: ".body" } as const;
+/**
+ * 批量抽取字段：星级 aria-label 只在子 `.stars` 上（行元素无该属性），所以用行内子元素属性
+ * `selector@attr`；行自身 `@attr` 的语义由 probes 里的 `.meta` 行对照钉住（仍为空）。
+ */
+const READ_FIELDS = { author: ".author", stars: ".stars@aria-label", time: ".time", body: ".body" } as const;
 
 /* ------------------------------------------------------------------ 本地夹具服务 */
 
@@ -324,11 +331,18 @@ function scriptProbes(origin: string): Script {
     add("open", { type: "open", url: `${origin}/review-cards.html` });
     add("page1", { type: "extract", rows: "article.review", fields: READ_FIELDS, maxItems: 4 });
     add("page2", { type: "extract", rows: "article.review", fields: READ_FIELDS, maxItems: 4, offset: 4 });
-    // `.meta` 行自己有子 `.stars`（带 aria-label），但行元素本身没有 aria-label。
+    // `.meta` 行有子 `.stars`（带 aria-label），但行元素本身没有 aria-label：行自身 `@attr` 空，
+    // 行内子元素 `selector@attr` 取到——同一行上对照新旧语义。
     add("meta-row", { type: "extract", rows: "article.review .meta", fields: { stars: "@aria-label" }, maxItems: CARD_COUNT });
+    add("meta-row-cell-attr", { type: "extract", rows: "article.review .meta", fields: { stars: ".stars@aria-label" }, maxItems: CARD_COUNT });
+    // 快路径拒入检查只看 selector 部分：`:has-text(...)` 命中 PW-only → 回退逐行 locator 旧路径，
+    // 仍然读行内 `.stars` 的 aria-label（同一字段语义在两套求值路径上对齐）。
+    add("meta-row-legacy-cell-attr", { type: "extract", rows: "article.review .meta", fields: { stars: ".stars:has-text(\"★\")@aria-label" }, maxItems: CARD_COUNT });
     add("stars-row", { type: "extract", rows: ".stars", fields: { stars: "@aria-label" }, maxItems: CARD_COUNT });
+    add("role-img-attr", { type: "extract", rows: "article.review", fields: { stars: "span[role=img]@aria-label" }, maxItems: CARD_COUNT });
     add("stars-text", { type: "extract", rows: "article.review", fields: { stars: ".stars" }, maxItems: CARD_COUNT });
     add("bad-attr", { type: "extract", rows: "article.review", fields: { body: "@innerText" }, maxItems: CARD_COUNT });
+    add("bad-child-attr", { type: "extract", rows: "article.review", fields: { stars: ".stars@innerText" }, maxItems: CARD_COUNT });
     add("close", { type: "close" });
   });
 }
@@ -529,8 +543,12 @@ function assertFixture(html: string, problems: string[]): void {
   for (const card of CARDS) {
     check(problems, card.lead + card.rest === card.body, `真值卡 ${card.card}: lead+rest 应逐字节等于 body`);
     check(problems, card.glyphs.length === 5, `真值卡 ${card.card}: glyphs 应 5 颗星`);
-    check(problems, html.includes(`<article class="review" data-card="${card.card}" aria-label="${starsLabel(card.stars)}">`),
-      `夹具缺卡 ${card.card} 的行级 aria-label（extract 的 @attr 读行元素自身）`);
+    // 真实评论卡形状：aria-label 只在子 `.stars` 上，行元素自身没有——旧 `@attr` 行语义读不到，
+    // 行内子元素属性 `selector@attr` 才取得到。
+    check(problems, html.includes(`<article class="review" data-card="${card.card}">`),
+      `夹具缺卡 ${card.card} 的行元素（行元素不应镜像 aria-label）`);
+    check(problems, !/<article[^>]*\baria-label=/.test(html),
+      "夹具行元素不应带 aria-label（星级 aria-label 只放在子 .stars 上，模拟真实评论卡）");
     check(problems, html.includes(`<span class="author">${card.author}</span>`), `夹具缺卡 ${card.card} 的 author`);
     check(problems, html.includes(`<span class="stars" role="img" aria-label="${starsLabel(card.stars)}">${card.glyphs}</span>`),
       `夹具缺卡 ${card.card} 的 stars aria-label/glyphs`);
@@ -804,10 +822,15 @@ interface ResultProbes {
   page2Rows: number;
   paginationFieldsOk: number;
   metaRowStars: string[];
+  metaRowCellStars: string[];
+  legacyCellStars: string[];
   starsRowStars: string[];
+  roleImgStars: string[];
   glyphStars: string[];
   badAttrCode: string;
   badAttrProblems: unknown;
+  badChildAttrCode: string;
+  badChildAttrProblems: unknown;
 }
 
 function analyzeProbes(run: SessionRun, script: Script, problems: string[]): ResultProbes {
@@ -850,7 +873,8 @@ function analyzeProbes(run: SessionRun, script: Script, problems: string[]): Res
   }
   check(problems, paginationFieldsOk === paginationTotal, `${run.label}: 分页两页合计字段一致 ${paginationFieldsOk}/${paginationTotal}`);
 
-  // @attr 作用域：.meta 行（子 .stars 有 aria-label、行本身没有）→ 全空；.stars 作行 → 取到。
+  // @attr 作用域：.meta 行（子 .stars 有 aria-label、行本身没有）→ 行自身 @attr 全空；
+  // 行内子元素属性 selector@attr 取到；.stars 作行时 @attr 仍取到（行自身有该属性）。
   const metaStars: string[] = [];
   const metaRow = responseOf(run, script, "meta-row", problems);
   if (metaRow !== undefined && expectOk(metaRow, `${run.label}#meta-row`, problems)) {
@@ -860,6 +884,24 @@ function analyzeProbes(run: SessionRun, script: Script, problems: string[]): Res
     check(problems, metaStars.every((v) => v === ""),
       `${run.label}#meta-row: @aria-label 只读行元素自身——.meta 行应全空（实得 ${JSON.stringify(metaStars)}）`);
   }
+  const metaCellStars: string[] = [];
+  const metaCell = responseOf(run, script, "meta-row-cell-attr", problems);
+  if (metaCell !== undefined && expectOk(metaCell, `${run.label}#meta-row-cell-attr`, problems)) {
+    const rows = Array.isArray(metaCell.obj["rows"]) ? metaCell.obj["rows"] as Array<Record<string, unknown>> : [];
+    check(problems, rows.length === CARD_COUNT, `${run.label}#meta-row-cell-attr: rows=${rows.length} 应 ${CARD_COUNT}`);
+    for (const row of rows) metaCellStars.push(String(row["stars"] ?? ""));
+    check(problems, metaCellStars.every((v, i) => norm(v) === starsLabel(CARDS[i]!.stars)),
+      `${run.label}#meta-row-cell-attr: 行内 .stars@aria-label 应取到 ${JSON.stringify(CARDS.map((c) => starsLabel(c.stars)))}（实得 ${JSON.stringify(metaCellStars)}）`);
+  }
+  const legacyCellStars: string[] = [];
+  const legacyCell = responseOf(run, script, "meta-row-legacy-cell-attr", problems);
+  if (legacyCell !== undefined && expectOk(legacyCell, `${run.label}#meta-row-legacy-cell-attr`, problems)) {
+    const rows = Array.isArray(legacyCell.obj["rows"]) ? legacyCell.obj["rows"] as Array<Record<string, unknown>> : [];
+    check(problems, rows.length === CARD_COUNT, `${run.label}#meta-row-legacy-cell-attr: rows=${rows.length} 应 ${CARD_COUNT}`);
+    for (const row of rows) legacyCellStars.push(String(row["stars"] ?? ""));
+    check(problems, legacyCellStars.every((v, i) => norm(v) === starsLabel(CARDS[i]!.stars)),
+      `${run.label}#meta-row-legacy-cell-attr: PW-only 子选择器回退旧路径后 .stars@aria-label 应取到 ${JSON.stringify(CARDS.map((c) => starsLabel(c.stars)))}（实得 ${JSON.stringify(legacyCellStars)}）`);
+  }
   const starsRowStars: string[] = [];
   const starsRow = responseOf(run, script, "stars-row", problems);
   if (starsRow !== undefined && expectOk(starsRow, `${run.label}#stars-row`, problems)) {
@@ -868,6 +910,15 @@ function analyzeProbes(run: SessionRun, script: Script, problems: string[]): Res
     for (const row of rows) starsRowStars.push(String(row["stars"] ?? ""));
     check(problems, starsRowStars.every((v, i) => norm(v) === starsLabel(CARDS[i]!.stars)),
       `${run.label}#stars-row: .stars 作行时 @aria-label 应取到 ${JSON.stringify(CARDS.map((c) => starsLabel(c.stars)))}（实得 ${JSON.stringify(starsRowStars)}）`);
+  }
+  const roleImgStars: string[] = [];
+  const roleImg = responseOf(run, script, "role-img-attr", problems);
+  if (roleImg !== undefined && expectOk(roleImg, `${run.label}#role-img-attr`, problems)) {
+    const rows = Array.isArray(roleImg.obj["rows"]) ? roleImg.obj["rows"] as Array<Record<string, unknown>> : [];
+    check(problems, rows.length === CARD_COUNT, `${run.label}#role-img-attr: rows=${rows.length} 应 ${CARD_COUNT}`);
+    for (const row of rows) roleImgStars.push(String(row["stars"] ?? ""));
+    check(problems, roleImgStars.every((v, i) => norm(v) === starsLabel(CARDS[i]!.stars)),
+      `${run.label}#role-img-attr: span[role=img]@aria-label 应取到 ${JSON.stringify(CARDS.map((c) => starsLabel(c.stars)))}（实得 ${JSON.stringify(roleImgStars)}）`);
   }
   const glyphStars: string[] = [];
   const starsText = responseOf(run, script, "stars-text", problems);
@@ -894,11 +945,31 @@ function analyzeProbes(run: SessionRun, script: Script, problems: string[]): Res
     check(problems, Array.isArray(badAttrProblems) && (badAttrProblems as Array<Record<string, unknown>>).some((p) => p["kind"] === "unknown_attr" && p["attr"] === "innerText"),
       `${run.label}#bad-attr: problems 应含 {kind:"unknown_attr", attr:"innerText"}`);
   }
+  // `selector@attr` 同一白名单/同一报错口径：`.stars@innerText` 也必须在入口 config_error。
+  let badChildAttrCode = "";
+  let badChildAttrProblems: unknown;
+  const badChild = responseOf(run, script, "bad-child-attr", problems);
+  if (badChild !== undefined) {
+    badChildAttrCode = String(badChild.obj["code"] ?? "");
+    badChildAttrProblems = badChild.obj["problems"];
+    check(problems, badChild.obj["ok"] === false, `${run.label}#bad-child-attr: .stars@innerText 应 ok:false`);
+    check(problems, badChildAttrCode === "config_error",
+      `${run.label}#bad-child-attr: 应 code:config_error（拿到 ${JSON.stringify(badChildAttrCode)}）`);
+    const reason = String(badChild.obj["reason"] ?? "");
+    check(problems, reason.includes(EXTRACT_ATTR_CLOSED_SET_TEXT), `${run.label}#bad-child-attr: reason 应带闭集说明`);
+    check(problems, reason.includes("@innerText"), `${run.label}#bad-child-attr: reason 应点名 @innerText`);
+    check(problems, reason.includes("selector@attr"), `${run.label}#bad-child-attr: 闭集说明应提示 selector@attr 可用`);
+    check(problems, Array.isArray(badChildAttrProblems)
+      && (badChildAttrProblems as Array<Record<string, unknown>>).some((p) => p["kind"] === "unknown_attr" && p["attr"] === "innerText" && p["raw"] === ".stars@innerText"),
+      `${run.label}#bad-child-attr: problems 应含 {kind:"unknown_attr", attr:"innerText", raw:".stars@innerText"}`);
+  }
   check(problems, EXTRACT_ATTR_WHITELIST.includes("aria-label"), "EXTRACT_ATTR_WHITELIST 应包含 aria-label");
   check(problems, !EXTRACT_ATTR_WHITELIST.includes("innertext"), "EXTRACT_ATTR_WHITELIST 不应包含 innertext");
   check(problems, EXTRACT_FIELD_SELF === "@self", "EXTRACT_FIELD_SELF 应为 @self");
-  check(problems, metrics.opRounds === 6, `${run.label}: op rounds 应 6（6 次 extract），实得 ${metrics.opRounds}`);
-  return { metrics, page1Rows, page2Rows, paginationFieldsOk, metaRowStars: metaStars, starsRowStars, glyphStars, badAttrCode, badAttrProblems };
+  check(problems, EXTRACT_ATTR_CLOSED_SET_TEXT.includes("selector@attr"), "闭集说明应提示 selector@attr 可用");
+  check(problems, metrics.opRounds === 10, `${run.label}: op rounds 应 10（10 次 extract），实得 ${metrics.opRounds}`);
+  return { metrics, page1Rows, page2Rows, paginationFieldsOk, metaRowStars: metaStars, metaRowCellStars: metaCellStars,
+    legacyCellStars, starsRowStars, roleImgStars, glyphStars, badAttrCode, badAttrProblems, badChildAttrCode, badChildAttrProblems };
 }
 
 /* ------------------------------------------------------------------ 入口 */
@@ -962,6 +1033,8 @@ async function main(): Promise<number> {
     // C-probe 与 C2 的 5 次 act 恰好占同一组协议 id（2..6），比较 post:true 的额外开销时用 C2 的 act 合计更 apples-to-apples。
     const postExtraChars = cprobe.postChars - c2.actChars;
     const observedCheck = EXTRACT_ATTR_WHITELIST.length;
+    const probeMatched = (vals: string[]): number =>
+      vals.filter((v, i) => CARDS[i] !== undefined && norm(v) === starsLabel(CARDS[i]!.stars)).length;
 
     // 结构性断言（相对收益与字段断言之外，钉住策略形状本身）。
     check(problems, bRounds < aRounds, `脚本形状异常：B 轮数 ${bRounds} 应少于 A ${aRounds}`);
@@ -982,7 +1055,7 @@ async function main(): Promise<number> {
     console.log(`verify-observe-yield: 动作后观察合并（C1→C2）: rounds ${c1.metrics.opRounds}→${c2.metrics.opRounds}（省 ${cRoundSaved} 轮，${cRoundPct}%）；chars ${fmtInt(c1.metrics.opChars)}→${fmtInt(c2.metrics.opChars)}（省 ${fmtInt(cCharsSaved)}，${cCharRatio}×）；5 次 act ${fmtInt(c1.actChars)}/${fmtInt(c2.actChars)} chars 不可合并（session act 单目标；C1/C2 同一点击、差 1 字符来自响应 id 位数），5 次 read 正文 ${fmtInt(c1.readChars)} chars → 1 次 extract ${fmtInt(c2.extractChars)} chars（${cReadVsExtractRatio}×，且 extract 同时取回 author/stars/time/body）`);
     console.log(`verify-observe-yield: act 回执探针（post:true）：默认 act 0/${CARD_COUNT} 含正文；post:true 仅带 after.region_text（≤${AFTER_CAPS.regionTextMaxChars} 字符，实测最大 ${cprobe.regionMaxChars}）与 after.admitted（≤${AFTER_CAPS.admittedMaxItems} 条，实测最多 ${cprobe.admittedMaxItems}），被点卡片全文命中 ${cprobe.ownBodyHits}/${CARD_COUNT}；post 回执合计 ${fmtInt(cprobe.postChars)} chars vs 默认 act ${fmtInt(c2.actChars)} chars（同 5 次点击，+${fmtInt(postExtraChars)} chars）——不能替代 read/extract`);
     console.log(`verify-observe-yield: 分页探针：maxItems=4 → rows=${probes.page1Rows}, has_more=true, total=5；offset=4 → rows=${probes.page2Rows}, has_more=false；两页合计字段 ${probes.paginationFieldsOk}/${CARD_COUNT * 4} 一致。注：B 的 capped=true 是「count>=cap」口径（5 行 + maxItems=5），一页是否够看 has_more=false/total=5`);
-    console.log(`verify-observe-yield: @ 属性探针：EXTRACT_ATTR_WHITELIST 含 aria-label（${observedCheck} 项）；@attr 只读行元素自身——rows=article.review .meta @aria-label=${probes.metaRowStars.filter((v) => v === "").length}/${CARD_COUNT} 为空（子 .stars 有而 .meta 行没有），rows=.stars @aria-label=${probes.starsRowStars.length}/${CARD_COUNT} 取到，rows=article.review .stars=${probes.glyphStars.length}/${CARD_COUNT} 取到字形；@innerText → ${probes.badAttrCode}（闭集拒入）`);
+    console.log(`verify-observe-yield: @ 属性探针：EXTRACT_ATTR_WHITELIST 含 aria-label（${observedCheck} 项）；@attr 只读行元素自身——rows=article.review .meta @aria-label=${probes.metaRowStars.filter((v) => v === "").length}/${CARD_COUNT} 为空（子 .stars 有而 .meta 行没有），同行 fields:{stars:".stars@aria-label"}=${probeMatched(probes.metaRowCellStars)}/${CARD_COUNT} 取到（PW-only 子选择器回退旧路径=${probeMatched(probes.legacyCellStars)}/${CARD_COUNT}）；rows=.stars @aria-label=${probeMatched(probes.starsRowStars)}/${CARD_COUNT} 取到，rows=article.review span[role=img]@aria-label=${probeMatched(probes.roleImgStars)}/${CARD_COUNT} 取到，rows=article.review .stars=${probes.glyphStars.length}/${CARD_COUNT} 取到字形；@innerText → ${probes.badAttrCode}（闭集拒入），.stars@innerText → ${probes.badChildAttrCode}（闭集拒入）`);
     console.log(`verify-observe-yield: 证据目录 ${dir}`);
 
     const report = {
@@ -1038,7 +1111,9 @@ async function main(): Promise<number> {
           page1Rows: probes.page1Rows, page2Rows: probes.page2Rows,
           paginationFieldsOk: probes.paginationFieldsOk,
           metaRowStars: probes.metaRowStars, starsRowStars: probes.starsRowStars,
-          glyphStars: probes.glyphStars, badAttrCode: probes.badAttrCode,
+          metaRowCellStars: probes.metaRowCellStars, legacyCellStars: probes.legacyCellStars,
+          roleImgStars: probes.roleImgStars,
+          glyphStars: probes.glyphStars, badAttrCode: probes.badAttrCode, badChildAttrCode: probes.badChildAttrCode,
           perKey: probes.metrics.perKey,
         },
       },
@@ -1072,7 +1147,7 @@ async function main(): Promise<number> {
       return 1;
     }
 
-    console.log(`verify-observe-yield: OK — A（逐条 read+observe）rounds=${aRounds} chars=${fmtInt(aOpChars)} est_tokens≈${fmtTokens(aOpChars)}；B（一次 extract）rounds=${bRounds} chars=${fmtInt(bOpChars)} est_tokens≈${fmtTokens(bOpChars)}；节省 rounds ${aRounds}→${bRounds}（${roundRatio}×）、chars/tokens ${charRatio}×；字段 A ${a.fieldsOk}/${a.fieldsTotal}、B ${b.fieldsOk}/${b.fieldsTotal}；C1→C2 rounds ${c1.metrics.opRounds}→${c2.metrics.opRounds}（省 ${cRoundSaved} 轮，${cRoundPct}%）、chars ${fmtInt(c1.metrics.opChars)}→${fmtInt(c2.metrics.opChars)}（${cCharRatio}×）；C1 正文 ${c1.bodiesOk}/${CARD_COUNT}、C2 字段 ${c2.fieldsOk}/${c2.fieldsTotal}、默认 act 含正文 ${c1.actBodyHits}/${CARD_COUNT}、post:true 仅 ${cprobe.ownBodyHits}/${CARD_COUNT}；@attr 行作用域/分页/闭集探针通过`);
+    console.log(`verify-observe-yield: OK — A（逐条 read+observe）rounds=${aRounds} chars=${fmtInt(aOpChars)} est_tokens≈${fmtTokens(aOpChars)}；B（一次 extract）rounds=${bRounds} chars=${fmtInt(bOpChars)} est_tokens≈${fmtTokens(bOpChars)}；节省 rounds ${aRounds}→${bRounds}（${roundRatio}×）、chars/tokens ${charRatio}×；字段 A ${a.fieldsOk}/${a.fieldsTotal}、B ${b.fieldsOk}/${b.fieldsTotal}；C1→C2 rounds ${c1.metrics.opRounds}→${c2.metrics.opRounds}（省 ${cRoundSaved} 轮，${cRoundPct}%）、chars ${fmtInt(c1.metrics.opChars)}→${fmtInt(c2.metrics.opChars)}（${cCharRatio}×）；C1 正文 ${c1.bodiesOk}/${CARD_COUNT}、C2 字段 ${c2.fieldsOk}/${c2.fieldsTotal}、默认 act 含正文 ${c1.actBodyHits}/${CARD_COUNT}、post:true 仅 ${cprobe.ownBodyHits}/${CARD_COUNT}；@attr 行作用域/selector@attr 子元素属性/分页/闭集探针通过`);
     return 0;
   } catch (e) {
     console.error(`verify-observe-yield: FAIL — ${e instanceof Error ? e.stack ?? e.message : String(e)}`);

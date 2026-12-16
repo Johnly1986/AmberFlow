@@ -18,6 +18,7 @@ import type { CollectStopReason, CollectCoverage, CollectResult, SourceObservati
 import { isObj, validateCollectRequest, validateExtractOptions, validateWaitForTargetArgs, waitTiming } from "./ctx-validate.ts";
 import { pickRowMin, pickRowMax } from "./ctx-tool.ts";
 import type { CtxRuntime } from "./ctx-runtime.ts";
+import { parseExtractFieldTarget, type ExtractFieldTarget } from "./session-extract-fields.ts";
 
 /**
  * Playwright 专属选择器语法（页内 querySelector 永不命中或语义不同）——批量行抽取快路径
@@ -36,7 +37,8 @@ const PW_ONLY_CELL_RE =
  *   - 页内 querySelector = 文档序首个（= locator.first() 同口径）；shadow DOM 深查对齐
  *     locator 的 pierce-open-shadow 语义；
  *   - "."/":scope" = 行自身 innerText；"@attr" = 行自身 attribute；
- *   - 无命中 = ""（旧行为：innerText 1500ms 超时抛 → inputValue 1500ms 再抛 → 外层
+ *     "selector@attr" = 行内首个匹配元素 attribute（与 selector 形态同一 deepQuery）；
+ *   - 无命中 = ""（旧路径：innerText 1500ms 超时抛 → inputValue 1500ms 再抛 → 外层
  *     catch ""，净结果一致；页内 attached 元素 innerText 不抛，故 matched 元素不存在
  *     value 兜底——这里同样不加，trim 同口径）；
  * 返回 null = 条件不满足（test double 无 evaluateAll / Playwright 专属语法）或页内失败
@@ -46,22 +48,29 @@ async function tryBatchExtractRows(
   rowsLoc: unknown, fields: Record<string, string>, cap: number, offset: number,
 ): Promise<{ rows: Array<Record<string, string>>; total: number } | null> {
   const loc = rowsLoc as {
-    evaluateAll?: (fn: (els: any[], arg: { entries: Array<[string, string]> }) => unknown,
-      arg?: { entries: Array<[string, string]> }) => Promise<unknown>;
+    evaluateAll?: (fn: (els: any[], arg: { entries: Array<[string, ExtractFieldTarget]> }) => unknown,
+      arg?: { entries: Array<[string, ExtractFieldTarget]> }) => Promise<unknown>;
   };
   if (typeof loc.evaluateAll !== "function") return null;
-  const entries = Object.entries(fields);
-  for (const [, sel] of entries) {
-    if (sel !== "." && sel !== ":scope" && !(sel.startsWith("@") && sel.length > 1)
-        && PW_ONLY_CELL_RE.test(sel)) {
-      return null;
-    }
+  // 字段串先按共享拆分母归一：`selector@attr` 的 PW-only 语法只看 selector 部分。
+  const entries: Array<[string, ExtractFieldTarget]> = Object.entries(fields)
+    .map(([name, raw]) => [name, parseExtractFieldTarget(raw)]);
+  for (const [, target] of entries) {
+    if (target.kind === "row_text" || target.kind === "row_attr") continue;
+    if (PW_ONLY_CELL_RE.test(target.selector)) return null;
   }
   const out = await loc.evaluateAll!((els, arg) => {
     // 页内执行（Node strip-types 下本函数源码原样进浏览器，保持纯 JS）：
     const deepQuery = (root: any, sel: any): any => {
+      // `:scope` 命中行自身时 querySelector 不返回自身（只搜后代），相对 locator 会返回：
+      // 先按 matches 对齐自匹配，再按 light DOM → 本节点 shadowRoot → 后代 shadowRoot 深查。
+      if (/:scope\b/i.test(sel) && typeof root.matches === "function" && root.matches(sel)) return root;
       const hit = root.querySelector(sel);
       if (hit) return hit;
+      if (root.shadowRoot) {
+        const own = deepQuery(root.shadowRoot, sel);
+        if (own) return own;
+      }
       for (const el of root.querySelectorAll("*")) {
         if (el.shadowRoot) {
           const found = deepQuery(el.shadowRoot, sel);
@@ -72,16 +81,20 @@ async function tryBatchExtractRows(
     };
     return els.map((row: any) => {
       const rec: Record<string, string> = {};
-      for (const [name, sel] of arg.entries) {
-        if (sel === "." || sel === ":scope") {
+      for (const [name, target] of arg.entries) {
+        if (target.kind === "row_text") {
           rec[name] = String(row.innerText ?? "").trim();
           continue;
         }
-        if (sel.charAt(0) === "@" && sel.length > 1) {
-          rec[name] = String(row.getAttribute(sel.slice(1)) ?? "").trim();
+        if (target.kind === "row_attr") {
+          rec[name] = String(row.getAttribute(target.attr) ?? "").trim();
           continue;
         }
-        const cell = deepQuery(row, sel);
+        const cell = deepQuery(row, target.selector);
+        if (target.kind === "cell_attr") {
+          rec[name] = cell === null ? "" : String(cell.getAttribute(target.attr) ?? "").trim();
+          continue;
+        }
         const v = cell === null ? "" : String(cell.innerText ?? "");
         rec[name] = String(v ?? "").trim();
       }
@@ -90,6 +103,13 @@ async function tryBatchExtractRows(
   }, { entries }) as Array<Record<string, string>> | null;
   if (!Array.isArray(out)) return null;
   return { rows: out.slice(offset, offset + cap), total: out.length };
+}
+
+/** 逐行旧路径的单元格 locator 窄类型（attr 投影可选：替身/简化的 locator 没有就自然落空）。 */
+interface LegacyCellLocator {
+  innerText(o?: { timeout?: number }): Promise<string>;
+  inputValue(o?: { timeout?: number }): Promise<string>;
+  getAttribute?(name: string, o?: { timeout?: number }): Promise<string | null>;
 }
 
 /**
@@ -103,7 +123,7 @@ async function extractRowsLegacy(
 ): Promise<void> {
   for (const row of all.slice(offset, offset + cap)) {
     const locators = row as {
-      locator?: (s: string) => { first(): { innerText(o?: { timeout?: number }): Promise<string>; inputValue(o?: { timeout?: number }): Promise<string> } };
+      locator?: (s: string) => { first(): LegacyCellLocator };
       innerText?: (o?: { timeout?: number }) => Promise<string>;
       getAttribute?: (name: string) => Promise<string | null>;
     };
@@ -111,17 +131,26 @@ async function extractRowsLegacy(
     for (const [field, cellSel] of Object.entries(fields)) {
       let value = "";
       try {
-        if (cellSel === "." || cellSel === ":scope") {
+        const target = parseExtractFieldTarget(cellSel);
+        if (target.kind === "row_text") {
           if (typeof locators.innerText === "function") value = await locators.innerText({ timeout: 1500 });
-        } else if (cellSel.startsWith("@") && cellSel.length > 1) {
+        } else if (target.kind === "row_attr") {
           // 属性投影（opt-in——"@" 前缀）——读**行元素自身**的 attribute
           //（如 fields:{rating:"@aria-label"}；无子选择器、无行内回退；读不到 → "" 与现行为一致）。
           // 旧 fields（无 @ 前缀）逐字节不变。
           if (typeof locators.getAttribute === "function") {
-            value = (await locators.getAttribute(cellSel.slice(1))) ?? "";
+            value = (await locators.getAttribute(target.attr)) ?? "";
+          }
+        } else if (target.kind === "cell_attr") {
+          // 行内子元素属性：与批量页内路径共用拆分母；1500ms 超时帽、无命中/异常 = ""。
+          if (typeof locators.locator === "function") {
+            const cell = locators.locator(target.selector).first();
+            if (typeof cell.getAttribute === "function") {
+              value = (await cell.getAttribute(target.attr, { timeout: 1500 })) ?? "";
+            }
           }
         } else if (typeof locators.locator === "function") {
-          const cell = locators.locator(cellSel).first();
+          const cell = locators.locator(target.selector).first();
           try { value = await cell.innerText({ timeout: 1500 }); }
           catch { value = await cell.inputValue({ timeout: 1500 }); }
         }
@@ -144,8 +173,9 @@ export function createCtxRead(rt: CtxRuntime): Pick<Ctx, "observe" | "read" | "h
    * 零命中」分开——前者此前被吞成 `""`/`[]`（假数据，最危险的静默形态），后者必须继续
    * 是 `""`/`[]`。代价：每次抽取 ≤ 1 + 字段数 次往返。
    *
-   * 只把**解析错误**当配置错：掉帧/超时/页面已关闭等异常维持旧行为（绝不把执行面故障
-   * 误报成选择器错）。`"."`（行自身）/`:scope`/`@attr` 不是子选择器，跳过。
+   * 只把**解析错误**当配置错：掉帧/超时/页面已关闭等异常维持既有行为（绝不把执行面故障
+   * 误报成选择器错）。`"."`（行自身）/`:scope`/`@attr` 不是子选择器，跳过；`selector@attr`
+   * 只预检 selector 部分（attr 是属性名，不是选择器）。
    */
   const SELECTOR_PARSE_ERROR_RE =
     /(parsing (?:css )?selector|unexpected token|unknown engine|invalid (?:css )?selector|not a valid (?:css )?selector)/i;
@@ -177,16 +207,19 @@ export function createCtxRead(rt: CtxRuntime): Pick<Ctx, "observe" | "read" | "h
         { bad_selector: { selector: rowSelector } });
     }
     for (const [field, cellSel] of Object.entries(fields)) {
-      if (cellSel === "." || cellSel === ":scope" || (cellSel.startsWith("@") && cellSel.length > 1)) continue;
-      const bad = await selectorParseProblem(frame, cellSel);
+      const target = parseExtractFieldTarget(cellSel);
+      if (target.kind === "row_text" || target.kind === "row_attr") continue;
+      // `selector@attr` 只对 selector 部分做 CSS 预检（attr 是属性名，不是选择器）。
+      const selector = target.selector;
+      const bad = await selectorParseProblem(frame, selector);
       if (bad !== null) {
         // E4（M4①）：字段选择器是行内相对寻址（不支持 frame: 尾缀）；串里带被拒尾缀形状时
         // 同样附注拒因（原样 CSS 解析失败路径——成功路径零改动）。
-        const cellRejected = splitFrameSuffixFromSelector(cellSel).rejected;
+        const cellRejected = splitFrameSuffixFromSelector(selector).rejected;
         throw new StopError("config_error",
-          `${call}: field ${JSON.stringify(field)} selector ${JSON.stringify(cellSel)} is not valid: ${bad}`
+          `${call}: field ${JSON.stringify(field)} selector ${JSON.stringify(selector)} is not valid: ${bad}`
           + (cellRejected !== undefined ? `（${cellRejected}）` : ""),
-          { bad_selector: { selector: cellSel, field } });
+          { bad_selector: { selector, field } });
       }
     }
   };
@@ -231,7 +264,7 @@ export function createCtxRead(rt: CtxRuntime): Pick<Ctx, "observe" | "read" | "h
    *     hosts 信封排除；`scanned` 空 = 声明帧不存在/链写错；`scanned` 非空 = 帧已扫、
    *     是选择器本身零命中）；
    *   - 非法尾缀 → `frame_suffix_rejected` = B8 同款拒因（整串按原 CSS 处理）。
-   * 成功读取/无尾缀 = 空对象 ⇒ trace 事件键集与旧行为逐字节一致。**不抛**：读/抽取是
+   * 成功读取/无尾缀 = 空对象 ⇒ trace 事件键集与既有行为逐字节一致。**不抛**：读/抽取是
    * op 面，声明帧问题落成 null/空 + 证据，绝不升级 frame_not_allowed（那是 done/when
    * 的 F45② 面）。
    */
