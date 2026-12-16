@@ -82,9 +82,9 @@ amber session --url https://books.toscrape.com/ --hint-memory on
 |---|---|---|---|
 | `open` | `url`, `timeoutMs?` | `url, title?, hosts`；落地路径形状被站点改写时另有 `requested_url`/`landed_url`/`landed_path_shape_changed:true` + `reason`（`ok` 语义不变） | `host_not_allowed` / `unreachable` / `config_error`（含浏览器启动期环境错误：headed 但没有可用的 XServer/DISPLAY — 会话**不终结**，可改 headless 重试） |
 | `observe` | `max?`, `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没就绪/未渲染」节；真有帧级传输失败时另有 `attention{kind,frame_failures}`；出现传输失败事实且页面内建被换时另有 `environment`；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `error` 闭集：`bad_selector` / `transport_failed` / `page_builtins_clobbered`（主帧失败且 0 行 = `ok:false`，绝不洗成 `ok:true` 空池） |
-| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；非 boolean = `config_error` 且动作前拒绝), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` / `page_builtins_clobbered`（抽池阶段主帧内建被换，零动作）；失败且池为空时响应另带 `readiness`，抽池阶段真有帧失败时另带 `attention`（内建被换时加 `environment`） |
+| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；对象 `{read?:{selector,what?,attr?}, extract?:{rows,fields,maxItems?,offset?,waitSettled?}}` = 动作成功后在同一 `after` 下回 `after.read`/`after.extract`（有界；失败只落子块 `ok:false` 不翻转动作 ok；非法形状/闭集越界 = `config_error` 且动作前拒绝）), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` / `page_builtins_clobbered`（抽池阶段主帧内建被换，零动作）；失败且池为空时响应另带 `readiness`，抽池阶段真有帧失败时另带 `attention`（内建被换时加 `environment`） |
 | `read` | `what`(`text/value/count/attr`), `selector`, `attr?` | `what,selector,value`（读不到 = `null`）；`text`/`value` 另带命中数事实 `matched_count?`（count 读不到则缺键）与 `matched_zero?`（命中 0 时 `true`，用来区分"不存在"与"存在但值为空"）；桥面 `read` 同样投影这两个事实（有界化后原样到达 Agent） | `config_error` |
-| `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行属性（**闭集**，见「extract 的 fields 闭集与 `@self`」节）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS）, `maxItems?`, `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
+| `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行自身属性（**闭集**）；`"selector@attr"` = 行内子元素属性（如 `".stars@aria-label"`）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS；见「extract 的 fields 闭集与 `@self`」节）, `maxItems?`, `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
 | `waitFor` | `signal`, `timeoutMs?`(缺省 15000), `pollMs?`(200) | `held,timeout_ms,elapsed_ms`；**超时且信号是单个 `css_*` 算子时**另有 `timeout_diagnostics`——见「waitFor 超时诊断：css 与 hint 不是一回事」节 | `config_error`（坏信号形状） |
 | `signal` | `signal` | `held,elapsed_ms` | `config_error` |
 | `snapshot` | `screenshot?`(缺省 true), `poolMax?`(120) | `snapshot_file,pool_file,screenshot_file?,counts` | `io_error` |
@@ -524,18 +524,26 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
 - 传输层的两个失败码（`transport_failed` / `page_builtins_clobbered`）与 `attention` /
   `environment` 证据块见 [AGENT_INTERFACE §3](AGENT_INTERFACE.md) 的「传输/就绪证据」节。
 
-### extract 的 fields 闭集与 `@self`（P0-B）
+### extract 的 fields 闭集、`@self` 与 `selector@attr`（P0-B）
 
-`fields` 的值形态不变（子 CSS / `"."` 行文本 / `"@…"` 取属性），`@` 面从"任意名字"收敛成**闭集**：
+`fields` 的值形态四种（子 CSS / `"."` 行文本 / `"@…"` 取属性 / `"selector@attr"` 取行内子元素属性），`@` 面从"任意名字"收敛成**闭集**：
 
-- **`"@self"`（新增伪属性）** = 该行元素自身的可见文本（`innerText`，trim），实现上归一成既有
+- **`"@self"`（伪属性）** = 该行元素自身的可见文本（`innerText`，trim），实现上归一成既有
   `"."`（抽取语义零新增）。需要"这一行的文本"就用它或 `"."`。
+- **`"selector@attr"`**（如 `".stars@aria-label"`）：在行内取 `selector` 首个匹配元素（与子 CSS 同口径：
+  文档序、shadow DOM 深查）并读 `attr`——星级 `aria-label` 这类"结构化信号在子元素上"的站点可按行批量读，
+  不必逐卡 `read attr`。`attr` 与 `@attr` 同白名单（真实 HTML 属性 / `data-*`）；`selector@self` 不支持
+  （会话入口报 `unknown_attr`）。拆分规则：以 `@` 开头仍是行自身 `@attr`；以 `text=`/`xpath=`/`css=`/
+  `id=`/`role=` 等引擎前缀开头不拆；否则取最后一个不在引号/方括号内的 `@`，前缀括号配对且非空、后缀为
+  合法属性名才成立，否则整串按原 CSS。`"."`/`:scope`/`@attr` 旧义不变。
 - `"@attr"` 只认真实 **HTML 属性**（大小写不敏感）+ `"@self"`；`data-*` 是唯一开放族，`aria-*`
   与 `on<event>` 按表枚举。**DOM 属性名不是 HTML 属性**——`@innerText` 这类入口即 `config_error`
   （`problems[]` 逐字段点名、`reason` 带闭集说明），不再静默返回空串；属性名合法但页面没有该属性
   仍是空串（与旧行为一致）。
 - 清单唯一出处：`src/app/session-extract-fields.ts` 的 `EXTRACT_ATTR_WHITELIST` /
   `EXTRACT_ATTR_CLOSED_SET_TEXT`。本文不复述清单（避免两处漂移）。
+- 预检：除 `"."`/`:scope`/`@attr` 外，`selector@attr` 只预检 `selector` 部分；`selector@attr` 求值在
+  `ctx-read` 共享（应用面 `ctx.extract`/`ctx.collect` 同样支持）。
 
 ### act 的同标签页导航事实（S3，`navProbeMs`）
 
@@ -570,7 +578,23 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
     `hint_candidates` 里可照抄的候选，`ref` 永不作动作地址。
 - `title` 只在 `post:true` 时截断到 200 字符（超长以 `…` 收尾）；缺省形状的旧值不变。
 - 回读失败/超时只让对应键缺省：`ok`/`changed`/`executed` 与停因都不因此变化。
-- 形状：`post` 非 boolean = `config_error`，且**在动作执行前**拒绝（不会先点再报错）。
+- **对象形态 `post:{read?, extract?}`**：动作成功后在同一 `after` 下回 `after.read` / `after.extract`，
+  让「act → 补读」两次往返合成一次（基础 `after` 仍缺省四键，不追加 `settled/region_text/admitted`）：
+  ```json
+  {"type":"act","op":"click","target":"More","post":{"read":{"selector":"#state","what":"text"},"extract":{"rows":".card","fields":{"title":".title"},"maxItems":20}}}
+  ```
+  - `after.read`：成功 `{ok:true,what,selector,attr?,value,matched_count?,matched_zero?,value_truncated?}`
+    （value ≤2000、selector ≤300、attr ≤100）；零命中记 `ok:false, code:"matched_zero", matched_zero:true,
+    value:null, matched_count:0`（独立 `read` 的 `ok:true,value:null,matched_zero:true` 口径不变）；失败
+    `{ok:false,code,reason,what,selector,attr?}`。
+  - `after.extract`：成功与独立 `extract` 同源（`rows/count/capped/max_items/blank_rows/settled…/offset?/total?/has_more?`）
+    加 `rows_truncated?/cells_truncated?`；投影 ≤20 行、每格 ≤2000 字符、整块 ≤12000 字符（`maxItems` 缺省 20、
+    显式 1..500；超限如实标 truncated、`count` 为投影行数）；失败 `{ok:false,code,reason,error?}`。
+  - 子块失败只落 `after.*.ok:false`，**绝不翻转动作 `ok`/证据**。对象 `post` 对
+    `click/check/fill/select/hover/scroll/set_range` 成功回执生效（`set_range` 原本无 `after`，仅对象 `post` 新增）。
+- 形状：`post` 非法（非 boolean/对象、数组、空对象、未知键、子形状非法、`fields` 闭集错误、`maxItems`/`offset`
+  越界、`what:"attr"` 缺 `attr`）= `config_error`，且**在动作执行前**拒绝（不会先点再报错）；`post:true`/`false`/
+  缺省旧形状逐字节不变。
 - 不新增池/槽值出口：`admitted` 只是 observe 已回元素的同一投影，掩码面与既有响应一致。
 
 ### act 落空时的最近命中提示（S4）

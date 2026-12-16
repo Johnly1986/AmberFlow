@@ -315,18 +315,45 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 
 `amberflow_session` 的 `act` 后置回读（`post`，缺省 `false`）：
 
-`act` 的 `after` 缺省只回 `url/counts/truncated/title`。`post:true` 让引擎把**本次动作后已经
-算出的**事实追加进同一个 `after`（不新增第二个事实源，也不新增 `post_state`）：
+`act` 的 `after` 缺省只回 `url/counts/truncated/title`。`post` 有三种形态：
 
-- `settled?:{settled,waited_ms,mutations}`：仅 `click`/`check`；来自执行器动作后的稳定门
-  `click_settled`（执行器没给该事实 = 键不出现，会话层不重算）。
-- `region_text?:string`：主 frame 正文，≤450 字符（复用决策面 `pageText`，长页保留头尾）。
-- `admitted?:Array<{label,hint}>`：≤5 条，来自本次回读的元素投影；`hint` 是同一份
-  `hint_candidates` 里可照抄的候选，`ref` 永不作动作地址。
-- `title` 只在 `post:true` 时截断到 200 字符（`…` 收尾）。
+1. **`post:true`**：让引擎把**本次动作后已经算出的**事实追加进同一个 `after`（不新增第二个事实源，
+   也不新增 `post_state`）：
+   - `settled?:{settled,waited_ms,mutations}`：仅 `click`/`check`；来自执行器动作后的稳定门
+     `click_settled`（执行器没给该事实 = 键不出现，会话层不重算）。
+   - `region_text?:string`：主 frame 正文，≤450 字符（复用决策面 `pageText`，长页保留头尾）。
+   - `admitted?:Array<{label,hint}>`：≤5 条，来自本次回读的元素投影；`hint` 是同一份
+     `hint_candidates` 里可照抄的候选，`ref` 永不作动作地址。
+   - `title` 只在 `post:true` 时截断到 200 字符（`…` 收尾）。
+2. **`post:{read?, extract?}`**（对象）：动作成功后在同一 `after` 下回 `after.read` / `after.extract`
+   ——一次动作带回后置数据，替代「act 后再起一轮 read/extract」（动作→观察的补读对在 A/B 里 ≥93%
+   必须补读）。基础 `after` 仍是缺省四键（**不**追加 `settled`/`region_text`/`admitted`、title 不按
+   `post:true` 截断）。子形状：
+   - `read`: `{selector, what?:"text"|"value"|"count"|"attr", attr?}`（`what` 缺省 `text`；`attr` 配
+     `what:"attr"` 必填）。成功 `after.read` = `{ok:true, what, selector, attr?, value, matched_count?,
+     matched_zero?, value_truncated?}`，读值 ≤2000 字符（超限带 `value_truncated:true`）、selector
+     ≤300、attr ≤100；失败 = `{ok:false, code, reason, what, selector, attr?}`。**零命中**（非 `count`）
+     记为 `ok:false, code:"matched_zero", matched_zero:true, value:null, matched_count:0`（后置读取
+     的用途是核对动作效果，选择器没命中必须失败可见；独立 `read` 的 `ok:true,value:null,matched_zero:true`
+     口径不变）。
+   - `extract`: `{rows, fields, maxItems?, offset?, waitSettled?}`（与 `extract` op 同一批合法键、同一份
+     `fields` 闭集校验，含 `selector@attr`）。成功 `after.extract` = 与独立 `extract` 同源的
+     `rows/count/capped/max_items/blank_rows/settled…/offset?/total?/has_more?` 加裁剪标记
+     `rows_truncated?/cells_truncated?`；投影上界 ≤20 行、每格 ≤2000 字符、整块 rows JSON ≤12000 字符
+     （超限如实标 truncated、`count` 为投影行数、裁剪时 `capped/has_more` 置 true；`maxItems` 缺省 20、
+     显式 1..500 交既有求值）；失败 = `{ok:false, code, reason, error?}`。
+   - **失败隔离**：`after.read`/`after.extract` 失败只落子块 `ok:false`（附 `code`/`reason`），**绝不
+     翻转动作的 `ok` 与动作证据**。对象 `post` 对 `click/check/fill/select/hover/scroll/set_range` 成功
+     回执生效（`set_range` 原本无 `after`，仅带对象 `post` 时新增）。
+3. **`post:false`/缺省**：`after` 的键集与值与之前逐字节一致（`post:true` 也只多旧七键，无 `read`/`extract`）。
+
 - 观察失败/超时只让对应键缺省，不改 `ok`/`changed`/`executed`，也不新增停因。
-- `post` 非 boolean = `config_error`，且在**动作执行前**拒绝。`post` 缺省/false 时 `after`
-  的键集与值与之前逐字节一致。
+- 形状：`post` 非法（非 boolean/对象、数组、空对象 `{}`、未知键、`read`/`extract` 子形状非法、
+  `fields` 闭集错误、`what` 闭集外、`maxItems`/`offset` 越界、`what:"attr"` 缺 `attr`）=
+  `config_error`，且在**动作执行前**拒绝（零动作、`--record` 无动作行、页面不动）。
+- 桥渲染：`after.read` 渲染为 `after.read: <what>(<selector>[, attr]) = "<value>"`（失败
+  `after.read: FAIL <code> — <subject> — <reason>`）；`after.extract` 渲染为
+  `after.extract: N row(s) (flags)` + 行 JSON（有界，超出给 `… +N more`）。
 
 `amberflow_session` 的**传输/就绪证据**（observe 与 act 共用；引擎给了才有，健康路径三个键都不出现）：
 
@@ -456,18 +483,29 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   稳定窗口内）行内有值 + settled:true；opt-out（窗口外）空值 + blank_rows>0 + settled 缺席；
   静态页 settled:true（双门首轮即稳 ≈ 零额外等待）。
 
-`amberflow_session` 的 `extract` 的 `fields` 闭集与 `@self`（P0-B）：
+`amberflow_session` 的 `extract` 的 `fields` 闭集、`@self` 与 `selector@attr`：
 
-- 值形态不变（子 CSS / `"."` / `"@…"`），新增正式伪属性 **`"@self"`** = 该行元素可见文本
-  （`innerText`，trim），实现上归一成既有 `"."`（抽取语义零新增）。需要行文本用 `@self` 或 `"."`。
+- 值形态四种：**子 CSS**（取子元素文本）/ **`"."`**（行文本）/ **`"@attr"`**（行自身属性）/
+  **`"selector@attr"`**（行内子元素属性，如 `".stars@aria-label"`：在行内取 `selector` 首个匹配元素
+  ——与子 CSS 同口径（文档序、shadow DOM 深查）——并读 `attr`）。新增正式伪属性 **`"@self"`** =
+  该行元素可见文本（`innerText`，trim），实现上归一成既有 `"."`（抽取语义零新增）。
+- **`selector@attr`**（additive）：`@` 面闭集与 `@attr` 同一份（`EXTRACT_ATTR_WHITELIST`/`data-*`），
+  未知属性名入口 `config_error`（`problems[]` 与 `@attr` 同形）。拆分规则：以 `@` 开头的串仍是行自身
+  `@attr`；以 `text=`/`xpath=`/`css=`/`id=`/`role=` 等 Playwright 引擎前缀开头的值不拆；否则取**最后
+  一个不在引号/方括号内**的 `@`，其前缀（selector）引号/圆括号/方括号配对且非空、后缀为非空合法属性名
+  才成立，否则整串按原 CSS。`"selector@self"` 不支持（会话入口报 `unknown_attr`）。旧 `"."`/`":scope"`/
+  `"@attr"` 语义不变。
 - `@` 面是**闭集**：只认真实 HTML 属性（大小写不敏感）+ `@self`；`data-*` 是唯一开放族，`aria-*`
   与 `on<event>` 按表枚举。**DOM 属性名不是 HTML 属性**——`@innerText` 这类入口即 `config_error`
   （`problems[]` 逐字段点名 + `reason` 带闭集说明），不再静默返回空串；属性名合法但页面没有该属性
   仍是空串（与旧行为一致）。
 - 清单唯一出处：`src/app/session-extract-fields.ts` 的 `EXTRACT_ATTR_WHITELIST` /
   `EXTRACT_ATTR_CLOSED_SET_TEXT`；文档不复述清单（防两处漂移）。
-- 作用面：**仅会话 `extract`**；应用脚本面 `ctx.extract` 的 `@attr` 口径未变（见
-  `docs/APP_SCRIPT_AUTHORING.md` §5 的 extract 口径）。
+- 作用面：`selector@attr` 求值在 `ctx-read` 共享（应用脚本面 `ctx.extract`/`ctx.collect` 也自动可用，
+  batch 快路径与旧逐行路径语义对齐）；`@` 白名单校验仍在会话 `extract` 入口（app 面 `@attr` 口径见
+  `docs/APP_SCRIPT_AUTHORING.md` §5）。
+- 预检：除 `"."`/`":scope"`/`"@attr"` 外，`selector@attr` 只预检 `selector` 部分（`bad_selector.selector`
+  为该部分）。
 
 `amberflow_session` 的 `observe` 树视图（`format:"tree"`，P1-B）：
 

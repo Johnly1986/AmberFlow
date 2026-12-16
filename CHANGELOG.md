@@ -4,6 +4,36 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 引擎侧走查效率：extract `selector@attr` + `act post` 对象后置回读
+
+- **`extract` 字段新增 `selector@attr`（行内子元素属性投影，additive）**：`fields: { stars: ".stars@aria-label" }`
+  在行内取 `selector` 首个匹配元素（文档序、shadow DOM 深查）并读 `attr`；`attr` 与 `@attr` 同一
+  `EXTRACT_ATTR_WHITELIST`/`data-*` 闭集，未知属性名入口 `config_error`；`selector@self` 不支持。拆分单源在
+  `session-extract-fields.ts`（`findSelectorAttrSplit`）：以 `@` 开头仍是行自身 `@attr`；`text=`/`xpath=`/`css=`/
+  `id=`/`role=` 等引擎前缀不拆；否则取最后一个不在引号/方括号内的 `@`，前缀括号配对且非空、后缀为合法属性名
+  才成立，否则整串按原 CSS。`ctx-read` 批量快路径与逐行 legacy 路径语义对齐（`selector@attr` 只预检 selector 部分）。
+  动机：真实评论卡星级 `aria-label` 在子元素 `.stars` 上、行自身没有——此前批量 extract 取不到，只能逐卡
+  `read attr`（A/B8 20 轮）。旧 `"."`/`:scope`/`@attr`/`@self` 语义逐字节不变。
+- **`act` 的 `post` 允许对象 `{read?, extract?}`（引擎侧 + 桥会话面，additive）**：动作成功后在同一次回执的
+  `after` 下回 `after.read` / `after.extract`，把「act → 补读」两轮合并为一轮（A/B6/A/B8 的 act→观察对中 ≥93%
+  必须补读）。`after.read`：`{ok,what,selector,attr?,value,matched_count?,matched_zero?,value_truncated?}`，读值
+  ≤2000、selector ≤300、attr ≤100；**零命中**记 `ok:false, code:"matched_zero"`（独立 `read` 的
+  `ok:true,value:null,matched_zero:true` 口径不变）。`after.extract` 与独立 extract 同源事实 + 投影上界
+  ≤20 行 / 每格 ≤2000 / 整块 ≤12000（超限 `rows_truncated`/`cells_truncated`；`maxItems` 缺省 20、显式 1..500）。
+  子块失败只落 `after.*.ok:false`，**不翻转动作 `ok`/证据**；非法 `post`（数组、`{}`、未知键、子形状/闭集/范围
+  越界、`what:"attr"` 缺 `attr`）= `config_error` 且**动作前**拒绝（零动作）。桥 `post` 参数 schema 为
+  `oneOf[boolean, object]`，`afterEvidence` 按 caps 有界复制（不重算），模型面渲染 `after.read:` / `after.extract:`。
+  `post:true`/`false`/缺省旧形状逐字节不变。支持 op：`click/check/fill/select/hover/scroll/set_range`（`set_range`
+  原无 `after`，仅对象 `post` 新增）。
+- **新非门禁 lane / 脚本**：`npm run verify:act-post`（真 `amber session` 子进程 + `fixtures/engine/pilot/act-post.html`：
+  `act click + post:{extract}` 一次 5×4=20/20、对照两轮→一轮、非法 `post` 零动作、后置失败不翻转、旧形状逐字节）；
+  `npm run verify:observe-yield`（5 张评论卡 bench：逐条 11 轮/6,414 chars vs 一次 extract 1 轮/1,435 chars；
+  `?more=1` 动作后观察合并 10→6 轮；`act post:true` 的 region_text 不能替代正文 1/5 的探针）；夹具 `review-cards.html`
+  改为真实形状（`aria-label` 只在子 `.stars`）。`bridge:test` +1 用例（83）；`prompt-hit` 描述 105 条 / 13,655 chars。
+- **文档**：`AGENT_INTERFACE.md` / `INTERACTIVE_SESSION.md` / `APP_SCRIPT_AUTHORING.md` 同步 `selector@attr` 与
+  `post` 对象/`after.read|extract` 形状、上界、零命中、失败隔离、动作前校验；`MAIN_DRIVER_IMPLEMENTATION_PLAN.md` §25
+  记录引擎侧天花板算术（N≈57 才 10×；A–E 叠加约 2.5–4×；10× 需多步批量 op）与 E1/E2 实测。
+
 ## [Unreleased] — hint 形状判别覆盖三个面 + 护栏/提示词纠偏
 
 - **hint 形状判别补齐两个面**：`15416cf` 只接了 act / session-act 面，**命令空间面**（`runDeclaredTargets`

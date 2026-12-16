@@ -2202,3 +2202,113 @@ A/B8 的 extract 12.7% 几乎全部来自 T1S70 一次 `extract rows=a` 回执 2
 3. 任务口径：**是否默认排除 Sponsored**、筛选档位缺失时**取最近档**（200→100、4.6→4.5）、是否要求紧凑笔记——这些是任务设计偏好，不是引擎能力。
 4. 可接受的**成功率/完整度下限**（当前 5/5 字段一致）与为省成本的让步边界。
 5. 是否为 act→观察批量、drive 详情段、工具集裁剪投入引擎/harness 改动（成本 vs 只走 app-first）。
+
+---
+
+## 25. 引擎侧重排：只考虑引擎侧优化
+
+> 用户约束：**只考虑引擎侧的优化**（AmberFlow 引擎/会话运行时/会话协议与桥的会话工具面）。
+> 排除：DSH harness 配置与 c0 工具 schema/workspace/skills、任务题面与口径（organic-only 等）、
+> app-first/录制工作流、部署偏好（默认 headful 等——除非作为引擎可控行为单独决策）。
+
+### 25.0 引擎侧天花板算术（先算）
+
+基线（§24）：N=225.5 轮、c0 24,768.5、a_eff 984.87、total 30.52M；**10× = 3.05M ⇔ N≈57**（a 减半 72；c0 减半 67）。
+非引擎杠杆（c0 瘦身、任务清理、app-first）已被排除，c0 与 a 只能在引擎自己可控的输出面上压。
+
+**引擎侧能做的是「每轮做更多 + 每轮回更少」**：
+| 引擎侧杠杆 | 机制 | 预期效果（外推，非实测） |
+|---|---|---|
+| A `extract` 子元素属性 `selector@attr` | 批量抽取能读子元素（星级 aria-label 等），不再逐卡 `read attr` | 解除 R2 批量抽取的真实阻塞；A/B8 有 20 轮星级复查可回收一部分 |
+| B `act post:{read|extract}` | 一次 act 同时带回后置 read/extract，省掉 93% 必须补读的观察轮 | 合并 54/62 对（N−25%）→ **1.3–1.5×**（理想全并） |
+| C 观察面批量/压缩（extract-first、read 批量、回执瘦身） | 同质记录 11→1 轮（bench 已证）；payload a 降 30–50% | N −20~30% + a −30% → **1.5–2.2×** |
+| D 引擎可控 limited-view 处理（检测→headful 重开/默认 headful） | 去掉 headless detour（77–93 轮） | **1.4–1.6×**（上界 2.4×） |
+| E drive 段（入口/筛选/详情） | 引擎内部多步决策，agent 只发 1 次 | 入口 1.6–2.6M 有实证；详情段 0 段完成（阻塞） |
+| F **多步批量会话原语（batch：一轮提交 k 个 op）** | 唯一能把 N 压到 ~40–70 的结构 | **潜在 5–15×**（bench 外推） |
+
+**A–E 叠加**（N≈150–180、a≈650–800）→ 约 **2.5–4×**；**10× 只能靠 F（batch）**——它需要扩会话协议
+（新 op + 桥工具面 + 契约/生成物），属产品/协议选择 → 留人决策（§25.3）。
+
+### 25.1 本轮预注册（E1/E2 两个引擎侧原型）
+
+- **E1 `extract` 字段语法 `selector@attr`（引擎侧）**
+  - 现状：字段值只支持 `.`/`:scope`（行文本）、`@attr`（**行自身**属性）、`selector`（子元素文本）。真实站点星级
+    aria-label 在子元素（`span[role=img]`），行自身没有 → 批量 `extract` 取不到，只能逐卡 `read attr`。
+  - 改：字段值增加 `selector@attr`（在**行内**取该 selector 首个元素并读 attr；attr 仍走 `EXTRACT_ATTR_WHITELIST`/`data-*`）；
+    旧三形态语义逐字节不变；批量快路径与旧路径语义对齐；错值仍 config_error。
+  - 验收：fixture 把 aria-label 只放子元素 `.stars`；`fields:{stars:".stars@aria-label"}` 20/20 且旧 `@aria-label`(row) 仍为空（不改旧义）；
+    `verify:observe-yield` 两跑一致；`verify:offline`/`verify:runtime:offline`/`prompt-hit`/`maintain:check`/`tsc` 不回归。
+- **E2 `act post` 对象（引擎侧）**
+  - 现状：`post:true` 只回 counts/url/title/region_text/admitted；正文仍需另起 `read`/`extract` 一轮（≥93% 的 post-act 观察必须补读）。
+  - 改：`post` 允许对象 `{ "read": {selector, what?, attr?}, "extract": {rows, fields, maxItems?, offset?} }`（可与 true/false 并存）；
+    动作成功后在同一回执的 `after` 下回 `read`/`extract` 结果（有界；失败不翻转动作 ok；非法形状在动作前 config_error）；
+    桥面透传 `post` 并渲染 `after.read`/`after.extract`；`post:true`/false 旧形状逐字节不变。
+  - 验收：fixture（5 卡 + More 展开）上，一次 act `post:{extract}` 取回该卡字段；bench：C1（5×act+5×read=10 轮）→ 5 轮；
+    C3（5×(act post extract)）vs C2（5 act + 1 extract=6 轮）；bridge:test 新增 post 对象断言；旧 post 形状不回归。
+- **kill**：E1/E2 在 bench 上无轮数/字段收益，或破坏既有契约/生成物/lane → 撤销并如实报告。
+- 明确不做（本轮）：扩 `batch` 新 op（§25.3 决策 1）、默认 headful/自动重开（决策 2）、drive 详情段（决策 3）、
+  c0/harness 层（范围外）。
+
+### 25.2 结果（E1 + E2 已落地）
+
+**E1 `extract` 字段 `selector@attr`（引擎侧，additive）**
+
+| 文件 | 内容 |
+|---|---|
+| `src/app/session-extract-fields.ts` | 唯一拆分母 `findSelectorAttrSplit` + 求值分类 `parseExtractFieldTarget`；`normalizeExtractFields` 支持 `selector@attr` 校验（未知属性名同 `@attr` 闭集 `unknown_attr`）；`selector@self` 不支持；闭集文案补 `selector@attr` |
+| `src/app/ctx-read.ts` | `tryBatchExtractRows`（页内快路径）与 `extractRowsLegacy`（语义源）共用拆分母；`selector@attr` 只预检 `selector` 部分；`:scope` 自匹配 / 行自身 shadowRoot 深查对齐 legacy |
+| `tools/verify-observe-yield.ts` + `fixtures/engine/pilot/review-cards.html` | 夹具改为**真实形状**（`aria-label` 只在子 `.stars`，行上不再镜像）；B 字段改 `.stars@aria-label`；新增行内子元素/`span[role=img]@aria-label`/PW-only legacy 回退/闭集拒入探针 |
+| `package.json` | 新增 `verify:observe-yield`（lane 非门禁） |
+
+- 实测：B（一次 `extract`）`rounds=1, chars=1,435, 字段 20/20`（A 逐条 `11 轮 / 6,414 chars`）；**行内子元素探针**
+  `rows="article.review .meta", fields:{stars:"@aria-label"}` 仍 5/5 空（旧行语义未变）、同形 `.stars@aria-label` 5/5 取到；
+  `@innerText`/`.stars@innerText` 均 `config_error`；batch vs legacy 对拍全一致（真实 chromium：`.stars@aria-label`、
+  `span[role=img]@aria-label`、`:scope`、shadow host、非法选择器同错）。
+- 意义：解除 §24 的 R2 阻塞——真实站点星级这类**子元素属性**现在可以一次批量 extract 读走，不必逐卡 `read attr`
+  （A/B8 有 20 轮只用来复查星级）。
+
+**E2 `act post` 对象 `{read?, extract?}`（引擎侧 + 桥会话面，additive）**
+
+| 文件 | 内容 |
+|---|---|
+| `src/app/session-act-post.ts`（新） | `parseActPost` 动作**前**校验（非 boolean/对象、数组、`{}`、未知键、子形状/闭集/范围越界 → `config_error` 零动作）；`runActPost` 动作**后**执行并做有界投影 |
+| `src/app/session-runtime-evidence.ts` / `session-runtime.ts` / `session-act-scroll.ts` | `observeAfter` 合并 `after.read`/`after.extract`（失败只落子块 `ok:false`，不翻转动作 ok）；`doAct` 注入 `doRead`/`doExtract` 执行器；`set_range`/scroll 成功同样支持对象 `post` |
+| `src/support/session-contract.ts` + 生成物 | `SESSION_EVIDENCE_CAP_TABLE.after` 追加 `read`/`extract` 字段与 caps（readValue 2000 / selector 300 / attr 100；extract ≤20 行 / 每格 ≤2000 / 整块 ≤12000；code 64 / reason 1000） |
+| 桥 `session.ts` / `index.ts` | `post` 允许 boolean 或对象（子形状交引擎校验）；`afterEvidence` 有界复制 `after.read`/`after.extract`（不重算）；`post` 参数 schema `oneOf[boolean, object]` + 描述；`renderAfterRead`/`renderAfterExtract` 在 act 普通/`set_range` 分支渲染（旧路径无这两键 = 输出空串） |
+| 新 lane `tools/verify-act-post.ts` + 夹具 `fixtures/engine/pilot/act-post.html` + `package.json` `verify:act-post` + `bridge:test` 新用例 | 五条验收断言 |
+| `docs/AGENT_INTERFACE.md` / `docs/INTERACTIVE_SESSION.md` / `docs/APP_SCRIPT_AUTHORING.md` | 同步 `selector@attr` 与 `post` 对象/`after.read|extract` 形状、上界、零命中、失败隔离 |
+
+- 实测（真 `amber session` 子进程 + 夹具，`verify:act-post` 两次稳定过）：`act click + post:{extract}` **一次回执
+  5 行×4 字段 = 20/20**，对照「act + 独立 extract」两轮 → **轮数 2→1、字段逐字节一致**；`post:{read text/attr}`、
+  组合 `read+extract`、缺省 `what=text` 正确；6 种非法 `post` 全 `config_error` 且**页面未动**（`#state` 仍 closed、
+  `--record` 0 动作行）；后置 read 零命中 / 后置 extract 非法 CSS 均 `after.*.ok:false` 动作仍 `ok:true`；
+  `post:true` 仅旧七键、`post:false` 与缺省 `after` **JSON 逐字节相等**（改动前后整包响应 SHA256 剔除计时字段后
+  5/5 恒等）。
+- 桥面：`bridge:test` **83/83**（含新 post 对象透传/有界复制/渲染/失败不翻转动作）；`node --experimental-strip-types tools/verify-act-post.ts`
+  OK；`bridge:drift`、`session-contract:check` 一致；`prompt-hit` 105 desc / 13,655 chars / >800: 0；`maintain:check` **0 warn**。
+- 回执口径：`post:{...}` 基础 `after` 仍是缺省四键（不附带 `settled/region_text/admitted`、title 不按 `post:true`
+  截断）；`after.read` 零命中按后置语义记 `ok:false, code:"matched_zero"`（独立 `read` 的 `ok:true` 不变）。
+
+**叠加与边界（外推，非实测）**
+
+- 引擎侧可做的：A `selector@attr`（解除批量抽取阻塞）+ B `act post` 对象（合并 act→观察，乐观 24–27% → **1.3–1.4×**）
+  + C 观察批量/回执瘦身（bench 11→1 轮、chars 4.5× → **1.5–2.2×**）+ D 引擎可控 limited-view 处理（**1.4–1.6×**，上界 2.4×）
+  + E drive 段（入口有实证、详情阻塞）。**A–E 叠加约 2.5–4×**（N≈150–180、a≈650–800）。
+- **10×（N≈57）仍需多步批量会话原语（F：一轮提交 k 个 op）**——那是扩会话协议/桥工具面的产品决策（§25.3），
+  本批未做。
+- 本轮未跑真实站点 A/B（E1/E2 用确定性 bench/lane 验证；对真实 A/B 轮数的收益是外推）。
+- 未改：harness 层 c0（范围外）、默认 headful/自动重开（决策 2）、drive 详情段（决策 3）、多步 batch op（决策 1）。
+
+### 25.3 留给人定的引擎侧产品选择
+
+1. **是否扩会话协议加「多步批量 op」（F）**——引擎侧唯一能把 N 压到 ~40–70 的结构（潜在 5–15×）；代价是
+   新 op/桥工具面/契约/生成物/错误语义与安全（批量里某步失败怎么停）设计与实现量。列为 10× 的引擎侧入口。
+2. **引擎是否默认 headful / 受限视图自动重开**（D）：去掉 headless detour（A/B6 84 轮尝试、A/B8 77）——
+   节省估算 1.4–1.6×；属部署/引擎行为偏好（资源、反爬与体验）。
+3. **drive 详情段**（E）：每店 Reviews+展开 30–40 轮（6.4–9.8M）潜力，但当前 0 段完成（step-0 弃权、
+   needs_value、收据无 actions、无 final_signal）；要先决定是否投入把详情段做通。
+4. **`act post` 的投影策略**：`after.extract` 目前固定投影 ≤20 行/≤12000 字符（超限截断并标
+   `rows_truncated`），`maxItems` 可到 500；要不要改为「`maxItems` 严格 ≤20 直接 config_error」或
+   「不截断、只按 `maxItems`」？属回执大小 vs 完整性的偏好。
+5. **是否把对象 `post` 的 `settled/region_text/admitted` 一并带上**（当前只有 `post:true` 带）——
+   会加大回执；默认不带是小回执取向。
