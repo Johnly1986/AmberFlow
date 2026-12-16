@@ -23,6 +23,7 @@ import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { HintMemoryLike } from "../model/hint-memory.ts";
 import type { Ctx } from "./ctx.ts";
 import { errMsg, intIn, nonEmpty, type SessionActOp, type SessionOptions } from "./session-runtime-contract.ts";
+import { parseActPost, runActPost, type ActPostExecutors } from "./session-act-post.ts";
 
 /**
  * 弱档旁路命中事实 → act 响应的歧义/撞词字段（只读回显，不改解析与执行）。
@@ -181,15 +182,16 @@ export async function failureScreenshot(outDir: string, log: (line: string) => v
 }
 
 /**
- * act 请求的可选后置回读开关（`post`，缺省 false）。
+ * act 请求的可选后置回读（`post`，缺省 false）：`true` = 既有区域/候选回读；对象 =
+ * `{read?, extract?}`，动作成功后在同一 `after` 里带回子块。
  *
- * 非法值（非 boolean）= 结构化 `config_error`，与 `onAmbiguous` 同一纪律：不静默取缺省。
- * 调用方必须在**动作执行前**调用它——回执阶段才发现参数错会变成"先点再报错"。
+ * 非法值（非 boolean / 非合法对象 / 未知键 / 闭集越界）= 结构化 `config_error`，与
+ * `onAmbiguous` 同一纪律：不静默取缺省。调用方必须在**动作执行前**调用它——回执阶段才
+ * 发现参数错会变成"先点再报错"。
  */
 export function actPostProblem(req: Record<string, unknown>): Record<string, unknown> | null {
-  const raw = req["post"];
-  if (raw === undefined || typeof raw === "boolean") return null;
-  return { ok: false, code: "config_error", reason: `act.post must be a boolean (got ${JSON.stringify(raw)})` };
+  const parsed = parseActPost(req["post"]);
+  return parsed.ok ? null : parsed.problem;
 }
 
 /** `after` 块的 cap 与形状（唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after`）。 */
@@ -270,25 +272,31 @@ export interface AfterEvidenceOptions {
   clickSettled?: ClickSettleEvidence;
   /** 主 frame 取文（`region_text`）；缺省 = 不取该键。 */
   page?: () => Promise<PageLike>;
+  /** `post:{read|extract}` 的执行器（会话层注入 doRead/doExtract）；缺省 = 不执行对象后置读取。 */
+  post?: ActPostExecutors;
 }
 
 /** 动作后的有界回读（缺省开）：只给 counts/url/title，不返回元素明细（明细请显式 observe）。 */
 export async function observeAfter(
   ctx: Ctx, req: Record<string, unknown>, opts: AfterEvidenceOptions = {},
 ): Promise<Record<string, unknown>> {
-  if (req["observeAfter"] === false) return {};
+  const observeOff = req["observeAfter"] === false;
+  const postRaw = req["post"];
+  const postObject = typeof postRaw === "object" && postRaw !== null && !Array.isArray(postRaw);
+  if (observeOff && !postObject) return {};
   // post 缺省/false：旧键集与旧值逐字节不变（title 的 cap 也只在 post:true 生效）。
-  const post = req["post"] === true;
-  try {
-    const result = await ctx.observe({ max: 40 });
-    const title = post && result.title !== undefined
-      ? clipText(result.title, AFTER_CAPS.titleMaxChars)
-      : result.title;
-    const settled = post ? settledFact(opts.clickSettled) : undefined;
-    const regionText = post ? await regionTextOf(opts.page) : undefined;
-    const admitted = post && Array.isArray(result.elements) ? admittedFacts(result.elements) : undefined;
-    return {
-      after: {
+  const post = postRaw === true;
+  let after: Record<string, unknown> | undefined;
+  if (!observeOff) {
+    try {
+      const result = await ctx.observe({ max: 40 });
+      const title = post && result.title !== undefined
+        ? clipText(result.title, AFTER_CAPS.titleMaxChars)
+        : result.title;
+      const settled = post ? settledFact(opts.clickSettled) : undefined;
+      const regionText = post ? await regionTextOf(opts.page) : undefined;
+      const admitted = post && Array.isArray(result.elements) ? admittedFacts(result.elements) : undefined;
+      after = {
         url: result.url,
         counts: result.counts,
         truncated: result.truncated,
@@ -296,11 +304,17 @@ export async function observeAfter(
         ...(settled === undefined ? {} : { settled }),
         ...(regionText === undefined ? {} : { region_text: regionText }),
         ...(admitted === undefined ? {} : { admitted }),
-      },
-    };
-  } catch {
-    return {}; // 回读失败不影响动作事实（动作已经发生）
+      };
+    } catch {
+      after = undefined; // 回读失败不影响动作事实（动作已经发生）
+    }
   }
+  // post 对象：动作成功后的后置 read/extract（失败只落进子块 ok:false，不改动作/不抛）。
+  if (postObject) {
+    const extra = await runActPost(postRaw, opts.post);
+    if (Object.keys(extra).length > 0) after = { ...(after ?? {}), ...extra };
+  }
+  return after === undefined ? {} : { after };
 }
 
 export function signalSpec(req: Record<string, unknown>): { ok: true; spec: Record<string, unknown> } | { ok: false; resp: Record<string, unknown> } {

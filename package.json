@@ -83,6 +83,7 @@
     "verify:pilot": "node --experimental-strip-types tools/verify-pilot.ts",
     "verify:refine-goal": "node --experimental-strip-types tools/verify-refine-goal.ts",
     "verify:observe-yield": "node --experimental-strip-types tools/verify-observe-yield.ts",
+    "verify:act-post": "node --experimental-strip-types tools/verify-act-post.ts",
     "verify:nav-error": "node --experimental-strip-types tools/verify-nav-error.ts",
     "verify:parity": "node --experimental-strip-types tools/verify-parity.ts",
     "verify:decision-context": "node --experimental-strip-types tools/verify-decision-context.ts",

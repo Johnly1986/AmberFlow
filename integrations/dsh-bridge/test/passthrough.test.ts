@@ -2224,6 +2224,8 @@ test('act after：post:true 追加有界后置回读；缺省时旧形状逐字�
     assert.equal(off.ok, true)
     assert.deepEqual(off.after, legacyAfter, 'default post keeps the legacy after byte for byte')
     assert.deepEqual(Object.keys(off.after as Record<string, unknown>).sort(), ['counts', 'title', 'truncated', 'url'])
+    const paused = await h.call({ op: 'act', act_op: 'click', target: 'postoff-target', post: false })
+    assert.deepEqual(paused.after, legacyAfter, 'post:false keeps the legacy after byte for byte')
   })
 })
 
@@ -2233,6 +2235,128 @@ test('act post：非法值 = config_error（动作前拒绝）', async () => {
     assert.equal(r.ok, false)
     assert.equal(r.code, 'config_error')
     assert.match(String(r.reason), /post must be a boolean/)
+    const arr = await h.call({ op: 'act', act_op: 'click', target: 'never-runs', post: [] as unknown as boolean })
+    assert.equal(arr.ok, false)
+    assert.equal(arr.code, 'config_error')
+    assert.match(String(arr.reason), /post must be a boolean or an object/)
+  })
+})
+
+test('act post 对象：{read}/{extract} 透传引擎并在 after 有界复制 + 模型可见渲染', async () => {
+  const legacyAfter = {
+    url: 'http://fixture.local/next',
+    counts: { elements: 7, admitted: 5, omitted: 2 },
+    truncated: false,
+    title: 'legacy-title',
+  }
+  const longValue = 'v'.repeat(2500)
+  const longSelector = 's'.repeat(400)
+  const longCell = `t0-${'x'.repeat(2500)}`
+  const rows = Array.from({ length: 25 }, (_, i) => ({ title: i === 0 ? longCell : `t${i}-${'x'.repeat(2500)}` }))
+  await withHarness({
+    routes: [
+      {
+        // 请求行必须逐字节带上对象 post——证明桥未在本地拒绝/改写对象，而是透传给引擎。
+        type: 'act', targetIncludes: 'postobj-read',
+        lineIncludes: '"post":{"read":{"selector":"#state","what":"text"}}',
+        respond: {
+          ok: true, op: 'click', target: 'postobj-read', executed: true, ref: 'e1', how: 'clicked',
+          changed: true, url: 'http://fixture.local/next',
+          after: {
+            ...legacyAfter,
+            read: {
+              ok: true, what: 'text', selector: longSelector, value: longValue,
+              matched_count: 2,
+            },
+          },
+        },
+      },
+      {
+        type: 'act', targetIncludes: 'postobj-extract',
+        lineIncludes: '"post":{"extract":{"rows":".card","fields":{"title":".title"}}}',
+        respond: {
+          ok: true, op: 'click', target: 'postobj-extract', executed: true, ref: 'e2', how: 'clicked',
+          changed: true, url: 'http://fixture.local/next',
+          after: {
+            ...legacyAfter,
+            extract: {
+              ok: true, rows, count: 25, capped: false, max_items: 25, blank_rows: 0,
+              settled: true, scroll_settled: true, offset: 0, total: 25, has_more: false,
+            },
+          },
+        },
+      },
+      {
+        type: 'act', targetIncludes: 'postobj-fail',
+        lineIncludes: '"post":{"read":{"selector":"#nope"}}',
+        respond: {
+          ok: true, op: 'click', target: 'postobj-fail', executed: true, ref: 'e3', how: 'clicked',
+          changed: true, url: 'http://fixture.local/next',
+          after: {
+            ...legacyAfter,
+            read: {
+              ok: false, code: 'matched_zero', reason: 'post read text(#nope) matched 0 elements',
+              what: 'text', selector: '#nope', value: null, matched_count: 0, matched_zero: true,
+            },
+          },
+        },
+      },
+    ],
+  }, async (h) => {
+    const readRun = await h.call({
+      op: 'act', act_op: 'click', target: 'postobj-read',
+      post: { read: { selector: '#state', what: 'text' } },
+    })
+    assert.equal(readRun.ok, true)
+    const readAfter = readRun.after as Record<string, unknown>
+    const read = readAfter.read as Record<string, unknown>
+    assert.equal(read.ok, true)
+    assert.equal(read.what, 'text')
+    assert.equal(String(read.selector).length, 300, 'after.read.selector is capped at 300')
+    assert.equal(String(read.value).length, 2000, 'after.read.value is capped at 2000')
+    assert.equal(read.value_truncated, true, 'a capped read value is flagged')
+    assert.equal(read.matched_count, 2)
+    assert.equal('ref' in read, false, 'no invented keys in after.read')
+    const readText = renderSessionResult(readRun)
+    assert.ok(readText.includes('after.read: text('), 'render shows the read subject')
+    assert.ok(readText.includes('(truncated)'), 'render marks the capped value')
+    assert.ok(readText.length < 6000, `read rendering stays bounded (got ${readText.length})`)
+
+    const extractRun = await h.call({
+      op: 'act', act_op: 'click', target: 'postobj-extract',
+      post: { extract: { rows: '.card', fields: { title: '.title' } } },
+    })
+    assert.equal(extractRun.ok, true)
+    const extractAfter = extractRun.after as Record<string, unknown>
+    const extract = extractAfter.extract as Record<string, unknown>
+    assert.equal(extract.ok, true)
+    const kept = extract.rows as Array<Record<string, unknown>>
+    assert.ok(kept.length >= 1 && kept.length <= 20, `after.extract rows are capped (got ${kept.length})`)
+    assert.ok(JSON.stringify(kept).length <= 12000, `after.extract rows stay within 12000 chars (got ${JSON.stringify(kept).length})`)
+    assert.equal(extract.rows_truncated, true, 'row truncation is visible')
+    assert.equal(extract.cells_truncated, true, 'cell truncation is visible')
+    assert.equal(String(kept[0]?.title).length, 2000, 'extract cells are capped at 2000')
+    assert.equal(extract.count, 25, 'engine count fact is copied, not recomputed')
+    assert.equal(extract.max_items, 25)
+    assert.equal(extract.settled, true)
+    const extractText = renderSessionResult(extractRun)
+    assert.ok(extractText.includes('after.extract: 25 row(s)'), 'render shows the extract count')
+    assert.ok(extractText.includes('rows truncated') && extractText.includes('cells truncated'), 'render flags truncation')
+    assert.ok(extractText.includes('"title":"t0-'), 'render includes the extracted rows')
+    assert.ok(extractText.length < 20000, `extract rendering stays bounded (got ${extractText.length})`)
+
+    const failRun = await h.call({
+      op: 'act', act_op: 'click', target: 'postobj-fail',
+      post: { read: { selector: '#nope' } },
+    })
+    assert.equal(failRun.ok, true, 'a failed post read never flips the action ok')
+    assert.equal(failRun.executed, true)
+    assert.equal(failRun.code, undefined)
+    const failRead = (failRun.after as Record<string, unknown>).read as Record<string, unknown>
+    assert.equal(failRead.ok, false)
+    assert.equal(failRead.code, 'matched_zero')
+    const failText = renderSessionResult(failRun)
+    assert.ok(failText.includes('after.read: FAIL matched_zero'), 'render surfaces the failed post read')
   })
 })
 

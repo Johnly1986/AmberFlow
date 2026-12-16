@@ -274,7 +274,7 @@ export const SESSION_HANDOFF_CAP_TABLE = [
 export const SESSION_EVIDENCE_CAP_TABLE = {
   after: {
     bridgeKey: "after",
-    fields: ["url", "counts", "truncated", "title", "settled", "region_text", "admitted"],
+    fields: ["url", "counts", "truncated", "title", "settled", "region_text", "admitted", "read", "extract"],
     titleMaxChars: 200,
     regionTextMaxChars: 450,
     admittedMaxItems: 5,
@@ -282,7 +282,18 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
     admittedHintMaxChars: 200,
     /** `settled` 的形状（键数固定）：`{settled, waited_ms, mutations}`。 */
     settledFields: ["settled", "waited_ms", "mutations"],
-    note: "act 后的有界回读：url/counts/truncated 与既有形状逐字节一致；post:true 才追加 settled（仅 click/check，执行器稳定门实测）、region_text（主 frame，≤450）与 admitted（≤5 条 {label,hint}；hint 可照抄，ref 永不作动作地址），title 也只在 post:true 截断到 200——缺省 post 的形状与旧值不变",
+    /** `post:{read}` 的读值界（与桥 `read` 的 READ_MAX_CHARS 同口径；超限 `value_truncated:true`）。 */
+    readValueMaxChars: 2000,
+    readSelectorMaxChars: 300,
+    readAttrMaxChars: 100,
+    /** `post:{extract}` 投影界：最多保留 20 行、每格 ≤2000 字符、整块 rows JSON ≤12000 字符。 */
+    extractMaxRows: 20,
+    extractCellMaxChars: 2000,
+    extractMaxChars: 12000,
+    /** `after.read` / `after.extract` 失败面的 `code` / `reason` 字符界（与桥 failure 的 1000 同口径）。 */
+    postCodeMaxChars: 64,
+    postReasonMaxChars: 1000,
+    note: "act 后的有界回读：url/counts/truncated 与既有形状逐字节一致；post:true 才追加 settled（仅 click/check，执行器稳定门实测）、region_text（主 frame，≤450）与 admitted（≤5 条 {label,hint}；hint 可照抄，ref 永不作动作地址），title 也只在 post:true 截断到 200——缺省 post 的形状与旧值不变；post:{read|extract} 才追加 after.read（读值 ≤2000、selector ≤300、attr ≤100；零命中 = ok:false, code:matched_zero）与 after.extract（≤20 行、每格 ≤2000、整块 ≤12000 字符；超限带 rows_truncated/cells_truncated），子块失败只体现在 after.read.ok:false / after.extract.ok:false，不翻转动作 ok",
   },
   consult: {
     bridgeKey: "consult",

@@ -200,6 +200,28 @@ export interface SessionListRow {
   evidence_dir: string
 }
 
+/** act `post` 对象的 `read` 子形状（与引擎 `after.read` 同一个字段面；桥只透传、引擎校验）。 */
+export interface SessionPostReadArgs {
+  selector: string
+  what?: BridgeReadWhat
+  attr?: string
+}
+
+/** act `post` 对象的 `extract` 子形状（与引擎 `after.extract` 同一个字段面；桥只透传、引擎校验）。 */
+export interface SessionPostExtractArgs {
+  rows: string
+  fields: Record<string, unknown>
+  maxItems?: number
+  offset?: number
+  waitSettled?: boolean
+}
+
+/**
+ * act 的可选后置回读：boolean 走既有 `post:true/false` 形状；对象
+ * `{read?, extract?}` 透传给引擎，动作成功后在同一 `after` 里带回子块。
+ */
+export type SessionPostArgs = boolean | { read?: SessionPostReadArgs; extract?: SessionPostExtractArgs }
+
 export interface SessionToolArgs {
   op?: string
   session_id?: string
@@ -229,9 +251,11 @@ export interface SessionToolArgs {
   /**
    * act 的可选后置回读（缺省 false）：true = `after` 追加执行器稳定门 `settled`（仅
    * click/check）、`region_text`（主 frame）与 `admitted`（≤5 条可照抄 {label,hint}），
-   * `title` 截断到 200。缺省 = 旧 `after` 形状与旧值逐字节不变。
+   * `title` 截断到 200；对象 = `{read?, extract?}`，动作成功后在同一 `after` 下回
+   * `after.read`/`after.extract`（有界；失败只体现在子块 ok:false，不翻转动作 ok）。
+   * 缺省 = 旧 `after` 形状与旧值逐字节不变。
    */
-  post?: boolean
+  post?: SessionPostArgs
   /**
    * act `fill`/`select`（string）/ `set_range`（`{value:number}` 或 `{percent:0..100}`，二选一）
    * / drive_command `resume`。原样透传，桥不猜值。
@@ -1380,12 +1404,13 @@ export class SessionManager {
       }
       body['rehydrateRescan'] = true
     }
-    // 后置回读 opt-in（缺省不传 = 引擎缺省 false）。形状先校验：非 boolean 在**发出动作前**
-    // 拒绝，绝不让"先点再报错"发生（引擎侧还有同一份校验，这里是桥面早停）。
+    // 后置回读 opt-in（缺省不传 = 引擎缺省 false）。形状先校验：既非 boolean 也非合法对象
+    // 在**发出动作前**拒绝，绝不让"先点再报错"发生。对象内部的子形状/闭集由引擎在动作前
+    // 校验（桥只透传，不复制求值语义）。
     const post: unknown = args.post
     if (post !== undefined) {
-      if (typeof post !== 'boolean') {
-        throw new SessionToolError('config_error', `post must be a boolean (got ${JSON.stringify(post)})`)
+      if (typeof post !== 'boolean' && !isObj(post)) {
+        throw new SessionToolError('config_error', `post must be a boolean or an object {read?, extract?} (got ${JSON.stringify(post)})`)
       }
       body['post'] = post
     }
@@ -1454,7 +1479,8 @@ export class SessionManager {
    * 的生成物）。
    *
    * 缺键不补：引擎没给 = 桥不发明；`post` 缺省时 title 与旧值逐字节一致（cap 只服务
-   * post:true 的新形状，不改旧回执）；`admitted` 的 hint 是可照抄的候选，`ref` 永不作动作地址。
+   * post:true 的新形状，不改旧回执）；`admitted` 的 hint 是可照抄的候选，`ref` 永不作动作地址；
+   * 对象 `post` 的 `after.read` / `after.extract` 走各自的 cap 复制（不重算、不补键）。
    */
   private afterEvidence(raw: unknown, post: boolean): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
@@ -1492,7 +1518,98 @@ export class SessionManager {
       }
       if (rows.length > 0) out['admitted'] = rows
     }
+    if (isObj(raw['read'])) {
+      const read = this.postReadEvidence(raw['read'])
+      if (read !== undefined) out['read'] = read
+    }
+    if (isObj(raw['extract'])) {
+      const extract = this.postExtractEvidence(raw['extract'])
+      if (extract !== undefined) out['extract'] = extract
+    }
     return out
+  }
+
+  /**
+   * `after.read` 的有界复制（`SESSION_EVIDENCE_CAP_TABLE.after` 的 cap 生成物为唯一出处）：
+   * `value` ≤ `readValueMaxChars`（超限带 `value_truncated:true`），selector/attr/code/reason
+   * 同表有界；非字符串标量只做有限性/取整。不重算、不补键（引擎没给 = 桥不发明）。
+   */
+  private postReadEvidence(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+    const out: Record<string, unknown> = {}
+    if (typeof raw['ok'] === 'boolean') out['ok'] = raw['ok']
+    if (typeof raw['code'] === 'string') out['code'] = clip(raw['code'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
+    if (typeof raw['reason'] === 'string') out['reason'] = clip(raw['reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postReasonMaxChars)
+    if (typeof raw['what'] === 'string' && (BRIDGE_READ_WHATS as readonly string[]).includes(raw['what'])) out['what'] = raw['what']
+    if (typeof raw['selector'] === 'string') out['selector'] = clip(raw['selector'], BRIDGE_EVIDENCE_AFTER_CAPS.readSelectorMaxChars)
+    if (typeof raw['attr'] === 'string') out['attr'] = clip(raw['attr'], BRIDGE_EVIDENCE_AFTER_CAPS.readAttrMaxChars)
+    const value = raw['value']
+    if (typeof value === 'string') {
+      out['value'] = clip(value, BRIDGE_EVIDENCE_AFTER_CAPS.readValueMaxChars)
+      if (value.length > BRIDGE_EVIDENCE_AFTER_CAPS.readValueMaxChars || raw['value_truncated'] === true) out['value_truncated'] = true
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      out['value'] = value
+    } else if (typeof value === 'boolean' || value === null) {
+      out['value'] = value
+    }
+    if (typeof raw['matched_count'] === 'number' && Number.isFinite(raw['matched_count'])) {
+      out['matched_count'] = Math.max(0, Math.round(raw['matched_count']))
+    }
+    if (raw['matched_zero'] === true) out['matched_zero'] = true
+    return Object.keys(out).length > 0 ? out : undefined
+  }
+
+  /**
+   * `after.extract` 的有界复制（cap 唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after` 生成物）：
+   * 行数 ≤ `extractMaxRows`、每格 ≤ `extractCellMaxChars`、rows 整块 ≤ `extractMaxChars`；
+   * 发生在桥面的裁剪以 `rows_truncated` / `cells_truncated` 如实标出，引擎事实（count/
+   * capped/max_items/blank_rows/settled…/offset/total/has_more）原样复制、不重算。
+   */
+  private postExtractEvidence(raw: Record<string, unknown>): Record<string, unknown> | undefined {
+    const out: Record<string, unknown> = {}
+    if (typeof raw['ok'] === 'boolean') out['ok'] = raw['ok']
+    if (typeof raw['code'] === 'string') out['code'] = clip(raw['code'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
+    if (typeof raw['reason'] === 'string') out['reason'] = clip(raw['reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postReasonMaxChars)
+    if (typeof raw['error'] === 'string') out['error'] = clip(raw['error'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
+    let rowsTruncated = raw['rows_truncated'] === true
+    let cellsTruncated = raw['cells_truncated'] === true
+    if (Array.isArray(raw['rows'])) {
+      const rows: Array<Record<string, unknown>> = []
+      let used = 0
+      for (const entry of raw['rows']) {
+        if (rows.length >= BRIDGE_EVIDENCE_AFTER_CAPS.extractMaxRows) { rowsTruncated = true; break }
+        if (!isObj(entry)) continue
+        const row: Record<string, unknown> = {}
+        for (const [key, value] of Object.entries(entry)) {
+          if (typeof value === 'string') {
+            const clipped = clip(value, BRIDGE_EVIDENCE_AFTER_CAPS.extractCellMaxChars)
+            if (clipped.length !== value.length) cellsTruncated = true
+            row[key] = clipped
+          } else if (typeof value === 'number' && Number.isFinite(value)) {
+            row[key] = value
+          } else if (typeof value === 'boolean' || value === null) {
+            row[key] = value
+          }
+        }
+        const size = JSON.stringify(row).length + 2
+        if (used + size > BRIDGE_EVIDENCE_AFTER_CAPS.extractMaxChars - 2) { rowsTruncated = true; break }
+        rows.push(row)
+        used += size
+      }
+      out['rows'] = rows
+    }
+    if (typeof raw['count'] === 'number' && Number.isFinite(raw['count'])) out['count'] = Math.max(0, Math.round(raw['count']))
+    if (typeof raw['capped'] === 'boolean') out['capped'] = raw['capped']
+    if (typeof raw['max_items'] === 'number' && Number.isFinite(raw['max_items'])) out['max_items'] = Math.max(1, Math.round(raw['max_items']))
+    if (typeof raw['blank_rows'] === 'number' && Number.isFinite(raw['blank_rows'])) out['blank_rows'] = Math.max(0, Math.round(raw['blank_rows']))
+    if (typeof raw['settled'] === 'boolean') out['settled'] = raw['settled']
+    if (typeof raw['settle_reason'] === 'string') out['settle_reason'] = clip(raw['settle_reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
+    if (typeof raw['scroll_settled'] === 'boolean') out['scroll_settled'] = raw['scroll_settled']
+    if (typeof raw['offset'] === 'number' && Number.isFinite(raw['offset'])) out['offset'] = Math.max(0, Math.round(raw['offset']))
+    if (typeof raw['total'] === 'number' && Number.isFinite(raw['total'])) out['total'] = Math.max(0, Math.round(raw['total']))
+    if (typeof raw['has_more'] === 'boolean') out['has_more'] = raw['has_more']
+    if (rowsTruncated) out['rows_truncated'] = true
+    if (cellsTruncated) out['cells_truncated'] = true
+    return Object.keys(out).length > 0 ? out : undefined
   }
 
   /**

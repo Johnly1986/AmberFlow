@@ -21,7 +21,6 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-
 import { createCtx, StopError, type Ctx } from "./ctx.ts";
 // S1：行容器滚动（rows 寻址）与 scroll 分支执行体在独立模块（主文件只减不增）。
 import { doActScroll } from "./session-act-scroll.ts";
@@ -56,12 +55,10 @@ import { extractElements } from "./candidate-scan.ts";
 import { takeHintMatchOthers } from "../engine/rules.ts";
 import { DEFAULT_SETTLE } from "../engine/settle.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormalization } from "../engine/host-envelope.ts";
-
 import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions, sessionTitleOf, settleDisabled } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
 import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, errStackHead, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
 export * from "./session-runtime-contract.ts";
-
 export class SessionRuntime {
   readonly runId: string;
   readonly outDir: string;
@@ -593,6 +590,7 @@ export class SessionRuntime {
     const page = await this.page();
     this.actionCount += 1;
     const started = Date.now();
+    const postRun = { read: (r: Record<string, unknown>) => doRead(this.ctx(), r), extract: (r: Record<string, unknown>) => this.doExtract(r) };
     // Phase 2：开记录时先做一次**只读**观察，取"同一个 hintMatch 自证"的候选（export 的每步
     // observe_hints 来源）。没开记录 = 一次也不多付；观察失败/未命中就如实缺字段。
     const recordHints = await hintsForRecord(this.opts.record, nonEmpty(targetRaw) ? String(targetRaw) : undefined, () => this.ctx());
@@ -627,7 +625,7 @@ export class SessionRuntime {
           page, hosts: this.hosts, outDir: this.outDir, actionCount: this.actionCount,
           startedAt: started, log: (l) => this.log(l),
           recordAction: (e) => this.recordAction(e),
-          mw: () => this.mw(), ctx: () => this.ctx(),
+          mw: () => this.mw(), ctx: () => this.ctx(), post: postRun,
         });
     }
 
@@ -640,10 +638,12 @@ export class SessionRuntime {
     //      越界 = value_out_of_range 零动作，绝不假装成功）。执行体在 session-act-range.ts
     //      （doAct 存量行数只减不增）。----
     if (actOp === "set_range") {
-      return await doActSetRange(target, req["value"], {
+      const out = await doActSetRange(target, req["value"], {
         page, startedAt: started, mw: () => this.mw(), log: (l) => this.log(l),
         recordAction: (e) => this.recordAction(e), actionCount: () => this.actionCount,
       });
+      return out["ok"] === true && typeof req["post"] === "object" && req["post"] !== null
+        ? { ...out, ...(await observeAfter(this.ctx(), req, { page: () => this.page(), post: postRun })) } : out;
     }
 
     // 值只来自请求本身（authoring 面的"人给的决定"）；不发明取值（红线②的同一条纪律：
@@ -737,7 +737,7 @@ export class SessionRuntime {
       ...missDiagnosticsResponse(out.diagnostics), ...amb,
       // 抽池阶段的帧级失败事实（additive）：健康抽池 = 空对象、键集与之前一致。
       ...(await transportFacts(this.mw(), page, this.envProbe)),
-      ...(await observeAfter(this.ctx(), req, { clickSettled: out.click_settled, page: () => this.page() })),
+      ...(await observeAfter(this.ctx(), req, { clickSettled: out.click_settled, page: () => this.page(), post: postRun })),
     };
   }
 

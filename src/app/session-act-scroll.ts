@@ -23,6 +23,7 @@ import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { BrowserMiddleware, AnyPage } from "../engine/executor.ts";
 import { type SessionActOp, type SessionScrollOut } from "./session-runtime-contract.ts";
 import { actAmbiguity, ambiguityRecord, ambiguityResponse, failureScreenshot, missDiagnosticsResponse, observeAfter, scrollStrategyFacts } from "./session-runtime-evidence.ts";
+import type { ActPostExecutors } from "./session-act-post.ts";
 import type { Ctx } from "./ctx.ts";
 
 /** scroll 分支的会话侧依赖（会话类的窄接口投影，不把整个类拖进模块）。 */
@@ -36,6 +37,8 @@ export interface ScrollDeps {
   recordAction(entry: Record<string, unknown>): void;
   mw(): BrowserMiddleware;
   ctx(): Ctx;
+  /** `post:{read|extract}` 的后置读取执行器（会话层注入；缺省 = 不执行对象后置读取）。 */
+  post?: ActPostExecutors;
 }
 
 /** S1 rows 滚动的探测结果（单步直写或有界循环后的最终事实）。 */
@@ -182,7 +185,7 @@ async function scrollViaContainer(args: ContainerScrollArgs): Promise<Record<str
     ...(scroll === undefined ? {} : { scroll }),
     ...surface,
     url: urlOf(page), elapsed_ms: Date.now() - started,
-    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page })),
+    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page, post: deps.post })),
   };
 }
 
@@ -414,7 +417,7 @@ export async function doActScroll(
     ...surface,
     url: urlOf(page), elapsed_ms: Date.now() - started,
     ...scrollAmb,
-    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page })),
+    ...(await observeAfter(deps.ctx(), req, { page: async () => deps.page, post: deps.post })),
   };
 }
 

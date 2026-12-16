@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Act Post Fixture — long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- long-title- end</title>
+<style>
+  .card { border: 1px solid #ccc; padding: 8px; margin: 6px 0; }
+  .card h2 { font-size: 15px; margin: 0 0 4px; }
+  .note { color: #444; margin: 4px 0 0; }
+</style>
+</head>
+<body>
+<h1>Act post fixture</h1>
+<div id="state" aria-live="polite">closed</div>
+<section id="cards">
+  <article class="card" data-id="card-1">
+    <h2 class="title">Card 1</h2>
+    <span class="rating">4.5</span>
+    <p class="note" hidden>Note for card 1 — revealed after More.</p>
+  </article>
+  <article class="card" data-id="card-2">
+    <h2 class="title">Card 2</h2>
+    <span class="rating">4.0</span>
+    <p class="note" hidden>Note for card 2 — revealed after More.</p>
+  </article>
+  <article class="card" data-id="card-3">
+    <h2 class="title">Card 3</h2>
+    <span class="rating">3.5</span>
+    <p class="note" hidden>Note for card 3 — revealed after More.</p>
+  </article>
+  <article class="card" data-id="card-4">
+    <h2 class="title">Card 4</h2>
+    <span class="rating">5.0</span>
+    <p class="note" hidden>Note for card 4 — revealed after More.</p>
+  </article>
+  <article class="card" data-id="card-5">
+    <h2 class="title">Card 5</h2>
+    <span class="rating">4.5</span>
+    <p class="note" hidden>Note for card 5 — revealed after More.</p>
+  </article>
+  <article class="card extra" data-id="card-6" hidden>
+    <h2 class="title">Card 6</h2>
+    <span class="rating">4.0</span>
+    <p class="note">Extra note for card 6.</p>
+  </article>
+  <article class="card extra" data-id="card-7" hidden>
+    <h2 class="title">Card 7</h2>
+    <span class="rating">3.0</span>
+    <p class="note">Extra note for card 7.</p>
+  </article>
+  <article class="card extra" data-id="card-8" hidden>
+    <h2 class="title">Card 8</h2>
+    <span class="rating">4.5</span>
+    <p class="note">Extra note for card 8.</p>
+  </article>
+</section>
+<button id="more" aria-label="Show more cards">More</button>
+<button id="toggle" aria-label="Toggle closed">Toggle</button>
+<script>
+  const state = document.getElementById('state');
+  const more = document.getElementById('more');
+  const toggle = document.getElementById('toggle');
+  more.addEventListener('click', () => {
+    for (const note of document.querySelectorAll('.note')) note.hidden = false;
+    for (const extra of document.querySelectorAll('.card.extra')) extra.hidden = false;
+    state.textContent = 'expanded';
+    more.textContent = 'Less';
+    more.setAttribute('aria-label', 'Show fewer cards');
+  });
+  toggle.addEventListener('click', () => {
+    state.textContent = 'toggled';
+    toggle.setAttribute('aria-label', 'State toggled');
+  });
+</script>
+</body>
+</html>

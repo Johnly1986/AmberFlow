@@ -57,7 +57,8 @@ import {
 } from './session.ts'
 import {
   BRIDGE_ACT_OPS, BRIDGE_AMBIGUITY_MODES, BRIDGE_DRIVE_COMMANDS, BRIDGE_DRIVE_DRIVERS,
-  BRIDGE_DRIVE_LIMITS, BRIDGE_READ_WHATS, BRIDGE_SCROLL_TARGETS, BRIDGE_SESSION_CONCURRENCY,
+  BRIDGE_DRIVE_LIMITS, BRIDGE_EVIDENCE_AFTER_CAPS, BRIDGE_READ_WHATS, BRIDGE_SCROLL_TARGETS,
+  BRIDGE_SESSION_CONCURRENCY,
   BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_TAB_ACTIONS,
   BRIDGE_WINDOW_MODES,
 } from './session-contract.generated.ts'
@@ -1185,8 +1186,36 @@ export function apply(ctx: Context, config: Config): void {
         description: 'act: one 2s rescan when the first resolve misses',
       },
       post: {
-        type: 'boolean',
-        description: 'act: add region text + candidate rows to the receipt',
+        oneOf: [
+          { type: 'boolean' },
+          {
+            type: 'object', additionalProperties: true,
+            properties: {
+              read: {
+                type: 'object', additionalProperties: true,
+                properties: {
+                  selector: { type: 'string', required: true },
+                  what: { type: 'string', enum: BRIDGE_READ_WHATS },
+                  attr: { type: 'string' },
+                },
+              },
+              extract: {
+                type: 'object', additionalProperties: true,
+                properties: {
+                  rows: { type: 'string', required: true },
+                  fields: { type: 'object', additionalProperties: true },
+                  maxItems: { type: 'integer' },
+                  offset: { type: 'integer' },
+                  waitSettled: { type: 'boolean' },
+                },
+              },
+            },
+          },
+        ],
+        description: 'act: true = region text + candidate rows in after; or {read:{selector,what?,attr?}, '
+          + 'extract:{rows,fields,maxItems?,offset?,waitSettled?}} to return post-act read/extract data in the same '
+          + 'receipt (bounded: read value <=2000 chars, extract <=20 rows / <=12000 chars). A failed post read/extract '
+          + 'stays visible under after.read.ok:false / after.extract.ok:false and never flips the action ok.',
       },
       value: {
         oneOf: [
@@ -1418,6 +1447,83 @@ export function renderSessionEvidence(value: Record<string, unknown>): string {
       return `frame ${String(row['frame'] ?? '?')}/${String(row['pass'] ?? '?')}=${String(row['kind'] ?? '?')}`
     }).join(', ')
     lines.push(`attention: ${attention['kind']}${detail === '' ? '' : ` — ${detail}`}`)
+  }
+  return lines.length === 0 ? '' : `\n${lines.join('\n')}`
+}
+
+/** 渲染面的有界截断（结构化 value 已按表界有界；这里只防文本行被超长单值拖长）。 */
+function renderClip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`
+}
+
+/** `after.read` 的一行渲染（失败面显式 FAIL + code；成功面打出值，值截断标 truncated）。 */
+function renderAfterRead(read: Record<string, unknown>): string {
+  const what = typeof read['what'] === 'string' ? read['what'] : 'read'
+  const selector = typeof read['selector'] === 'string' ? read['selector'] : '?'
+  const attr = typeof read['attr'] === 'string' && read['attr'] !== '' ? `, ${read['attr']}` : ''
+  const subject = `${what}(${selector}${attr})`
+  if (read['ok'] !== true) {
+    const code = typeof read['code'] === 'string' ? read['code'] : 'failed'
+    const reason = typeof read['reason'] === 'string' && read['reason'] !== ''
+      ? ` — ${renderClip(read['reason'], 300)}` : ''
+    return `after.read: FAIL ${code} — ${subject}${reason}`
+  }
+  const rawValue = read['value']
+  const valueText = JSON.stringify(rawValue === undefined ? null : rawValue)
+  const clipped = renderClip(valueText, BRIDGE_EVIDENCE_AFTER_CAPS.readValueMaxChars)
+  const truncated = read['value_truncated'] === true || clipped.length !== valueText.length
+  const matched = typeof read['matched_count'] === 'number' && read['matched_count'] > 1
+    ? ` [matched ${String(read['matched_count'])}]` : ''
+  return `after.read: ${subject} = ${clipped}${truncated ? ' (truncated)' : ''}${matched}`
+}
+
+/** `after.extract` 的块渲染（行 JSON 与 `extract` op 同形；行数/字符预算有界，溢出给 more 行）。 */
+function renderAfterExtract(extract: Record<string, unknown>): string {
+  if (extract['ok'] !== true) {
+    const code = typeof extract['code'] === 'string' ? extract['code'] : 'failed'
+    const reason = typeof extract['reason'] === 'string' && extract['reason'] !== ''
+      ? ` — ${renderClip(extract['reason'], 300)}` : ''
+    return `after.extract: FAIL ${code}${reason}`
+  }
+  const rows = Array.isArray(extract['rows'])
+    ? extract['rows'].filter((row): row is Record<string, unknown> => typeof row === 'object' && row !== null)
+    : []
+  const count = typeof extract['count'] === 'number' ? extract['count'] : rows.length
+  const flags = (extract['capped'] === true ? ' (capped)' : '')
+    + (extract['rows_truncated'] === true ? ' (rows truncated)' : '')
+    + (extract['cells_truncated'] === true ? ' (cells truncated)' : '')
+  const head = `after.extract: ${String(count)} row(s)${flags}`
+  if (rows.length === 0) return head
+  const budget = Math.max(0, BRIDGE_EVIDENCE_AFTER_CAPS.extractMaxChars - head.length - 64)
+  const shown: string[] = []
+  let used = 0
+  for (const row of rows.slice(0, EXTRACT_DISPLAY)) {
+    const line = `  ${JSON.stringify(row)}`
+    const cost = line.length + 1
+    if (used + cost > budget) break
+    shown.push(line)
+    used += cost
+  }
+  const more = rows.length - shown.length
+  return head
+    + (shown.length > 0 ? `\n${shown.join('\n')}` : '')
+    + (more > 0 ? `\n… +${more} more (see after.extract.rows)` : '')
+}
+
+/**
+ * `after.read` / `after.extract` 的模型可见渲染（只渲染引擎已给出的事实，不重算）。
+ * 没有这两个键时返回空串——`post:true/false`/缺省 的 act 文本回执逐字节不变。
+ */
+function renderActAfter(value: Record<string, unknown>): string {
+  const after = typeof value['after'] === 'object' && value['after'] !== null
+    ? value['after'] as Record<string, unknown> : undefined
+  if (after === undefined) return ''
+  const lines: string[] = []
+  if (typeof after['read'] === 'object' && after['read'] !== null) {
+    lines.push(renderAfterRead(after['read'] as Record<string, unknown>))
+  }
+  if (typeof after['extract'] === 'object' && after['extract'] !== null) {
+    lines.push(renderAfterExtract(after['extract'] as Record<string, unknown>))
   }
   return lines.length === 0 ? '' : `\n${lines.join('\n')}`
 }
@@ -1851,6 +1957,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
           + (typeof value.valuetext === 'string' ? ` valuetext=${value.valuetext}` : '')
           + (typeof value.probe === 'string' ? ` probe=${value.probe}` : '')
           + `\nurl: ${String(value.url ?? '')}`
+          + renderActAfter(value)
           + nextLine
       }
       return `${tag}: ${String(value.act_op ?? '')} ${String(value.target ?? '')} → ${String(value.how ?? '?')}`
@@ -1875,6 +1982,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         + (value.hint_suspicious === true
           ? `\nweak-tier hit (${String(value.hint_kind ?? '?')} tier ${String(value.hint_tier ?? '?')}) — the element may be a container/same-prefix node, not the intended target`
           : '')
+        + renderActAfter(value)
         + renderSessionEvidence(value)
         + nextLine
     case 'read':

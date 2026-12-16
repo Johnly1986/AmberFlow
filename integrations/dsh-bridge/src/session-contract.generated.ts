@@ -163,7 +163,7 @@ export const BRIDGE_HANDOFF_CAPS = {
 } as const;
 
 /** after 证据块白名单（引擎给了才出现）。 */
-export const BRIDGE_EVIDENCE_AFTER_FIELDS = ["url", "counts", "truncated", "title", "settled", "region_text", "admitted"] as const;
+export const BRIDGE_EVIDENCE_AFTER_FIELDS = ["url", "counts", "truncated", "title", "settled", "region_text", "admitted", "read", "extract"] as const;
 
 /** after 证据块 settledFields 的闭集。 */
 export const BRIDGE_EVIDENCE_AFTER_SETTLEDFIELDS = ["settled", "waited_ms", "mutations"] as const;
@@ -175,6 +175,14 @@ export const BRIDGE_EVIDENCE_AFTER_CAPS = {
   admittedMaxItems: 5,
   admittedLabelMaxChars: 40,
   admittedHintMaxChars: 200,
+  readValueMaxChars: 2000,
+  readSelectorMaxChars: 300,
+  readAttrMaxChars: 100,
+  extractMaxRows: 20,
+  extractCellMaxChars: 2000,
+  extractMaxChars: 12000,
+  postCodeMaxChars: 64,
+  postReasonMaxChars: 1000,
 } as const;
 
 /** consult 证据块白名单（引擎给了才出现）。 */
