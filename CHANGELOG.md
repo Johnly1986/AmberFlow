@@ -3080,6 +3080,10 @@ TaskPlan 不再接受 `verify_after`（`signal` | `none`）——它的两个取
 
 拆分/搬移 PR 必须用 `tools/split-check.ts` 记录搬迁符号源码 hash（纯搬移 hash 不变）；应用级行为由 `examples-check` 的 canonical golden 与 `npm run check` 兜底；运行期拆分还要过 `verify:offline`（非门禁）与 freeze window。见 `docs/IMPROVEMENT_PLAN.md` §7。
 
+### D13 会话协议：可执行规格 + 引擎/桥双面 adapter（2026-12-16）
+
+会话面的逐 op 字段/缺省/闭集/范围/未知键策略/条件/错误模板与启动选项单源在 L0 协议规格（`src/support/session-protocol.ts` + 零依赖解释器 + 共享向量，值仍出自 `session-contract.ts`）；引擎面、桥面、CLI 是它的 adapter；桥经 `tools/session-contract-gen.ts` 的生成物拿「规格 + 解释器 + 向量 + 工具参数 + digest」，只发布桥面 port、零手写校验。两面语义统一以引擎为准；未知键默认 `reject`；错误形状统一为 `{code, reason, field, details?, allowed?}`。`handoff`/`after` 的响应投影按三层 cap 规格化列为批 2。完整理由、备选方案与迁移后果见 `docs/adr/0001-session-protocol-spec.md`；MAINLINE §3/§4 已登记。**状态：已裁决（批 1/批 2 待实施）。**
+
 ## [Unreleased] — 2026-11-16 架构评审收口（F85）：行锚 fail-closed + 恢复面/记忆面/编号口径 + F80 + lint + 在线校验 + 仓内断言
 
 ### 编号口径（一次写清，全文以此为准）
