@@ -5,7 +5,7 @@
  * 桥包 tsconfig（rootDir=src）不能 import 仓库 src，故上限与字段合同以常量投影到这里。
  */
 
-/** 元素行数缺省（inspect/observe 两面一致；CLI inspect 缺省同为 60） */
+/** 元素行数缺省（inspect 与桥 observe 缺省 60；引擎 observe 缺省 120 为显式面绑定，见 SESSION_FACE_DEFAULTS） */
 export const elementDefaultMax = 60;
 
 /** 元素行数硬上限（引擎 observe 硬上限同界） */

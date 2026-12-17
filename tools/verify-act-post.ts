@@ -260,8 +260,12 @@ function assertPostRun(run: SessionRun, steps: Step[]): string[] {
   }
   const closedSetErr = respOf(run, steps, 5, problems);
   if (closedSetErr !== undefined) {
-    const probs = Array.isArray(closedSetErr["problems"]) ? closedSetErr["problems"] as unknown[] : [];
-    check(problems, probs.length > 0, "#5 字段闭集错误应带 problems 逐字段定位");
+    const details = objectValue(closedSetErr["details"]);
+    const probs = details !== undefined && Array.isArray(details["problems"]) ? details["problems"] as unknown[] : [];
+    check(problems, probs.length > 0, "#5 字段闭集错误应在 details.problems 带逐字段定位");
+    check(problems, closedSetErr["field"] === "act.post.extract.fields",
+      `#5 字段闭集错误 field 应为 act.post.extract.fields（拿到 ${JSON.stringify(closedSetErr["field"])}）`);
+    check(problems, !("problems" in closedSetErr), "#5 旧顶层 problems 不再出现");
   }
   // 轨迹：只有 6 次合法 click 成行（#10/#12/#13/#14/#15/#16）；6 条非法 post 零动作行。
   const recordedClicks = run.recordRows.filter((r) => r["op"] === "click");

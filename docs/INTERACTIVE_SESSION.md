@@ -19,7 +19,7 @@
 > 的回执都带 `record` 落点（绝对路径），中途核对直接用它，别按目录名猜。
 >
 > **超时口径**：会话 op **没有读超时**——一次 `drive` 会一直跑到停因，其它 op 等到引擎给出结果。
-> `timeout_ms` 只被 `wait_for` 接受（poll window：调用方声明的"等多久"）。引擎 stdio 连续
+> `timeout_ms` 只被 `wait_for` 接受（poll window：调用方声明的"等多久"，0..540000ms，缺省 15000）。引擎 stdio 连续
 > 600s 没有任何行 = 真故障：桥 kill 进程树、落 `session-stalled.json`、回
 > `engine_unresponsive`（`session_alive:false`，**无 `stop_code`**）。每步进度行
 > （`drive_progress`，无 `id`）会复位这个计时器。真网络失败由浏览器原文（`nav_error`）或
@@ -76,28 +76,92 @@ amber session --url https://books.toscrape.com/ --hint-memory on
 ## 请求 / 响应
 
 每条请求是一个 JSON 对象，`type` 从闭集里选；每条请求恰好一个响应，恒有 `{id, type, ok}`
-（`id` 原样回显，缺省 `null`）。失败响应还带 `code` + `reason`，**不终止会话**。
+（`id` 原样回显，缺省 `null`）。失败响应还带 `code` + `reason`（统一错误对象与模型可见渲染见「错误对象、渲染与未知键」节），**不终止会话**。
 
 | type | 请求（额外字段） | 成功响应（额外字段） | 失败 code |
 |---|---|---|---|
-| `open` | `url`, `timeoutMs?` | `url, title?, hosts`；落地路径形状被站点改写时另有 `requested_url`/`landed_url`/`landed_path_shape_changed:true` + `reason`（`ok` 语义不变） | `host_not_allowed` / `unreachable` / `config_error`（含浏览器启动期环境错误：headed 但没有可用的 XServer/DISPLAY — 会话**不终结**，可改 headless 重试） |
-| `observe` | `max?`, `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没就绪/未渲染」节；真有帧级传输失败时另有 `attention{kind,frame_failures}`；出现传输失败事实且页面内建被换时另有 `environment`；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `error` 闭集：`bad_selector` / `transport_failed` / `page_builtins_clobbered`（主帧失败且 0 行 = `ok:false`，绝不洗成 `ok:true` 空池） |
-| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；对象 `{read?:{selector,what?,attr?}, extract?:{rows,fields,maxItems?,offset?,waitSettled?}}` = 动作成功后在同一 `after` 下回 `after.read`/`after.extract`（有界；失败只落子块 `ok:false` 不翻转动作 ok；非法形状/闭集越界 = `config_error` 且动作前拒绝）), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` / `page_builtins_clobbered`（抽池阶段主帧内建被换，零动作）；失败且池为空时响应另带 `readiness`，抽池阶段真有帧失败时另带 `attention`（内建被换时加 `environment`） |
+| `open` | `url`, `timeoutMs?`(1..120000；缺省导航帽 30s) | `url, title?, hosts`；落地路径形状被站点改写时另有 `requested_url`/`landed_url`/`landed_path_shape_changed:true` + `reason`（`ok` 语义不变） | `host_not_allowed` / `unreachable` / `config_error`（含浏览器启动期环境错误：headed 但没有可用的 XServer/DISPLAY — 会话**不终结**，可改 headless 重试） |
+| `goto` | `url`, `timeoutMs?`(整数 1..120000；缺省导航帽 30s) | `url, title?, hosts`；flap 自愈诊断组 `code:"navigation_flapping"` + `navigations/window_ms/urls_sample/healed/heal_url?`（失败 = `ok:false` 透传） | `host_not_allowed` / `unreachable` / `config_error` |
+| `observe` | `max?`(缺省：引擎 120 / 桥 60；硬上限 200), `selector?`, `includeHidden?`, `includeFrames?`, `includeStructure?`（B 批，缺省 false；结构证据仅诊断，不可照抄） | `ObserveResult`（`url,title?,frames?,counts,elements`；**候选为空时**另有 `readiness`——见「observe 的 readiness：空页 vs 还没就绪/未渲染」节；真有帧级传输失败时另有 `attention{kind,frame_failures}`；出现传输失败事实且页面内建被换时另有 `environment`；元素行的字段全集见 [AGENT_INTERFACE §3.2](AGENT_INTERFACE.md) 的唯一权威表——本文只记信封：`frame` 下标、多 frame 时的 `frame_counts`） | `error` 闭集：`bad_selector` / `transport_failed` / `page_builtins_clobbered`（主帧失败且 0 行 = `ok:false`，绝不洗成 `ok:true` 空池） |
+| `explore` | `goal?`（唯一可选参数；其它参数按 1c `reject`） | 只读测量：`url,page_route,pool{size,visible_interactive,out_of_window_total,dedup_dropped},candidates[≤12],candidates_total,truncated,suggested,repeat,digest,next[≤3]` + 可选 `wall`/`frames_excluded`/`final_signal_held`/`attention`；零动作、零模型、不写 `--record`、不落证据 | `host_not_allowed` / `unreachable` / `config_error` / `browser_dead`（池为 0 不是失败） |
+| `act` | `op`(`click/check/fill/select/hover/scroll/set_range`), `target`(hint), `value?`(fill/select 必填；`set_range` 为 `{value:<number>}` 或 `{percent:0..100}`，缺值/坏形状见「错误对象」节), `to?/by?`(scroll；给 = 容器滚动，不给 = 滚入视口), `rows?`/`selector?`(scroll 的行/容器选择器，与 `target` 互斥), `navProbeMs?`(100..3000；同标签页导航探测), `onAmbiguous?`(`fail`\|`act`，缺省 `fail`), `screenshot?`(缺省 `false`；失败时落 `act-<n>-failure.png`), `observeAfter?`, `post?`(缺省 `false`；`true` = `after` 追加 `settled`/`region_text`/`admitted` 且 title 截断到 200；对象 `{read?:{selector,what?,attr?}, extract?:{rows,fields,maxItems?,offset?,waitSettled?}}` = 动作成功后在同一 `after` 下回 `after.read`/`after.extract`（有界；失败只落子块 `ok:false` 不翻转动作 ok；非法形状/闭集越界 = `config_error` 且动作前拒绝）), `rehydrateRescan?`(F72 opt-in，只接受 `true`；落空且步首 settle 未静默时等 2s 重抽池重解析同一 hint，至多 1 次) | `op,target,executed,ref,how,changed,url,after?`；`target` 支持 `within:#<id>` 容器作用域（`<id>` 取自 observe 行的 `anchor_ids`，同 label 不同容器时唯一区分手段）；命中池外的 declared-DOM 目标时 `ref` 形如 `drf:0`（**不是**池 ref）；scroll 另有实测 `moved`/`delta?`/`scroll?`（`changed === moved`）、`scroll_target`/`scroll_target_source`（`explicit`\|`rows`\|`fallback`）、兜底时的 `container` 与 `ambiguous_candidates`（>1 才出现）；`ambiguous` **只在歧义停时出现**（恒等式 `ambiguous === (code === "target_ambiguous")`，`ok:true` 不可能带它），`matched_others?`/`hint_kind?`/`hint_tier?`/`hint_suspicious?` 是弱档旁路 advisory（成功也回显）；scroll 成功另可带 `strategy:"programmatic"`（非标准滚动器回退）与 `at_bottom:true`（已到底）；set_range 多柄另带 `handles`/`handle_index`/`peers`/`row_index`；非 timeout 异常且 URL 已变时另有 `probe_navigated:true`；**歧义停**时 `ok:false, code:"target_ambiguous", executed:false, ambiguity`；**动作失败**时 `ok:false, code, reason` 并（被遮挡/超时时）带 `actionability`、`screenshot_file?`、落空（`target_not_found`）时带 `diagnostics`/`shape_problem`；`target_not_found`/`target_ambiguous` 且开了 `--hint-memory` 时另带**提示性** `remembered_hint`（见「act 落空时的修复记忆提示」节）；`action-timeout` 且 URL 未变时**另带** `execution_state:"unknown"`（派发与否都可能，**不得据此重试破坏性动作**） | `target_ambiguous` / `target_not_found` / `stale_ref` / `needs_value` / `action_unsupported` / `action_failed` / `not_scrollable` / `not-actionable-or-covered` / `action-timeout` / `config_error` / `page_builtins_clobbered`（抽池阶段主帧内建被换，零动作）；失败且池为空时响应另带 `readiness`，抽池阶段真有帧失败时另带 `attention`（内建被换时加 `environment`） |
 | `read` | `what`(`text/value/count/attr`), `selector`, `attr?` | `what,selector,value`（读不到 = `null`）；`text`/`value` 另带命中数事实 `matched_count?`（count 读不到则缺键）与 `matched_zero?`（命中 0 时 `true`，用来区分"不存在"与"存在但值为空"）；桥面 `read` 同样投影这两个事实（有界化后原样到达 Agent） | `config_error` |
-| `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行自身属性（**闭集**）；`"selector@attr"` = 行内子元素属性（如 `".stars@aria-label"`）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS；见「extract 的 fields 闭集与 `@self`」节）, `maxItems?`, `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
-| `waitFor` | `signal`, `timeoutMs?`(缺省 15000), `pollMs?`(200) | `held,timeout_ms,elapsed_ms`；**超时且信号是单个 `css_*` 算子时**另有 `timeout_diagnostics`——见「waitFor 超时诊断：css 与 hint 不是一回事」节 | `config_error`（坏信号形状） |
+| `extract` | `rows`, `fields`（`"."` = 行文本；`"@attr"` = 行自身属性（**闭集**）；`"selector@attr"` = 行内子元素属性（如 `".stars@aria-label"`）；`"@self"` = 行元素可见文本（等价 `"."`）；或子 CSS；见「extract 的 fields 闭集与 `@self`」节）, `maxItems?`(1..500，缺省 500), `offset?`（续页起点，0-based 整数 0..10000） | `rows,count,capped`；**`capped` 或 `offset>0` 时**另有 `offset,total,has_more`——`count` 是**本页返回行数**不是总数，`total` 才是匹配总数，`has_more = offset+count < total` | `config_error` |
+| `waitFor` | `signal`, `timeoutMs?`(0..540000，缺省 15000), `pollMs?`(1..60000，缺省 200；桥不暴露 `poll_ms`) | `held,timeout_ms,elapsed_ms`；**超时且信号是单个 `css_*` 算子时**另有 `timeout_diagnostics`——见「waitFor 超时诊断：css 与 hint 不是一回事」节 | `config_error`（坏信号形状） |
 | `signal` | `signal` | `held,elapsed_ms` | `config_error` |
-| `snapshot` | `screenshot?`(缺省 true), `poolMax?`(120) | `snapshot_file,pool_file,screenshot_file?,counts` | `io_error` |
+| `snapshot` | `screenshot?`(缺省 true；`!== false` 即截图，`false` 关闭), `poolMax?`(120) | `snapshot_file,pool_file,screenshot_file?,counts` | `io_error` |
 | `mark` | `note` | `note`（只进 `--record` 轨迹，不动页面） | `config_error` |
 | `tab` | `action?`(`list` 缺省 \| `switch`), `match?`(`{index}` \| `{urlContains}` \| `{titleContains}`，多键 AND) | `list`：`action:"list",tabs:[{index,url,title,active}],active`（免费只读，**不写轨迹、不记动作**）；`switch`：`action:"switch",switched:{index,url,title}`（写一条 JSONL record） | `config_error`（缺/空/未知 match 键、0 个或多于 1 个匹配）/ `host_not_allowed` |
-| `drive` | `goal?`(首段必填；缺省 = 段终态探测/活跃段复用), `max_steps?`(1..200), `final_signal?`(对象), `conf_floor?`(0..1), `expect_url?`, `driver?`(`model`\|`agent`), `slots?`(`{k:v}` 字符串) | `pilot:true,attached:true,status,stop_code?,url,steps,model_asks,out_dir,terminal,segment?,previous_stop_code?,previous_handoff?{…},handoff?{…},handoff_open?{…},started?（仅首次＝引擎 started 事件；桥面同样投影该块与其 `events[]` 行）,reused?,goal_ignored?,next?,events?≤20`（有界投影；不回池/候选/槽值；`handoff` = 本次新开交接，`handoff_open` = 未决交接时**不带 goal** 的拒绝回显；带新 goal 则开下一段并回显 `previous_*`） | 引擎停因（`low_confidence`/`needs_value`/`target_*`/`off_task_page`/`budget_exceeded`…，交接结构化返回；`handoff_open` 拒绝也走 `ok:false`）/ `config_error`（参数形状错，不消费驾驶面） |
-| `driveCommand` | `cmd`(`resume/redirect/finish/abort`), `signal?`, `hint?`, `value?`, `target?`, `skip?`, `goal?`, `url?`, `note?` | 按 outcome 三形（见下）：`outcome:"drive"` = 继续一轮驾驶后的 drive 形状 + `cmd/outcome/command(null|object)`；`outcome:"close"` = `cmd,outcome,command(null|object),pilot,attached,status,stop_code?,steps,model_asks,out_dir,events?`（`command` 带 `finished/signal_held`）；`outcome:"stay"` = `cmd,outcome,command(null|object),pilot,attached,status,code?,reason?`；终态短路 = `ok:false,cmd,outcome:"stay",code,reason,stop_code?,status` | 同上（单行失败 = 结构化回执，会话与驾驶面继续） |
+| `drive` | `goal?`(首段必填；缺省 = 段终态探测/活跃段复用), `max_steps?`(1..200；缺省 32), `final_signal?`(对象), `intent?`, `policy?`, `row_facts?`, `conf_floor?`(0..1), `expect_url?`, `expect_arrival?`, `driver?`(`model`\|`agent`), `slots?`(`{k:v}` 字符串) | `pilot:true,attached:true,status,stop_code?,url,steps,model_asks,out_dir,terminal,segment?,previous_stop_code?,previous_handoff?{…},handoff?{…},handoff_open?{…},started?（仅首次＝引擎 started 事件；桥面同样投影该块与其 `events[]` 行）,reused?,goal_ignored?,next?,events?≤20`（有界投影；不回池/候选/槽值；`handoff` = 本次新开交接，`handoff_open` = 未决交接时**不带 goal** 的拒绝回显；带新 goal 则开下一段并回显 `previous_*`） | 引擎停因（`low_confidence`/`needs_value`/`target_*`/`off_task_page`/`budget_exceeded`…，交接结构化返回；`handoff_open` 拒绝也走 `ok:false`）/ `config_error`（参数形状错，不消费驾驶面） |
+| `driveCommand` | `cmd`(`resume/continue/redirect/finish/abort/answer`), `signal?`, `hint?`, `value?`, `target?`, `skip?`, `goal?`, `url?`, `note?`(≤300), `extend_steps?`(1..200，仅 `continue`), `consult_id?`(≤200，仅 `cmd=answer`), `answer?`(`approve`\|`reject`，仅 `cmd=answer`), `reason?`(≤300，仅 `cmd=answer`) | 按 outcome 三形（见下）：`outcome:"drive"` = 继续一轮驾驶后的 drive 形状 + `cmd/outcome/command(null|object)`；`outcome:"close"` = `cmd,outcome,command(null|object),pilot,attached,status,stop_code?,steps,model_asks,out_dir,events?`（`command` 带 `finished/signal_held`）；`outcome:"stay"` = `cmd,outcome,command(null|object),pilot,attached,status,code?,reason?`；终态短路 = `ok:false,cmd,outcome:"stay",code,reason,stop_code?,status` | 同上（单行失败 = 结构化回执，会话与驾驶面继续） |
 | `driveStatus` | — | `pilot:true,attached:true,active,terminal,status,supervision,stop_code?,verified?,proof?,degraded?,url?,steps,model_asks,out_dir,handoff_open?`（`verified/proof` 在有 `stop_code` 时出现；`degraded` 仅降级时出现；`supervision` 当前恒 `"rescue"`） | — |
 | `driveClose` | — | `pilot:true,attached:true,closed,stop_code?,steps,model_asks,out_dir,summary(null|object),events?≤20`（驾驶面已收尾；浏览器仍归 session）。未起驾驶 = `{closed:false,note}`、重复关闭 = `{closed:true,already:true,out_dir}`（桥面同样保留 `note`/`already`/`out_dir`，不再只留 `closed`/`out_dir`）。**不含交接回显**：`handoff_open` / `handoff` 都不在这里——需要交接事实用 `driveStatus` | — |
 | `close` | — | `closed,requests,actions,snapshots,duration_ms,urls,evidence_dir` | — |
 
 会话级异常会补发一行 `{"type":"session_end","unsolicited":true,"ok":false,"code":…}`（`idle_timeout` /
 `browser_dead` / `interrupted`），它不是任何请求的响应。
+
+### 错误对象、渲染与未知键（1c 灰度）
+
+失败响应统一为**错误对象**（04 收口；统一形状与边界唯一出处 = `src/support/session-protocol-interpreter-model.ts`
+的 `PROTOCOL_ERROR_LIMITS`；桥/引擎两面共享，旧顶层 `allowed_types`/`allowed_fields` 等已退役）：
+
+- 共享字段：`ok:false`, `code`, `reason`, `field?`, `details?`, `allowed?`。`code` 常见
+  `config_error`（形状/未知键/闭集/越界）与 `needs_value`（`act` 的 fill/select 缺值）。
+- `field` 的 op 字段用**规范引擎字段路径**（如 `explore.foo`、`drive.foo`、`driveCommand.foo`、
+  `driveStatus.foo`、`driveClose.foo`、`act.value`、`act.post.read.selector`、`tab.match`）；
+  信封/全局级错误直接用键名（未知 `type`/`op`、缺 `session_id`，或桥全局规则的 `timeout_ms`）。
+  `allowed` 是**引擎面**可用名（字段/未知键错误：`type`/`id` + 该 op 字段；未知 `type` 时列 17 种
+  type 闭集；桥面则是 `op`/`session_id` + 桥原始入参名、未知 `op` 列 17 种 op，见
+  [AGENT_INTERFACE §3.0](AGENT_INTERFACE.md)），不照抄另一面；共享字段 `reason` 两面同字节。
+- `details` 是有界机器事实：`details.needs_value`（`{op,target,executed:false}`）、
+  `details.allowed_value_shapes`（`set_range` 合法形状）与 `details.problems`（fields 闭集/信号形状
+  逐项问题，≤10 条；桥原样透传并渲染 `problems:` 行）。`allowed` 超 200 字符被裁剪时必有
+  `details.allowed_truncated:true`（未超限不出现）；桥另渲染 `allowed_truncated: true` 行，
+  且 `allowed:` 行仍 ≤200 字符——不把截断后的列表当完整闭集。
+- **`needs_value` / `set_range`（桥面本地早拒，A 口径）**：桥面在发出引擎请求/动作前按桥旧优先级
+  `act_op→target→value→selector/on_ambiguous` 本地拒绝，**不是引擎返回**：`fill`/`select` 缺 `value` ⇒
+  `ok:false, code:"needs_value", reason:"act op '<op>' needs a value", field:"act.value",
+  details.needs_value:{op,target,executed:false}`（响应外壳同桥本地协议拒，只含 `ok/op/code/reason/field/details`，
+  不携带引擎响应顶层的 `op/target/executed`，**无引擎往返**）；`set_range` 缺 `value` ⇒ 本地
+  `config_error`、`field:"act.value"`、`details.allowed_value_shapes:["{ value: <finite number> }","{ percent: <number 0..100> }"]`。
+  零动作、绝不猜值；两面共享字段 `code/reason/field/details` 与引擎运行时响应逐字节一致。引擎面同一坏请求
+  仍由引擎运行时返回 `needs_value`（其响应另带引擎顶层 `op/target/executed`），且保留既有记账（`actionCount`
+  与 record hints）。**边界**：桥只在 `value === undefined` 时本地拒缺值；`set_range` 的 value 存在但形状非法
+  以及 `value:null` 仍按旧桥行为转发引擎（`value:null` 不算缺值），由引擎 `set_range` 校验。合法值形为
+  `{value:<number>}` 或 `{percent:0..100}`；越界 ⇒ `value_out_of_range`（零交互、不钳制）。
+- **未知键（1c 首轮灰度；A/B 预注册 `08-unknown-key-reject-1c.md`，NOT RUN，无已证成收益）**：
+  引擎 `explore`/`drive`/`driveCommand`/`driveStatus`/`driveClose` 与桥对应 op（`explore`/`drive`/
+  `drive_command`/`drive_status`/`drive_close`）**reject**（`config_error`，带 `field` 与面事实
+  `allowed`；首轮覆盖**整个 drive 族**，status/close 虽无字段仍抓未知键 typo）；`open` 两面登记
+  **ignore**（`open{goal}` 全量驱动字段与额外未知键合法透传；但**无 goal 带驱动字段**仍
+  `field:"open.goal"` 拒绝）；其余 op **deferred**（保持 1b 忽略；`deferred` 运行时等同 `ignore`，
+  仅作首轮灰度审计元数据，未来是否扩围另行决定）。`act` **顶层**未知键 deferred；`act.post` 顶层/
+  嵌套 `read`/`extract` 的闭集由**引擎**在动作前拒绝（`field:"act.post..."`、`allowed` 列该层键；
+  **桥读层只验 boolean/object 并转发，不是桥本地早拒**，引擎错误原样透传）——与桥本地早拒（缺值/
+  `act.selector` 面绑定/target/on_ambiguous 等桥面显式规则）不矛盾。`driveCommand.skip` 是合法
+  Boolean 字段（纳入 allowed）；新 reject 的 reason 例：`drive has unknown key "foo"`、`driveCommand
+  has unknown key "foo"`，`explore` 沿用 `explore takes only an optional goal (got "foo")`。已知字段/
+  全局规则错误仍先于未知键；引擎死页守卫先于已知 type 的协议错误。
+- **桥模型可见渲染**（`renderSessionResult`，04 定稿）：失败首行 `FAIL <op> [<sid>]: <code> — <reason>`
+  （引擎失败另附 `(session still alive)`），其后按出现键渲染 `field: <path>`、`allowed: a | b`
+  （再截到 200 字符）、`allowed_truncated: true`（仅 `details.allowed_truncated:true` 时）、`problems:`
+  逐条、`needs_value: op=… target=… executed=…`。引擎原生 stdin 面只有 JSON 对象，没有这些渲染行；
+  结构化 `value` 才是权威。
+
+### 桥面与引擎面缺省对照（显式面绑定）
+
+| 项 | 引擎面（`amber session` 协议行 / CLI） | 桥面（`amberflow_session` 工具） | 说明 / A/B 状态 |
+|---|---|---|---|
+| `observe.max` | **120**（CLI 面缺省；硬上限 200） | **60**（硬上限 200） | 规格 `faceDefaults` 显式面绑定；`amber inspect` 缺省同为 60。`06-observe-60-vs-120.md` 预注册 **NOT RUN**，证成前桥保持 60 |
+| `extract.maxItems` | **500**（1..500） | **500**（1..500） | 结构化 `rows` 回本页全量；桥模型文本只显示前 20 行并按已显示行数给下一页 offset。`05-extract-20-vs-500.md` 预注册 **NOT RUN** |
+| `extract` `save:true` | 不适用 | 桥内翻页，每页 ≤500、硬顶 2000 行 / 4MB | 文件 `<evidence>/extract-<n>.json`；回执 `rows` 仍只是本次请求第一页 |
+| `waitFor.timeoutMs` / 桥 `timeout_ms` | 0..540000，缺省 **15000**；`pollMs` 1..60000 缺省 200 | 仅 `timeout_ms` 0..540000，缺省 **15000** | 桥不暴露 `poll_ms`；两面的 `timeout_ms` 最大 540s。引擎 stdio 静默 600s ⇒ 桥杀进程树 + `engine_unresponsive`（无 `stop_code`） |
+| `snapshot.screenshot` | 缺省 **true**（`!== false` 即截图；`false` 关闭） | 缺省 **true**（同上） | 桥在宿主有附件服务时内联附图，否则保留 `screenshot_file`；`06-snapshot-default-screenshot.md` 否证项预注册 **NOT RUN** |
+| `act.onAmbiguous` / 桥 `on_ambiguous` | 缺省 `fail` | 缺省 `fail` | `fail` = 零动作 + `target_ambiguous`；`act` = 旧行为取可行动优先第一候选 |
+| `tab.action` / 桥 `tab_action` | 缺省 `list` | 缺省 `list` | `switch` 必须恰好命中一个，0 或多于 1 个 = `config_error` |
+| `open{goal}` 入场驾驶 | 引擎 `open` 仅透传 `goal`/驱动字段（**不在引擎协议行起驾驶**） | 打开后委托 `drive{goal}`，回执附 `drive` 子块（失败不翻转 open） | 两面均：无 goal 带任何驱动字段 = `config_error`（`field:"open.goal"`，`reason:"open with drive fields requires a non-empty goal"`）；`open` 未知额外键 ignore |
+| `idle_timeout_ms` / `--idle-timeout-ms` | CLI `--idle-timeout-ms` 整数 0..86400000（缺省 300000；0 = 不限） | `open` 专属 `idle_timeout_ms` 整数 0..86400000（缺省管理器 300s；0 = 不限；1..999 合法；>24h/负数/非整数 = `config_error`） | 桥面其它 op 传入 = `config_error`（open-only 全局规则）。旧的两段式规则已退役，统一为 0..24h |
 
 ### tab：枚举与切换标签页（F76/F77）
 
@@ -122,15 +186,19 @@ amber session --url https://books.toscrape.com/ --hint-memory on
 
 ### drive：在会话现场驾驶（与 pilot 共用同一 page）
 
-- `{"type":"drive","goal?":"…","max_steps?":8,"final_signal?":{…},"conf_floor?":0.5,"expect_url?":
-  "/maps","driver?":"model","slots?":{…}}`：在**当前会话页**上开始一轮 pilot 驾驶（附着式
+- `{"type":"drive","goal?":"…","max_steps?":8,"final_signal?":{…},"intent?":{…},"policy?":{…},
+  "row_facts?":{…},"conf_floor?":0.5,"expect_url?":"/maps","expect_arrival?":"/maps",
+  "driver?":"model","slots?":{…}}`：在**当前会话页**上开始一轮 pilot 驾驶（附着式
   `PilotRuntime`：`ownsSession:false`、`skipStartNavigation:true`，不新开浏览器、不重新导航）。
   驾驶到下一个停因交接处返回；`driver:"agent"` = 每步等 `resume` 点名（零模型票，便于验收）。
   段终态 = `done`/`aborted`/未决交接；此时**带新 goal** 的 `drive` 开下一段（`segment+1`、新预算），
   **不带 goal** 则 `handoff_open`（未决交接）或 `drive_terminal`（done/aborted）；首段无 goal = `config_error`。
 - `{"type":"driveCommand","cmd":"resume","hint":"Open the detail page"}`：交接后继续；`cmd` 闭集
-  `resume/redirect/finish/abort`，字段 `hint?/value?/target?/skip?/goal?/url?/note?` 与引擎 pilot
-  驾驶协议的 stdin 指令同一套语义。`resume`/`redirect` 成功会继续驾驶并返回下一步结果。
+  **`resume/continue/redirect/finish/abort/answer`（6 个）**，字段 `hint?/value?/target?/skip?/goal?/url?/note?`
+  加 `continue` 专属 `extend_steps?`（1..200）与 `answer` 专属 `consult_id?/answer?/reason?` 与引擎 pilot
+  驾驶协议的 stdin 指令同一套语义。`resume`/`redirect` 成功会继续驾驶并返回下一步结果；`continue` 只接
+  `budget_exceeded` 交接并接上同一段；`answer`/`consult_id`/`reason` 仅 `cmd=answer` 合法（其它 cmd 传 =
+  `config_error`）；未知键按 1c 拒绝（`allowed` 列引擎面可用名）。
 - `{"type":"driveStatus"}` / `{"type":"driveClose"}`：只读回显 / 收尾驾驶面（结束 pilot、保留
   证据；**不关闭宿主浏览器**，session 仍可 `act/observe/close`）。
 - 语义：pilot 在**同一 page** 上驾驶，产物 `pilot:true`/`attached:true`（证据目录独立）；session
@@ -174,6 +242,14 @@ amber session --url https://books.toscrape.com/ --hint-memory on
   分页用 `offset`：从 0 开始，每次把 `offset` 加上本页 `count` 续页；`has_more` 为 false 即到底。
   `offset` 只认**顶层字段**（写进 inline spec 不是分页起点），必须是 0..10000 的整数——负数、小数、
   字符串、越界都是 `config_error`（引擎不 clamp，悄悄改起点会让"续页不重不漏"变成假话）。
+- **结构化 `rows` 不按 20 行切**：引擎与桥的结构化 `rows` 都是本页全部行（缺省最多 500 行，`count`
+  与之一致）；只有**桥的模型可见文本**用 `EXTRACT_DISPLAY=20` 只打印前 20 行，溢出给 `… +N more`
+  与 `total=T · offset=<offset+已显示行数> for the next page`（按**已显示行数**续页，避免跳过本页
+  未显示的其余行）。按引擎语义 `offset += count` 则跳过整页已返回行；两种续页口径不要混用。
+- **`save:true`（桥面）**：桥内翻页取全并落盘，每页 ≤500 行、硬顶 **2000 行 / 4MB**，文件
+  `<evidence>/extract-<n>.json`；结果带 `file`/`saved`/`bytes`，被硬顶截断给 `truncated:true` +
+  `save_limit`（`max_rows`|`max_bytes`）。回执 `rows` 是本次请求首页的结构化行（缺省 `maxItems=500`，
+  不是 20 行）；翻页全部行在文件里。桥内续页同样受 `offset ≤ 10000` 约束，不 clamp。
 - `offset=0` 且本页没被 cap 挡住时，响应与分页之前逐字节一致（不多出 `offset/total/has_more`）。
 - `total` 是**当前 DOM 匹配行总数**（这一刻的事实）；懒加载/无限滚动页面在滚动后 `total` 会变，
   续页之间页面若发生插入/删除，offset 分页可能重/漏——需要"翻到底"的穷举请用 `ctx.collect`
@@ -590,11 +666,16 @@ $ amber session --url <页> --target-resolution declared     # 缺省即 declare
   - `after.extract`：成功与独立 `extract` 同源（`rows/count/capped/max_items/blank_rows/settled…/offset?/total?/has_more?`）
     加 `rows_truncated?/cells_truncated?`；投影 ≤20 行、每格 ≤2000 字符、整块 ≤12000 字符（`maxItems` 缺省 20、
     显式 1..500；超限如实标 truncated、`count` 为投影行数）；失败 `{ok:false,code,reason,error?}`。
+    **与独立 `extract` 的差别**：独立 `extract` 缺省/上限 500 行（结构化 `rows` 不截，文本才显示 20 行）；
+    这里是 post 回执的独立有界投影，缺省 20 行且硬顶 20 行/12000 字符；显式 `maxItems` 可到 500，但投影
+    仍裁到 20 行并标 `rows_truncated`。两套上限不互相替代。
   - 子块失败只落 `after.*.ok:false`，**绝不翻转动作 `ok`/证据**。对象 `post` 对
     `click/check/fill/select/hover/scroll/set_range` 成功回执生效（`set_range` 原本无 `after`，仅对象 `post` 新增）。
 - 形状：`post` 非法（非 boolean/对象、数组、空对象、未知键、子形状非法、`fields` 闭集错误、`maxItems`/`offset`
   越界、`what:"attr"` 缺 `attr`）= `config_error`，且**在动作执行前**拒绝（不会先点再报错）；`post:true`/`false`/
-  缺省旧形状逐字节不变。
+  缺省旧形状逐字节不变。`post` 顶层/`read`/`extract` 的未知键由**引擎规格**的既有闭集在动作前拒绝
+  （`allowed` 列该层键；按 1c `reject` 口径）；**桥读层只验 `post` 为 boolean/object 并转发**，不本地早拒，
+  运行时引擎错误原样透传；`act` 顶层其它未知键按 1c 登记 `deferred`（忽略，与 `ignore` 运行时等价、仅审计元数据）。
 - 不新增池/槽值出口：`admitted` 只是 observe 已回元素的同一投影，掩码面与既有响应一致。
 
 ### act 落空时的最近命中提示（S4）
@@ -722,7 +803,9 @@ headless 实现选择面（换完整 Chrome new headless）另见 task-39 的受
 
 ## 安全性 / 纪律
 
-- `act` 的 `value` 只来自请求本身（作者给的决定），缺值 = `needs_value`，绝不猜；`fill/select` 的值
+- `act` 的 `value` 只来自请求本身（作者给的决定）：`fill/select` 缺值 = `needs_value`
+  （`field:"act.value"`、`details.needs_value`，零动作）；`set_range` 缺值或形状非法 =
+  `config_error`（`details.allowed_value_shapes`，零动作）；绝不猜值。`fill/select` 的值
   在 `--record` 轨迹里只落 `value_hash`（不落明文，轨迹可能被复制进仓库/`app.mjs`）。
 - 浏览器通道（task-43 三层选择面）：优先级 **env(`AMBERFLOW_BROWSER_CHANNEL=chrome|headless-shell`)
   > `meta.policy.browser` > 缺省（headless-shell，逐字节不变）**。session 面无 meta 层
@@ -781,4 +864,3 @@ amber run books-skeleton
 - 生成物必须能过 `amber apps check`（dry）：这是 export 的自检门，也是"骨架不是死代码"的底线。
 - 会话 trace（`<record>.trace.json`）是**会话日志**，不是 run trace：`app:"session:<runId>"`、
   `done:false`，`--replay` 会因 app/版本不匹配拒收。
-

@@ -225,7 +225,7 @@ P0 真相修复 ──┬─> P1 命名与回环 ──> P2 F2b 复测 ──┬
 | 项 | 内容 |
 |---|---|
 | 改动 | ① `PilotRuntime` 在 `final_signal_held` 之后、`finished=true` 之前：若 `effective.policy.completion.attest`，返回新哨兵 `PILOT_AWAIT_ATTEST`（不写 stop_code、不终态）。② `SessionPilotDriver.step()` 映射 `status:"consult"` + 顶层 `consult{id,kind:"attest",question_digest,answer_set:["approve","reject"],deadline_ms,evidence}`。③ 第 5 条兜底指令 **`answer`**：协议形状沿用方向文档原有设计 `answer{kind, reason?, value_key?, evidence_ref}`（`kind` 由 `consult` 给出；`answer_set` 由 consult 声明），外层包 `cmd:"answer"` 与 `consult_id` 只为会话分派；`attest` 的 `answer_set=["approve","reject"]`：approve → `verified=true`、`proof` 保持、收尾；reject → 停在 consult，**不判 verified**；同一 consult 内不可再 approve 翻盘，续法是 `redirect`（复位并发起新 consult）/`abort`/`drive_close`。④ 超时：按 `deadline_ms` 回 `consult_expired`，不睡等人；consult 保持打开，不判 verified（沿用 intervention 的缺席语义）。 |
-| 文件 | `src/app/pilot-runtime.ts`、`src/app/pilot-contract.ts`（`PILOT_AGENT_COMMANDS` 4→5）、`src/app/pilot-commands.ts`、`src/app/session-driver.ts`、`src/app/session-runtime-contract.ts`、`integrations/dsh-bridge/src/session.ts` + `index.ts`（桥 enum/参数/描述）、`src/support/session-contract.ts`（cap 表加 `consult` 块） |
+| 文件 | `src/app/pilot-runtime.ts`、`src/app/pilot-contract.ts`（`PILOT_AGENT_COMMANDS` 本批 4→5 新增 `answer`；`continue` 落地后当前为 6 个指令）、`src/app/pilot-commands.ts`、`src/app/session-driver.ts`、`src/app/session-runtime-contract.ts`、`integrations/dsh-bridge/src/session.ts` + `index.ts`（桥 enum/参数/描述）、`src/support/session-contract.ts`（cap 表加 `consult` 块） |
 | 验收 | 预声明信号 + `attest:true` → 停在 `consult`（无 stop_code）；`answer approve` → `pilot_end.verified=true`；`answer reject` → 不进终态、不 verified，宿主可继续；超时 → `consult_expired` 且不 verified。无 policy 时行为与今天逐字节一致。 |
 | v1 范围 | consult 收窄为六字段（无 `trigger/step_id/default`）；`answer` 用 `consult_id`/`answer` 外层，`kind` 可选；段级 `leg_id` 留 P4。 |
 | 风险 | `answer` 的**设计**在方向文档已存在（`consult`/`answer` 协议），本项是把设计落成第 5 指令；代码面仍是闭集变更：桥 enum、`AGENT_INTERFACE`、`bridge:test`、`verify:pilot` 同批改。旧调用方不受影响（不声明 policy 不会出现 consult）。替代方案：塞进 `resume` —— 拒绝，语义会把"补信息"与"给边界"混成一种证据。 |
@@ -290,7 +290,7 @@ P0 真相修复 ──┬─> P1 命名与回环 ──> P2 F2b 复测 ──┬
 | `policy_refused` | `pilot-runtime`（deny 分支） | `projectHandoff` | 新行（键数/字符界） | `driveHandoff` | 同上 |
 | `precondition_named` / `abstain_reason` | `pilot-attribution`（`attributionFacts`） | `projectHandoff` | 新行 | `driveHandoff` | 同上 |
 | `unblock_actions` | `pilot-attribution`（`unblockActionsOf`） | `projectHandoff` | 条数（≤3）+ 单条字符界 | `driveHandoff` | 同上 |
-| `consult` / `answer` | `pilot-runtime` / `session-driver` | `step` 响应 / `command` 回执 | `SESSION_EVIDENCE_CAP_TABLE.consult`（新块） | `driveResult` / `driveEvents` | `BRIDGE_DRIVE_COMMANDS` 4→5、`AGENT_INTERFACE` |
+| `consult` / `answer` | `pilot-runtime` / `session-driver` | `step` 响应 / `command` 回执 | `SESSION_EVIDENCE_CAP_TABLE.consult`（新块） | `driveResult` / `driveEvents` | `BRIDGE_DRIVE_COMMANDS`（本批 4→5 新增 `answer`；`continue` 落地后当前为 6 个指令）、`AGENT_INTERFACE` |
 | `legs` / `leg_id` | `pilot-contract` / `pilot-runtime` | `driveStartProblem` / `pilot_end` / handoff | `legs` ≤8、`id` ≤40 | `summarize` / `driveHandoff` | 同上 |
 | `supervision` / `effective_policy` | `pilot-policy` | `pilot_end` / `statusBody` | summary 白名单 | `driveSummary` / `driveStatus` | `AGENT_INTERFACE` §drive |
 
@@ -1891,14 +1891,18 @@ P0 落地后同一任务重跑 **2 次**，任一条命中即停：
   留作下一批；诊断已把「9 次盲试」收敛到「1 次明确指路」，先验证收益。
 
 #### B. 观察面成本（`snapshot` 内联截图）
-- `amberflow_session` 的 `snapshot{screenshot:true}` 结果带 `screenshot_file`。桥 `execute` 读该 PNG →
+- `amberflow_session` 的 `snapshot` **两面缺省截图**（`screenshot !== false`；显式 `screenshot:false` 才关闭），默认结果即带 `screenshot_file`。桥 `execute` 读该 PNG →
   DSH `attachments.saveImage({data, mediaType, name})` → 返回值带 `screenshot_image`（ref 字段）→
   `render` 返回 `[{type:'text',...},{type:'image',attachment:ref}]`（与 `read_image` 同机制）。
-- 无 attachments 服务 / 读文件失败 / 存附件失败 → 退回旧行为（文本只给路径），不报错。
+- 无 attachments 服务 / 读文件失败 / 存附件失败 → 保留旧行为（文本只给 `screenshot_file` 路径），不报错。
 - 文本面仍留 `screenshot: <path>`，并在内联成功时加一句"image attached inline — no read_image needed"；
   `snapshot`/`screenshot` 参数描述同步（注意 `op` 描述 800 预算；`amberflow_session` 工具描述预算由 prompt-hit 看）。
 - 预期省轮数：AB4 ~16 轮、AB5 ~42 轮（截图成对时一轮替代两轮；若 agent 因此更愿意截图，省得更多但轮数口径另看）。
-- **不做**：默认截图（仍 `screenshot:true` 显式）；不改 `read_image`。
+- **旧决定作废（ADR §3.4/§3.11 #4）**：原「不做默认截图（仍 `screenshot:true` 显式）」已由协议 1b 的**缺省截图**取代；
+  该效率项是**否证项**：A/B 预注册见 `.scratch/session-protocol/experiments/06-snapshot-default-screenshot.md`，
+  **NOT RUN**（无真实站点/模型 harness，未编造数据；不构成已证成收益）。回退条件：若无轮数收益或非视觉
+  `snapshot` 的多模态 token 成本显著，则回退为缺省不截图、保留显式 `screenshot:true` 逃生口；
+  `screenshot:false` 始终可关；不改 `read_image`。
 - 风险：`attachments.saveImage` 路由门控/持久化未在桥测试里跑过——dev 需用 live 会话验证截图真被模型看到。
 
 #### C. 受控验证场景：`resume{goal}` 通道（目标在池里但题面模糊）
@@ -1997,7 +2001,8 @@ A/B6 失败总计 10 次（均被正确处理，无重试风暴）；A/B8 无 `s
 
 **能说**：
 - **内联截图直接生效**：A/B6/A/B8 的 `read_image` 均为 **0**（修前 16/42），截图全部经 `snapshot{screenshot:true}`
-  内联到达（24/27 个 image block）；两轮推理里不再出现"再 `read_image` 看截图"的动作。
+  内联到达（24/27 个 image block；当时调用方显式传 `screenshot:true`，1b 起缺省即截图，06 否证项 A/B 仍 NOT RUN）；
+  两轮推理里不再出现"再 `read_image` 看截图"的动作。
   headful 阶段 M1 从 A/B4 47 / A/B5 83 降到 **A/B6 23**（等量观察改为文本 `read`/`extract` 或内联图）。
 - **滑块收敛变快**：A/B6 step 37 `input[type=range]`（多柄 `config_error`）→ step 38 `row-index:2` 成功；
   A/B8 step 30 `div[class~GPk0jc]`（class 选择器）落空回执带新的 `滑块寻址` 指引 → step 34 改用
@@ -2307,8 +2312,38 @@ A/B8 的 extract 12.7% 几乎全部来自 T1S70 一次 `extract rows=a` 回执 2
    节省估算 1.4–1.6×；属部署/引擎行为偏好（资源、反爬与体验）。
 3. **drive 详情段**（E）：每店 Reviews+展开 30–40 轮（6.4–9.8M）潜力，但当前 0 段完成（step-0 弃权、
    needs_value、收据无 actions、无 final_signal）；要先决定是否投入把详情段做通。
-4. **`act post` 的投影策略**：`after.extract` 目前固定投影 ≤20 行/≤12000 字符（超限截断并标
-   `rows_truncated`），`maxItems` 可到 500；要不要改为「`maxItems` 严格 ≤20 直接 config_error」或
-   「不截断、只按 `maxItems`」？属回执大小 vs 完整性的偏好。
+4. **`act post` 的投影策略（现状已明，产品选择仍开放）**：独立 `extract` 缺省/上限 500 行（结构化 `rows` 全量回本页，模型可见文本只显示前 20 行，续页 `offset` 按已显示行数推进）；`after.extract` 是**独立有界回执**：`maxItems` 缺省 20、显式允许 1..500，投影固定 ≤20 行/≤12000 字符（超限截断并标 `rows_truncated`，`count` 为投影行数）。是否把 `after.extract` 改为「`maxItems` 严格 ≤20 直接 config_error」或「不截断、只按 `maxItems`」，仍属回执大小 vs 完整性偏好；本批不改现状；05 提取 A/B 预注册（`.scratch/session-protocol/experiments/05-extract-20-vs-500.md`）**NOT RUN**，不主张已证成收益。
 5. **是否把对象 `post` 的 `settled/region_text/admitted` 一并带上**（当前只有 `post:true` 带）——
    会加大回执；默认不带是小回执取向。
+
+> **协议 1b/1c 预注册 A/B 状态（2026-12-17）**：`.scratch/session-protocol/experiments/` 下
+> `05-extract-20-vs-500.md`、`06-observe-60-vs-120.md`、`06-snapshot-default-screenshot.md`、
+> `08-unknown-key-reject-1c.md` 均为 **NOT RUN**（离线工作区无真实站点走查/模型 harness，无两臂会话
+> `.jsonl` 可复算；未采样、未编造数据）。它们只是预注册，**不构成已证成收益**：`observe.max` 的
+> 桥 60 / 引擎 120 是规格 `faceDefaults` 显式面绑定（A/B 证成前桥保持 60）；`extract.max_items` 缺省
+> 500、`snapshot` 缺省截图与未知键 1c 灰度均按实现语义落地并保留独立回退条件/回滚路径（见各记录）；
+> `wait_for` 的 540s 轮询上界与引擎静默 600s 看门狗（`engine_unresponsive`）是安全边界，不是 A/B 收益项。
+
+---
+
+## 26. 引擎侧 E1/E2 的真实站点 A/B 重跑（A/B9 / A/B10）
+
+### 26.0 预注册
+
+- **问题**：§25 的引擎侧两个原语——E1 `extract` 字段 `selector@attr`、E2 `act post` 对象 `{read?, extract?}`——
+  在真实站点走查里的**实际**轮数/tokens 收益与采用情况，而非 bench/外推。
+- **条件**：同任务（Maps 餐厅筛选 + 前 5 家首评）、同零提示 + 同实验隔离约束；代码 = `062ef18`（`e330338` 之后
+  的引擎侧 E1/E2 + 文档）；与 A/B4–A/B8 逐字同题面。跑 2 次取中位。
+- **基准**：修前方差源前 A/B6/A/B8 中位（`e330338` 之前、无 E1/E2）：**225.5 轮 / 30.52M / M1 63.5 /
+  首次 headful 80.5 / read_image 0**。
+- **指标**：
+  1. 主：轮数、tokens（`tools/walkthrough-cost.ts` 复算）、M1、首次 headful；`cacheRead`/`output`/c0/a_eff。
+  2. 采用（关键）：`extract` 里 `selector@attr` 字段的次数（E1）、`act` 里 `post` 对象 `{read|extract}` 的次数（E2）；
+     `extract`/`read`/`observe`/`act` 调用数；act→观察对数量（是否下降）；失败/重试。
+  3. 正确性：5/5 家 × 必填字段；与 A/B6/A/B8 共同餐厅首评正文/作者/星级/时间一致性。
+  4. 隔离：`/tmp/ab-audit.py` 扫全部 tool call 原始参数（须 CLEAN）。
+- **预期（§25.2 外推）**：E2 全量采用（act→观察对 54–62 对全部合并）乐观上界 24–27% 轮数 → 约 165–170 轮 /
+  ~22–24M；E1 采用可减少逐卡星级 `read attr`。**若两轮采用为 0 且中位无改善 → 如实报「原语未被自发采用」，
+  不归因失败于原语本身**（bench/lane 已证其能力）。
+- **kill/处置**：污染 → 该轮指标作废并重跑；服务端中断（524）→ 同会话续跑并标注（沿用 A/B8 处置）；
+  两轮无改善且采用 0 → 停，不再盲跑，转为「让原语可发现/默认化」的决策项（提示/默认行为属产品选择）。

@@ -244,7 +244,7 @@ amber apps remove <id> [--yes] [--force]
 **不再提供** `amberflow_plan`、`amberflow_app_set_step`、`amberflow_app_set_invariant`、
 `amberflow_app_remove_step`。Agent 用文件系统读取/编辑 `app.mjs`；桥不写任意代码。
 
-工具描述约定（条数与长度预算由 `npm run prompt-hit` 的 bridge_desc 组观测，本文不抄数字）：目标先行——首句 ≤120 字符说明「何时用 + 做什么」；总长目标 ≤600 字符（硬上限 800）；`*_<name>` 参数前缀约定只在 `amberflow_app_check` 描述里声明一次，其它工具不重复；`amber <cmd>` 必须存在于 registry；不写站点/业务专名。**唯一例外是 `amberflow_session` 的 `op` 描述**：它承载主接口四件套的 Purpose / Usage / Example，是唯一需要超过 600 才说得清的一段，硬上限仍是 800。
+工具描述约定（条数与长度预算由 `npm run prompt-hit` 的 bridge_desc 组**以 warn-only 观测**，本文不抄数字；数量基线漂移只 warn，非门禁；新增/删除描述需重审长度预算）：目标先行——首句 ≤120 字符说明「何时用 + 做什么」；总长目标 ≤600 字符（硬上限 800）；`*_<name>` 参数前缀约定只在 `amberflow_app_check` 描述里声明一次，其它工具不重复；`amber <cmd>` 必须存在于 registry；不写站点/业务专名。**唯一例外是 `amberflow_session` 的 `op` 描述**：它承载主接口四件套的 Purpose / Usage / Example，是唯一需要超过 600 才说得清的一段，硬上限仍是 800。
 
 `amberflow_run` 参数：
 
@@ -341,7 +341,10 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
      `rows/count/capped/max_items/blank_rows/settled…/offset?/total?/has_more?` 加裁剪标记
      `rows_truncated?/cells_truncated?`；投影上界 ≤20 行、每格 ≤2000 字符、整块 rows JSON ≤12000 字符
      （超限如实标 truncated、`count` 为投影行数、裁剪时 `capped/has_more` 置 true；`maxItems` 缺省 20、
-     显式 1..500 交既有求值）；失败 = `{ok:false, code, reason, error?}`。
+     显式 1..500 交既有求值）；失败 = `{ok:false, code, reason, error?}`。**与独立 `extract` 的差别
+     要记清**：独立 `extract` 缺省/上限 500 行，模型文本只显示前 20 行但结构化 `rows` 不截；这里的
+     `after.extract` 是**独立有界回执**，缺省 20 行、投影硬顶 ≤20 行/≤12000 字符（显式 `maxItems`
+     可到 500，但投影仍裁到 20 行并标 `rows_truncated`、`count` 为投影行数）——两套上限不互相替代。
    - **失败隔离**：`after.read`/`after.extract` 失败只落子块 `ok:false`（附 `code`/`reason`），**绝不
      翻转动作的 `ok` 与动作证据**。对象 `post` 对 `click/check/fill/select/hover/scroll/set_range` 成功
      回执生效（`set_range` 原本无 `after`，仅带对象 `post` 时新增）。
@@ -350,7 +353,9 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - 观察失败/超时只让对应键缺省，不改 `ok`/`changed`/`executed`，也不新增停因。
 - 形状：`post` 非法（非 boolean/对象、数组、空对象 `{}`、未知键、`read`/`extract` 子形状非法、
   `fields` 闭集错误、`what` 闭集外、`maxItems`/`offset` 越界、`what:"attr"` 缺 `attr`）=
-  `config_error`，且在**动作执行前**拒绝（零动作、`--record` 无动作行、页面不动）。
+  `config_error`，且在**动作执行前**拒绝（零动作、`--record` 无动作行、页面不动）。其中 `post` 顶层/
+  嵌套未知键闭集由**引擎**规格拒绝；**桥读层只验 `post` 为 boolean/object 并转发**（不本地早拒，引擎
+  错误原样透传）；`act` 顶层其它未知键仍 deferred（忽略，运行时等同 ignore、仅审计元数据）。
 - 桥渲染：`after.read` 渲染为 `after.read: <what>(<selector>[, attr]) = "<value>"`（失败
   `after.read: FAIL <code> — <subject> — <reason>`）；`after.extract` 渲染为
   `after.extract: N row(s) (flags)` + 行 JSON（有界，超出给 `… +N more`）。
@@ -443,16 +448,22 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - **run 面不受影响**：命令步 `ctx.command("scroll", sel, {to})`、`ctx.scrollList`、`scrollDocument`
   的语义与产物逐字节不变。
 
-`amberflow_session` 的 `extract` 分页与落盘（C1）：
+`amberflow_session` 的 `extract` 分页与落盘（C1；05 预注册 A/B `05-extract-20-vs-500.md` **NOT RUN**）：
 
 - **`count` 是本页返回行数，不是总数**（旧语义不变）；分页用 `offset`（0-based 整数 0..10000，
   非法 = `config_error`）。引擎在 `capped` 或 `offset>0` 时给 `offset`/`total`/`has_more`
   （`has_more = offset+count < total`）——把 `offset` 加上本页 `count` 续页，`has_more:false` 即到底。
-  `offset=0` 且未 cap 时响应键集与之前逐字节一致。
+  `offset=0` 且未 cap 时响应键集与之前逐字节一致。每页 `maxItems` 缺省/上限 **500**（显式 1..500）。
+- **结构化 `rows` 不按 20 行切**：桥回执的 `rows` 是本页全部行（缺省最多 500 行；`count` 与之一致）；
+  只有**模型可见文本**用 `EXTRACT_DISPLAY=20` 只打印前 20 行，超出给 `… +N more` 与
+  `total=T · offset=<offset+已显示行数> for the next page`（按**已显示行数**推进，避免下一页跳过
+  本页未显示的其余行）。按引擎语义 `offset += count` 则直接跳过本页全部返回行；两种续页口径
+  不要混用。`observe` 无 offset。
 - **`save:true`** = 桥内翻页取全并落盘：每页 ≤500 行、硬顶 **2000 行 / 4MB**，文件
   `<evidence_dir>/extract-<n>.json`（n = 本会话落盘序号），结果带 `file`/`saved`/`bytes`；
-  被硬顶截断时如实给 `truncated:true` + `save_limit`（`max_rows`|`max_bytes`）。`rows` 仍只给
-  首页 ≤20 行。
+  被硬顶截断时如实给 `truncated:true` + `save_limit`（`max_rows`|`max_bytes`）。`rows` 是本次
+  请求首页的结构化行（缺省 `maxItems=500`，不是只给 20 行）；翻页取全的 2000 行在落盘文件里，
+  不塞回 `rows`。
 - **`save:true` 的内部续页同样受 `offset` 上限约束**：桥用 `offset+本页行数` 发下一张
   `extract` 请求，引擎上限 `offset ≤ 10000` 不因 save 放宽、桥也不 clamp——请求起点 > 8000
   且数据未到末页时，续页会越过 10000 并以 `config_error` 收尾（2000 行硬顶本身触不到该上限）。
@@ -552,12 +563,14 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 
 `amberflow_session` 的信号校验报错（C3）：
 
-- 引擎 `amber session` 的形状失败仍是 `{ok:false, code:"config_error", problems:[…]}`，但 `reason`
-  现在带**合法形态**提示（叶 `{op:[arg…]}` 按位置放数组；组合 `all_of`/`any_of`/`not`；对象形
-  `{selector,text}` 非法），与 CLI/加载期同一出处（`src/engine/signals.ts` 的 `SIGNAL_SHAPE_HINT`）。
-  `problems` 数组原样保留，调用方不用再拼提示；桥的失败投影给 `code` + `reason`（含同一份提示），
-  并把 `problems` 一并透出（引擎有才有、逐项有界：对象项按 `field`/`kind`/`raw`/`attr`/`value`
-  投影，字符串项截 300 字符，至多 10 条；模型可见渲染在 `problems:` 行下逐条列出）。
+- 引擎 `amber session` 的形状失败是统一错误对象（04/§3.0）
+  `{ok:false, code:"config_error", reason, field?, details:{problems:[…]}}`——**没有顶层 `problems`**
+  （旧顶层键已退役；桥回执也不得再出现）。`reason` 带**合法形态**提示（叶 `{op:[arg…]}` 按位置放
+  数组；组合 `all_of`/`any_of`/`not`；对象形 `{selector,text}` 非法），与 CLI/加载期同一出处
+  （`src/engine/signals.ts` 的 `SIGNAL_SHAPE_HINT`）。`details.problems` 数组原样保留，调用方不用
+  再拼提示；桥的失败投影原样透传 `details.problems`（引擎有才有、逐项有界：对象项按
+  `field`/`kind`/`raw`/`attr`/`value` 投影，字符串项截 300 字符，至多 10 条；模型可见渲染在
+  `problems:` 行下逐条列出）。
 
 `amberflow_session` 的 `tab` op（F76/F77，P3）：
 
@@ -590,9 +603,11 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 
 - `open` 时可传 `idle_timeout_ms`（整数）：**本会话**的桥侧 idle TTL。缺省不传 = 部署管理器缺省
   （`Config.sessionIdleMs`，缺省 300s）——行为逐字节不变；`0` = **不限**（仅显式，reaper 跳过该
-  会话）；非整数或 1..999 ⇒ `config_error`（`idle_timeout_ms must be 0 or an integer >= 1000`）。
-  **不受部署 `sessionIdleMs` 的 1h 配置帽约束**——那约束的是管理器缺省值的配置面，不是单会话
-  显式值。其他 op 传入 ⇒ `config_error`（不静默忽略）。
+  会话）；合法值为**整数 0..86400000（0..24h；0 = 不限，1..999 显式值同样合法）**；非整数、负数或
+  `>86400000` ⇒ `config_error`（`idle_timeout_ms must be an integer in [0, 86400000] (got …)`，
+  字段 `open.idle_timeout_ms`）。per-session 显式值不受部署
+  `sessionIdleMs` 的 1h 配置帽约束（那约束的是管理器缺省值的配置面）。其他 op 传入 ⇒ `config_error`
+  （全局 open-only 规则，不静默忽略）。
 - 引擎子进程**原样跟随**（F80 评审修正）：显式 `0` ⇒ 子进程 `--idle-timeout-ms 0`（真·不限，
   仅靠 stdin EOF 退出兜底）；显式 `>0` ⇒ `min(24h, max(600s, 2×ttl))`（仅孤儿兜底，且不越
   CLI 的 24h 帽）；缺省不传 ⇒ 子进程 600s（spawn argv 逐字节不变，回归不变量）。
@@ -601,7 +616,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 
 `amberflow_session` 的 `goto` op（受控导航）：
 
-- `{"op":"goto","session_id":"s-…","url":"…","timeout_ms?":…}`：受控导航——**与 open 同一条实现**
+- `{"op":"goto","session_id":"s-…","url":"…"}`：受控导航——**与 open 同一条实现**
   （引擎 `CtxRuntime.navigate` 单一判定：hosts 信封前置检查 → goto(domcontentloaded) →
   `unreachable`/`config_error` 结构化分类 → 落地检查（302 跨主机 = `host_not_allowed`））；
   导航纪律缺省沿用会话 hosts（会话无 meta，entry-only 闸门对会话面恒放行，与 open 同口径）。
@@ -610,8 +625,11 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
 - 成功返回 `{ok:true, op:"goto", session_id, url, title?, hosts}`（与 open 同形；桥同步
   state.url/title，tab list/会话清单显示新页）；task-38 flap 监听与有界自愈对 goto 同样生效——
   判定 flap 时响应带 `code:"navigation_flapping"` + `navigations/window_ms/urls_sample/healed/
-  heal_url?` 诊断组（自愈失败 = `ok:false` 结构化透传）。`timeout_ms` 为整数 1..120000
-  （缺省引擎 30s 帽；越界 = `config_error`，不静默钳制）。
+  heal_url?` 诊断组（自愈失败 = `ok:false` 结构化透传）。**桥面 `goto` 不接受 `timeout_ms`**——
+  `timeout_ms` 只被 `wait_for` 接受（全局规则，其余 op 传入即 `config_error`）；引擎协议请求行
+  `{"type":"goto","url":…,"timeoutMs?":…}` 的 `timeoutMs` 是整数 **1..120000**（缺省导航帽 30s；
+  越界 = `config_error`，不静默钳制）。两个名字/两个面不要混用：桥面的 `timeout_ms` 不是
+  `goto.timeoutMs` 的别名。
 - 轨迹与导出：goto 记 `type:"goto"` 行（`amber session export` 只认 open/mark/act 行，goto 行被
   如实跳过——导出的骨架不含导航步，作者按现场手写 `ctx.open`/`ctx.arrive`）。换日期/换列表页
   从此不用关开会话改 URL（高频开关撞站点风控的动因由此消除）。
@@ -660,7 +678,7 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   - **段级**：上一段驾驶已结束（`drive`/`drive_command` 回执 `status` 为 `done`/`aborted`，或引擎以 `drive_terminal` 拒绝且本次**未给 goal**——段终态探测）之后，`observe`/`explore`/`act`/`read`/`extract` 的成功回执各带一行 `advisory`（`next: the last drive segment is complete — start the next subgoal with drive{goal:"<the next subgoal>"} …`）。段号只在 `drive` 家族回执的 `segment:` 行给（引擎只对第 2 段起给），桥不发明 `n/N`。带 goal 仍被 `drive_terminal` 拒（段数用满 / 浏览器已死）**不挂**段级提醒——那一档的出口是回执自己的 close→open 两步。新的 `drive{goal}` 一开段即清除。
   - **`done` 回执自带下一段出口**：`drive`/`drive_command` 的 `status:"done"` 回执渲染 `next: this segment is complete — start the next subgoal with drive{goal:"<the next subgoal>"} (a new goal opens the next segment on the same page; act is one step, not a continuation)`；`drive_status` 是只读回显，不带。
   - 例外的可命名条件只有三条：交接已开（`handoff`/`handoff_open` 指向 `observe`/`act`）、决策源不可用（`amberflow_status` 的 decision / ask probe）、以及 `read`/`extract` 取数（始终可用）。**页面结构未知先 `explore`**：一次只读测量拿到候选行、自证 hint、路线类与确定性建议入口，再 `drive` 同一页；`explore` 的 `next` 建议以**段**为单位（多步页面给 `drive{goal}` 首选、`act` 降为单步兜底；结构上已收敛到单步终点时才把 `act` 排前）。**已知下一步也要先 `drive`**：点名入口是交接后的 `drive_command{cmd:"resume",hint}`，不是 `act`；桥不拒绝手工 `act`（默认 ≠ 禁止），但未驾驶前它会带提醒。
-- `{"op":"open","url":"…","goal":"…"}`：**入场委托**——打开成功后，桥立即在同一会话跑一轮 `drive{goal}`；回执 = open 字段 + `drive` 子块（`drive` 失败不把 open 判失败：会话已可用，驾驶失败结构化落在子块；**例外**：委托驾驶把引擎带死（看门狗/子进程退出/`session_end`）时会话已不可用，open 报 `ok:false` + `session_alive:false`，`drive` 子块仍带停因）。同一请求里的其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮；`open.goal` 空串 = `config_error`（在 spawn 之前拒绝）。
+- `{"op":"open","url":"…","goal":"…"}`：**入场委托**——打开成功后，桥立即在同一会话跑一轮 `drive{goal}`；回执 = open 字段 + `drive` 子块（`drive` 失败不把 open 判失败：会话已可用，驾驶失败结构化落在子块；**例外**：委托驾驶把引擎带死（看门狗/子进程退出/`session_end`）时会话已不可用，open 报 `ok:false` + `session_alive:false`，`drive` 子块仍带停因）。同一请求里的其它驾驶参数（`max_steps`/`final_signal`/`driver`/`policy`/`slots`…）原样透传给这一轮；`open.goal` 空串 = `config_error`（字段 `open.goal`，在 spawn 之前拒绝）。**无 goal 却带任何驱动字段**（`max_steps`/`final_signal`/`intent`/`policy`/`row_facts`/`conf_floor`/`expect_url`/`expect_arrival`/`driver`/`slots`）同样在 spawn 前 `config_error`（字段 `open.goal`，`reason:"open with drive fields requires a non-empty goal"`）；`open` 的未知额外键按 1c 登记 `ignore` 放行。
 - `{"op":"drive","session_id":"s-…","goal":"…","max_steps?":1..200,"final_signal?":{…},
   "conf_floor?":0..1,"expect_url?":"…","expect_arrival?":"…","driver?":"model"|"agent","slots?":{"k":"v"}}`：首次调用
   构造附着式 pilot（`ownsSession:false`、`skipStartNavigation:true`、hosts=会话信封、独立 pilot 证据
@@ -685,6 +703,11 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   `note?` = 指令备注（非空字符串、≤300 字符）：只随该指令记入 pilot 自身 trace/record
   （`out_dir/pilot-trace.jsonl` 的 `command` 行 `args.note`），**不回显**在响应/run 结果里；
   空串或超长 = `config_error`。
+  `answer` / `consult_id` / `reason` **只允许随 `cmd:"answer"`**；其它 cmd 带这些字段 = `config_error`
+  （`driveCommand.answer is only accepted with cmd "answer"` / `driveCommand.answer.consult_id` /
+  `driveCommand.answer.reason`；`reason` ≤300 字符、`consult_id` ≤200 字符）；`extend_steps` 只在
+  `cmd:"continue"` 下有意义（缺省 32、单次 1..200、累计上限 400）；未知键按 1c `driveCommand`
+  策略拒绝（`allowed` 列桥面原始入参名，含 `skip`/`extend_steps`/`consult_id`/`reason`）。
   `resume.value` 是字符串时：值的键序 = 显式 `target` → 交接块顶层的 `needs_value.key`（引擎记录的
   未决目标键；evidence 里另有一份原始值，但桥面不投影 evidence）→ 历史兜底 `resumed`；同时带
   `hint` 时值跟着 **hint 命中目标** 走（值绑定到该目标的键）。对象值（`{"<key>":"<值>"}`）= 多槽
@@ -874,13 +897,16 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   （如 `#region button, #region a`）。
 - **`what`（read）**：`text` = innerText、`value` = inputValue、`count` = 匹配数、`attr` = 属性值
   （配 `attr` 参数给属性名；`what:"attr"` 缺 `attr` = `config_error`）。
-- **`screenshot`**：`snapshot` 写一张视口截图；`act` 只在动作失败时写
-  `<evidence_dir>/act-<n>-failure.png`。桥通道下，宿主挂载了附件服务且图片可读时，截图**随回执
+- **`screenshot`**：`snapshot` **缺省写一张视口截图**（`screenshot !== false` 即截图；显式
+  `screenshot:false` 关闭；06 默认截图否证项 A/B 预注册 NOT RUN）；`act` 的 `screenshot` 缺省
+  `false`，只在失败时写 `<evidence_dir>/act-<n>-failure.png`。桥通道下，宿主挂载了附件服务且图片可读时，截图**随回执
   内联为 image block**（文本行 `screenshot: <path> (attached inline — no read_image needed)`），
   不需要再调一次 `read_image`；宿主无附件服务 / 读不到 / 非 PNG / 超限时退回旧行为（只回路径、
   逐字节不变）。路径事实始终保留（可再 `read_image` / 作产物）。
-- **`timeout_ms`**：只有 `wait_for` 接受（poll window = 调用方要求等信号多久）；其余 op 一直等到有
-  结果或真引擎故障——调用方自带的传输期限会变成隐藏预算，所以其它 op 传入即 `config_error`。
+- **`timeout_ms`**：只有 `wait_for` 接受（poll window = 调用方要求等信号多久；桥面 `timeout_ms`
+  0..540000ms、缺省 15000；引擎协议行 `timeoutMs` 0..540000 / `pollMs` 1..60000 缺省 200）；其余
+  op 一直等到有结果或真引擎故障——调用方自带的传输期限会变成隐藏预算，所以其它 op 传入即
+  `config_error`。引擎 stdio 连续 600s 无任何协议行 = 真故障 `engine_unresponsive`。
 - **`final_signal`（drive）**：信号必须**动作之后**才成立；开跑前已成立的信号会让这一轮 0 步结束、
   不点击。
 - **`goal`**：`open.goal` 空串 = `config_error`（spawn 之前拒绝）；`drive` 省略 goal = 复用当前段
@@ -889,6 +915,62 @@ note），并让错误消息引用该路径——已完成步骤的证据至少�
   人类答复；Agent 应先征询人是否继续（累计上限 400，见「`drive` 系列 op」）。
 - **`hint`（`drive_command resume`）**：点名更准的目标；唯一命中时确定性执行，零模型票。
 - **`skip`（`drive_command resume`）**：把上一次选中的目标加入禁选集，不点名替代直接继续。
+
+### 3.0 会话协议错误对象、模型可见渲染与未知键（1c 灰度）
+
+`amberflow_session` 的桥面与引擎面共享**同一个错误对象**（统一形状与边界唯一出处 =
+`src/support/session-protocol-interpreter-model.ts` 的 `PROTOCOL_ERROR_LIMITS`；04 收口，旧顶层
+`allowed_types`/`allowed_fields` 等已退役）：
+
+```json
+{ "ok": false, "code": "config_error", "reason": "drive has unknown key \"foo\"",
+  "field": "drive.foo", "allowed": ["op", "session_id", "goal", "…"] }
+```
+
+- `code` + `reason`：`config_error`（形状/未知键/闭集/越界）、`needs_value`（`act` 的 fill/select
+  缺值）等；`reason` 是完整可读句，不被 `field` 取代。
+- `field`：op 字段用**规范引擎字段路径**（如 `drive.foo`、`driveCommand.foo`、`driveStatus.foo`、
+  `driveClose.foo`、`explore.foo`、`act.post.read.selector`、`tab.match`）；信封/全局级错误直接用
+  对应键名（未知 `type`/`op` 或缺失 `session_id` 的 field 就是 `type`/`op`/`session_id`；桥全局
+  规则是 `timeout_ms` 等）。`allowed` 是**出错这一面的可用名**，不照抄另一面：字段/未知键错误时，
+  引擎面 = `type`/`id` + 该 op 字段，桥面 = `op`/`session_id` + 桥原始入参名（如 `timeout_ms`、
+  `extend_steps`、`on_ambiguous`、`tab_action`）；未知 `type`/`op` 的 `allowed` 列该面 17 种
+  type/op 闭集。两面共享字段（如 `drive` 的 `goal`/`max_steps`）的 `reason` 与 `field` 同字节。
+- `allowed` 的 JSON 序列化长度 ≤200 字符（超长时只保留能放下的项，并**显式**追加
+  `details.allowed_truncated:true`；未超限不出现该键）；`details` 是有界机器事实：
+  `details.problems`（`fields` 闭集/信号形状问题数组，至多 10 项、逐项有界；桥原样透传）、
+  `details.needs_value`（`{op,target,executed:false}`：fill/select 缺值；`value` 绝不猜、动作不执行）、
+  `details.allowed_value_shapes`（`set_range` 缺值/形状非法时的合法形状清单）。
+- **桥面缺值本地早拒（A 口径）**：桥在发出引擎请求/动作前本地校验——`act` `fill`/`select` 缺 `value` 直接回
+  `needs_value`（`field:"act.value"`、`details.needs_value`；共享字段与引擎运行时同字节，但响应外壳同桥本地
+  协议拒，不含引擎顶层 `op/target/executed`，**无引擎往返**）；`set_range` 缺 `value` 本地回 `config_error` +
+  `details.allowed_value_shapes`。引擎面对同一坏请求仍由运行时返回 `needs_value` 并保留既有记账。边界：
+  桥仅在 `value === undefined` 时本地缺值；`set_range` 值存在但形状非法与 `value:null` 仍按旧桥行为转发引擎
+  （`value:null` 不算缺值）。`act.post` 顶层/嵌套闭集不属桥本地早拒（见未知键条）。
+- **模型可见渲染**（桥 `renderSessionResult`，04 定稿）：失败首行 `FAIL <op> [<sid>]: <code> —
+  <reason>`（引擎失败另附 `(session still alive)`）；其后按出现键逐行渲染 `field: <path>`、
+  `allowed: a | b`（再截到 200 字符）、`allowed_truncated: true`（仅 `details.allowed_truncated:true` 时）、
+  `problems:`（逐条）、`needs_value: op=… target=… executed=…`。
+  结构化 `value` 是权威；渲染只是把同一份事实送进模型上下文（只存在 JSON 里等于没给）。引擎直接
+  调用（非桥）只见错误对象，不见这些渲染行。
+- **未知键纪律（1c 首轮灰度；A/B 预注册 `08-unknown-key-reject-1c.md`，NOT RUN，无已证成收益）**：
+  - **reject**：引擎 `explore`、`drive`、`driveCommand`、`driveStatus`、`driveClose`；桥
+    `explore`、`drive`、`drive_command`、`drive_status`、`drive_close`。
+  - **ignore**：`open`（两面）。`open{goal}` 全量驱动字段与额外未知字段合法透传；但**无 goal 带
+    驱动字段**仍拒（`field:"open.goal"`，`reason:"open with drive fields requires a non-empty goal"`），
+    `open.goal` 空串同样拒。
+  - **deferred**：其余全部 op（保持 1b 忽略未知键；**`deferred` 运行时等同 `ignore`**，仅作首轮灰度审计
+    元数据，未来是否扩围另行决定）。`act` **顶层**未知键 deferred；`act.post` 顶层与嵌套 `read`/`extract`
+    的闭集由**引擎**在动作前拒绝（`field:"act.post..."`、`allowed` 列该层键；**桥读层只验 boolean/object
+    并转发，不是桥本地早拒**，引擎错误原样透传），不算 op 级未知键灰度；与桥本地早拒（缺值、`act.selector`
+    面绑定、target/on_ambiguous 等桥面显式规则）不矛盾。
+  - 新 reject 的 reason 例：`drive has unknown key "foo"`、`driveCommand has unknown key "foo"`、
+    `driveStatus has unknown key "foo"`、`driveClose has unknown key "foo"`；`explore` 沿用
+    `explore takes only an optional goal (got "foo")`。
+  - 优先级保持：全局规则（`timeout_ms` 仅 wait_for、open 专属 `idle_timeout_ms`）与已知字段规则
+    （如 `drive.goal` 空串）先于未知键；引擎死页守卫先于已知 type 的协议错误。
+  - `driveCommand.skip` 是已声明的合法 Boolean 字段（桥透传、引擎运行时消费），纳入 allowed；
+    `drive_command` 的 `answer`/`consult_id`/`reason`/`extend_steps` 等同样按面列入 allowed。
 
 ### 3.1 决策通道：桥 vs CLI（A5）
 
@@ -1062,8 +1144,10 @@ inspect 面叫 `input_type`，桥投影**两个键名都读**（先 `input_type`
 `frame` 是 observe 面独有（准入诊断与几何），inspect 面不带。差异本身是各面的职责分工，
 改它属可见的契约变化，需单独成批。
 
-- 行数 cap：缺省 60、硬上限 200（inspect 参数 `max_elements`，observe 参数 `max`）；observe 元素硬上限
-  200、帧上限 ≤6。
+- 行数 cap：**硬上限 200**；缺省按面绑定——桥面 observe 与 `amber inspect` 缺省 **60**，引擎面
+  observe 缺省 **120**（`observe.max` 是规格 `faceDefaults` 的显式面绑定；06 A/B 预注册
+  `06-observe-60-vs-120.md` **NOT RUN**，证成前桥保持 60）。参数名：inspect 用 `max_elements`、
+  observe 用 `max`；observe 帧上限 ≤6。
 - `ambiguity`（会话 `act` 歧义停，A2/F55）：`target ≤120`、`source`、`tier`、`would_act_ref`、
   `candidates_total`/`truncated`，候选 ≤5 行（`ref`/`tag`/`role` ≤16、`label`/`class`/`near` ≤40、
   `frame`、`frame_origin`（引擎 ≤120，桥 clip ≤60）、`same_label`、`suggested_hint` ≤200——B 批后
@@ -1137,6 +1221,7 @@ stdin 兜底指令闭集（每行一个 JSON 对象；单行失败纪律与 sess
 | 指令 | 形状 | 语义 |
 |---|---|---|
 | `resume` | `{hint?, goal?, value?, target?, skip?}` | `goal` = **细化题面**（弃权是"按这个题面无法决策"，正确响应是把题面改得更可达——补背景 / 补目标 / 补前置条件，而不是接管任务）：写进总目标、**不调 `redirectReset()`**，所以步史 / 账本 / 禁选全部保留，同一目标再试仍受 `guardStop` 约束；与 `hint` 成对——`hint` 点名一步，`goal` 换更可达的题面；回执带 `goal_digest` 证明细化已落地。`value` 对象 = 多槽 k:v 并入值袋；字符串 = 单值，键序 `target` → 交接块顶层 `needs_value.key`（引擎记录的未决目标键）→ `resumed`（历史兜底；真实标签永不命中它），带 `hint` 时值跟 hint 命中目标走；**值键跨轮漂移**（同控件的抽池 label 形状变了，如首轮 `label="Search Google Maps"`、次轮只剩 `name=q`）不必照最新交接键重发：引擎按 name/id 稳定身份把已给过的值回放到本轮键（池内该身份唯一才回放；身份变了/无法证明则不粘，如实再要值）；`hint` 唯一命中即确定性执行（零模型），撞歧义（多候选签名互异）= `target_ambiguous` 只停不选，落空 = 下次交接**顶层**带 `resume_hint:{hint,missed:true}`（evidence 里有同一份原始值；若点名本身是闭集表达不了的 CSS 构造，evidence 另带 `resume_hint_shape` 点名「形状非法 + 解析成了什么」——与「页面上没有这个元素」可区分；合法形状落空不带该键）；`skip:true` 把最近一次驾驶选中的目标加入禁选后继续 |
+| `continue` | `{extend_steps?}` | 预算停因（`stop_code:"budget_exceeded"`）专用：追加 `extend_steps` 步（缺省 32、单次 1..200、累计上限 400）并接上同一驾驶段（步史/禁选/账本/trace/record 全保留）；单次越界 = `config_error`（不 clamp），累计超上限 = `budget_ceiling` + `can_continue:false`；步史与段级 `final_signal`/`expect_arrival` 保留（只有 `redirect` 清段级声明） |
 | `redirect` | `{url? \| goal?}` | 换入口或换目标；步史与禁选清段重新累计，**预算不清零**（预算重置请起新 pilot）；**段级完成声明随之作废**——`final_signal` / `expect_arrival` 不跨 redirect 生效，续做须重新声明（之后 `finish` 不带 `signal` 且无新预声明 = `config_error: finish needs a signal`；`expect_arrival` 不再命中旧锚点） |
 | `answer` | `{consult_id, answer:"approve"\|"reject", reason?}` | 应答 `consult`（`kind:"attest"` 终点见证 / `kind:"login_wall"` 动作前登录墙）。`attest.approve` 仅把已成立的预声明信号落成终态，`reject`/超时保持 consult、不 `verified`；`login_wall.approve` 只搬一次性批准，下一轮按 esig 重定位执行（找不到 = `low_confidence`），`reject`/超时落 `account_wall_before`、零动作；无 consult 或 id 不匹配 = `config_error` |
 | `finish` | `{signal?}` | 声明最终信号（或复用预声明的 `--final-signal`）；`checkSignal` 验证成立才记 `final_signal_held`。**预声明成立优先**（记 `proof:"predeclared"`、`verified:true`）；预声明不成立而 Agent 信号成立 → `proof:"agent_declared"`；都不成立 = `code:"signal_not_held"` 单行拒绝，交接保持打开。`signal` 走 `drive_command` 白名单（`validateSignalSpec` 同一校验器） |

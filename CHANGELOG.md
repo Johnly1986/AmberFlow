@@ -4,6 +4,56 @@ AmberFlow（冻结计划的浏览器自动化中间件）的显著变更。本�
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased] — 会话协议复核修复：桥缺值本地早拒、单源校验、fail-closed 与规模拆分
+
+- **M1 桥 act 缺值本地早拒（A 口径）**：`fill`/`select` 缺 `value` 与 `set_range` 缺 `value` 在桥读层
+  （`readBridgeCall`）按旧优先级 `act_op→target→value→selector/on_ambiguous` 直接拒绝，不发引擎请求、
+  不 spawn/不动作；响应外壳同桥本地协议拒，只含 `{ok:false, op:"act", code, reason, field, details?}`，
+  **不含引擎响应顶层 `op/target/executed`**。fill/select `needs_value` + `details.needs_value`；set_range
+  `config_error` + `details.allowed_value_shapes`；共享字段与引擎运行时响应逐字节一致。引擎向量/记账
+  （`actionCount`/record hints）不变；边界：桥只在 `value === undefined` 判缺值，set_range 值存在但
+  形状非法与 `value:null` 仍按旧桥转发引擎。解释器新增通用 `requiredValue` 规则，桥向量
+  (`bridge.act.fill-missing-value` / `select-missing-value` / `set-range-missing-value` + 三条合法带值转发)
+  与桥测试重写；lane 增桥本地拒对账。
+- **M2 会话路径单源校验**：`session-driver` 删除对 `driveStartProblem`/`driveCommandProblem` 的调用，
+  协议字段错误统一由 `handleLine` 走 `engineErrorShape`，状态机错误保持旧 `{ok:false,session_id,code,reason}`
+  字节；两函数降为直接调共享规格的薄包装（仅 verify-pilot/prompt-hit 复用）。`session-act-post` 删除
+  `parseActPost`/第二套 post 解析，`runActPost` 只执行规格已校验的 post；绕过规格的非法形态显式抛错，
+  不再静默丢块（timing 用例增 `post:{}`/`post:{foo:1}` 零副作用，lane/bridge:test 断言）。
+- **M3 act fallthrough fail-closed**：`session-runtime` 将规格错误传入 `doAct`（scroll 传 `doActScroll`），
+  在旧 handler 校验之后、任何动作之前结构性拦截；旧 1a 副作用时序（`page()`/记账）与旧错误合并/extras 保留。
+  lane 自动枚举 597 组合（click 21 + scroll 576）证明旧 handler 校验与规格双向等价，并断言规格拒绝时
+  0 动作、`page()` 恰 1 次；引擎非 scroll selector 忽略 vs 桥本地拒的既有面差异保留。
+- **M7/M8**：drive 族协议错误 `session_id` 口径按旧行为落定并加注释/断言（drive/driveCommand 带、
+  driveStatus/driveClose 不带）；`readEngineCall` 删除未使用 `_opts` 参数。
+- **M4/M5 文档裁定**：1c 首轮 `reject` 明确覆盖 `explore` 与**整个 drive 族**（引擎 `drive`/`driveCommand`/
+  `driveStatus`/`driveClose`，桥对应 op），名单与 `.scratch/session-protocol/experiments/08-unknown-key-reject-1c.md`
+  一致；`act.post` 顶层/嵌套闭集由**引擎**在动作前拒绝、桥读层转发（不是桥本地早拒），`act` 顶层未知键
+  仍 deferred；`ignore` 与 `deferred` 运行时等价，`deferred` 仅作首轮灰度审计元数据。M1 的桥缺值本地早拒
+  （无引擎往返/响应外壳 A）与边界同步到 ADR §2/§3/§7、`INTERACTIVE_SESSION.md`、`AGENT_INTERFACE.md`、
+  `GLOSSARY.md`、`MAINLINE.md` 及工单 07/08/09。
+- **M6 规模拆分（全部 support 文件 ≤750 行）**：`session-protocol-act-drive.ts`(800) 按 op 族拆为
+  `session-protocol-act.ts`(354) / `session-protocol-drive.ts`(457)；`session-protocol-vectors.ts`(788) 拆为
+  入口(25) + `-engine`(118)/`-bridge`(352)/`-cli`(95)/`-ops`(117)/`-errors`(83)/`-unknown`(48)（入口按原顺序
+  汇总导出完整 `SESSION_PROTOCOL_VECTORS`，生成器/digest 覆盖不变）；`session-protocol.ts`(770) 抽出
+  `session-protocol-start-rules.ts`(189)（`SESSION_PROTOCOL` 顶层导出/入口不变，617 行）；解释器**实际拆分**为
+  `session-protocol-interpreter-model.ts`(257，类型+错误边界) + `session-protocol-interpreter.ts`(576，核心)，
+  生成器经 `tools/session-protocol-inline.ts` 按 model→core 白名单相对 import 内联并自检「两源零外部依赖/
+  语法/只允许白名单相对 import + 生成物无 import/require/process」；`bridge:drift`/lane 共用同一内联源与 digest。
+- **应修项**：`allowed` 超 200 截断时 `shapeProtocolError` 追加 `details.allowed_truncated:true`，桥渲染
+  `allowed_truncated: true` 行且 `allowed:` 行仍 ≤200（未超限不出现；超限测试入 lane/bridge:test）；
+  `ABSTAIN_REASON_MAX_CHARS` 单源迁到 `session-projection.ts`、`session-contract.ts` 仅 re-export；
+  生成器对所有非 open/list 桥 op 断言 `fieldPrefix === canonicalOp` 且显式 `errorField` 落前缀（会话查找
+  先于字段错的 `startsWith` 契约），lane 独立复算；桥 `goto`/`observe` 删除 `call.wire === undefined` 死分支；
+  `session-projection-after` 引擎 read/extract 直通前提加注释 + lane 逐字节断言；54 参快照比较纳入生成器
+  `--check`（不只 `bridge:test`），并记录来源：1a 前 HEAD inline schema 54 键/键序一致、仅 `answer` 与
+  `idle_timeout_ms` 两条描述按 07 更新、其余 52 条逐字节不变；`prompt-hit` 的 `bridge_desc` 描述计数保持
+  **warn-only** 观测并在 ADR/注释写明定位（不改为 fail）。
+- **验证**：`npm run check` exit 0（含 bridge:test 101/101、bridge:drift、bridge:typecheck、maintain、
+  session-contract:check、run-parity），另跑 `verify:session-protocol`、`verify:session-drive`、
+  `verify:act-post`、`verify:session-range`、`verify:pilot-loop`、`verify:pilot`（78/78）、
+  `verify:import-graph` 全绿；生成物与 bridge lib 重建。
+
 ## [Unreleased] — 引擎侧走查效率：extract `selector@attr` + `act post` 对象后置回读
 
 - **`extract` 字段新增 `selector@attr`（行内子元素属性投影，additive）**：`fields: { stars: ".stars@aria-label" }`
@@ -3082,7 +3132,7 @@ TaskPlan 不再接受 `verify_after`（`signal` | `none`）——它的两个取
 
 ### D13 会话协议：可执行规格 + 引擎/桥双面 adapter（2026-12-16）
 
-会话面的逐 op 字段/缺省/闭集/范围/未知键策略/条件/错误模板与启动选项单源在 L0 协议规格（`src/support/session-protocol.ts` + 零依赖解释器 + 共享向量，值仍出自 `session-contract.ts`）；引擎面、桥面、CLI 是它的 adapter；桥经 `tools/session-contract-gen.ts` 的生成物拿「规格 + 解释器 + 向量 + 工具参数 + digest」，只发布桥面 port、零手写校验。两面语义统一以引擎为准；未知键默认 `reject`；错误形状统一为 `{code, reason, field, details?, allowed?}`。`handoff`/`after` 的响应投影按三层 cap 规格化列为批 2。完整理由、备选方案与迁移后果见 `docs/adr/0001-session-protocol-spec.md`；MAINLINE §3/§4 已登记。**状态：已裁决（批 1/批 2 待实施）。**
+会话面的逐 op 字段/缺省/闭集/范围/未知键策略/条件/错误模板与启动选项单源在 L0 协议规格（`src/support/session-protocol.ts` + 零依赖解释器 + 共享向量，值仍出自 `session-contract.ts`）；引擎面、桥面、CLI 是它的 adapter；桥经 `tools/session-contract-gen.ts` 的生成物拿「规格 + 解释器 + 向量 + 工具参数 + digest」，只发布桥面 port、零手写校验。两面语义统一以引擎为准（`observe.max` 缺省保留桥面 60 为显式面绑定）；未知键按 op 显式策略（批 1c 首轮：`explore`、drive 族、`act.post` 嵌套闭集 reject；其余 deferred；`open` 登记 ignore）；错误形状统一为 `{code, reason, field, details?, allowed?}`（批 1b 错误对象形状与渲染已落地，旧顶层 `allowed_*`/`problems`/`needs_value` 退役）。`wait_for` 两面上限 540s（低于 600s 引擎静默看门狗，不变量由生成器自检）；`extract` 缺省/上限统一 500、结构化 `rows` 不再 20 行硬切，文本仍显示 20 行并按已显示行数推进下一页 offset；`observe.max` 非法值两面同拒（缺省桥 60/引擎 120 由 `faceDefaults` 显式登记）；`snapshot` 两面缺省截图；`act` fill/select 缺值两面 `needs_value`、`tab` switch 缺/空 match 桥本地拒、`drive_command.answer` 仅随 `cmd=answer`、`open` 无 goal 带 drive 字段拒、`idle_timeout_ms` 0..24h（批 1b；A/B 预注册记录见 `.scratch/session-protocol/experiments/05-extract-20-vs-500.md`、`06-observe-60-vs-120.md`、`06-snapshot-default-screenshot.md`，均为 NOT RUN；批 1c 记录见 `08-unknown-key-reject-1c.md`，同为 NOT RUN）。`handoff`/`after` 的响应投影已按三层 cap 规格化（批 2）：规格/projector 在 `src/support/session-projection.ts` + `session-projection-after.ts`，桥生成物 `integrations/dsh-bridge/src/session-projection.generated.ts`；保留既有回执字节，桥逐字段复制与手写 cap 数字已删除，生成器源码文本扫描改由规格/行为断言接管（既有两面差异逐条记录于工单 10）。完整理由、备选方案与迁移后果见 `docs/adr/0001-session-protocol-spec.md`；MAINLINE §3/§4 已登记。**状态：已裁决（经走查效率评审修订）；批 1a 已实施（全部 17 引擎/桥 op 接入规格 + 54 参工具 schema）；批 1b 的错误对象形状与模型可见渲染、`wait_for` 540s/看门狗、`extract` 500/分页渲染、`observe.max` 非法值同拒、`snapshot` 缺省截图与 §3.5–§3.10 语义统一已实施；批 1c 首轮未知键 `reject` 灰度已实施（其余 op 显式 deferred，可回滚到 1b）；批 2（handoff/after 投影规格化）已实施。**
 
 ## [Unreleased] — 2026-11-16 架构评审收口（F85）：行锚 fail-closed + 恢复面/记忆面/编号口径 + F80 + lint + 在线校验 + 仓内断言
 

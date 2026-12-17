@@ -67,7 +67,8 @@ export async function doTabRequest(req: Record<string, unknown>, deps: TabOpDeps
     return {
       ok: false, code: "config_error",
       reason: `tab.action must be one of list | switch (got ${JSON.stringify(action)})`,
-      allowed_actions: ["list", "switch"],
+      field: "tab.action",
+      allowed: ["list", "switch"],
     };
   }
   // switch 的形状校验先于浏览器惰性创建（StopError 由 handleLine 统一转结构化失败）——

@@ -55,12 +55,9 @@ import { HINT_LEARN_NOTE, OVERVIEW_TEXT, STOP_ESCALATION_TEXT } from './grammar.
 import {
   DEFAULT_MAX_SESSIONS, DEFAULT_SESSION_IDLE_MS, handleSessionTool, SessionManager, type SessionToolArgs,
 } from './session.ts'
+import { BRIDGE_SESSION_TOOL_PARAMETERS, PROTOCOL_ERROR_LIMITS } from './session-protocol.generated.ts'
 import {
-  BRIDGE_ACT_OPS, BRIDGE_AMBIGUITY_MODES, BRIDGE_DRIVE_COMMANDS, BRIDGE_DRIVE_DRIVERS,
-  BRIDGE_DRIVE_LIMITS, BRIDGE_EVIDENCE_AFTER_CAPS, BRIDGE_READ_WHATS, BRIDGE_SCROLL_TARGETS,
-  BRIDGE_SESSION_CONCURRENCY,
-  BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_TAB_ACTIONS,
-  BRIDGE_WINDOW_MODES,
+  BRIDGE_EVIDENCE_AFTER_CAPS, BRIDGE_SESSION_CONCURRENCY, BRIDGE_SESSION_IDLE,
 } from './session-contract.generated.ts'
 
 /**
@@ -1126,261 +1123,7 @@ export function apply(ctx: Context, config: Config): void {
         + 'first (read-only, zero model calls), then `drive` on the same page. `observe`/`act` are the '
         + 'handoff fallback (or when the decision source is down); `read`/`extract` fetch data anytime. '
         + '`*_run` is completion truth; drive never judges it.',
-    parameters: {
-      op: {
-        type: 'string', required: true,
-        enum: BRIDGE_SESSION_OPS,
-        // 主接口（open/drive/explore/drive_command）各占一块 Purpose/Usage/Example；副驾驶兜底压在最后
-        // 一块——模型读 op 描述是为了选路，主次不分就会把兜底当成与主接口同级的常规路径。
-        description: 'open — Purpose: open the page\n'
-          + '  Usage: goal = engine drives; no goal = you step\n'
-          + '  Example: {"op":"open","url":"https://example.com/","goal":"open menu"}\n'
-          + '  {"op":"open","url":"https://example.com/"}\n'
-          + 'drive — Purpose: engine reaches a state\n'
-          + '  Usage: one-line goal; final_signal optional (held = verified)\n'
-          + '  Example: {"op":"drive","session_id":"s-1","goal":"open filter"}\n'
-          + 'explore — Purpose: measure an unknown page; 0 actions, 0 model calls\n'
-          + '  Usage: goal optional (adds a suggested entry)\n'
-          + '  Example: {"op":"explore","session_id":"s-1","goal":"find filter"}\n'
-          + 'drive_command — Purpose: steer a stopped drive\n'
-          + '  Usage: cmd=resume|continue|redirect|finish|abort|answer\n'
-          + 'read/extract — data anytime\n'
-          + 'observe/act/snapshot/tab/goto/signal/wait_for/close/list — fallback only: after handoff or decision source down.',
-      },
-      session_id: { type: 'string', description: 'Session id returned by `open`; required for every op except `open` and `list`.' },
-      url: {
-        type: 'string',
-        description: 'open/goto: entry page (http(s) only; relative paths are rejected); redirect/finish may carry it too.',
-      },
-      hosts: {
-        type: 'array', items: { type: 'string' },
-        description: 'open: navigation envelope — every host the goal may touch (redirects, cross-site landings); default = the url host.',
-      },
-      headful: {
-        type: 'boolean',
-        description: 'open: headed window — for sites that hide content from headless (login walls, limited views); auto-Xvfb without DISPLAY. Fixed at spawn: cannot be switched on a live session; close and reopen with headful:true to switch.',
-      },
-      window: {
-        type: 'string', enum: BRIDGE_WINDOW_MODES,
-        description: 'open: headed window size — maximized keeps browser chrome, fullscreen covers it; needs a visible window.',
-      },
-      record: {
-        type: 'boolean',
-        description: 'open: record the action trajectory JSONL; close returns its path for `amber session export`; false disables.',
-      },
-      act_op: {
-        type: 'string', enum: BRIDGE_ACT_OPS,
-        description: 'act: action; set_range for sliders (out-of-range refused)',
-      },
-      target: {
-        type: 'string',
-        description: 'act: target hint — 6-shape closed set (`#id` | `tag[attr=value]` | `tag[attr~substr]` | `tag~token` | role word | bare word), '
-          + 'not CSS; drive_command resume: slot key for a string value (default = the needs_value key).',
-      },
-      on_ambiguous: {
-        type: 'string', enum: BRIDGE_AMBIGUITY_MODES,
-        description: 'act: fail (default, zero action) | act (first candidate)',
-      },
-      rehydrate_rescan: {
-        type: 'boolean',
-        description: 'act: one 2s rescan when the first resolve misses',
-      },
-      post: {
-        oneOf: [
-          { type: 'boolean' },
-          {
-            type: 'object', additionalProperties: true,
-            properties: {
-              read: {
-                type: 'object', additionalProperties: true,
-                properties: {
-                  selector: { type: 'string', required: true },
-                  what: { type: 'string', enum: BRIDGE_READ_WHATS },
-                  attr: { type: 'string' },
-                },
-              },
-              extract: {
-                type: 'object', additionalProperties: true,
-                properties: {
-                  rows: { type: 'string', required: true },
-                  fields: { type: 'object', additionalProperties: true },
-                  maxItems: { type: 'integer' },
-                  offset: { type: 'integer' },
-                  waitSettled: { type: 'boolean' },
-                },
-              },
-            },
-          },
-        ],
-        description: 'act: true = region text + candidate rows in after; or {read:{selector,what?,attr?}, '
-          + 'extract:{rows,fields,maxItems?,offset?,waitSettled?}} to return post-act read/extract data in the same '
-          + 'receipt (bounded: read value <=2000 chars, extract <=20 rows / <=12000 chars). A failed post read/extract '
-          + 'stays visible under after.read.ok:false / after.extract.ok:false and never flips the action ok.',
-      },
-      value: {
-        oneOf: [
-          { type: 'string' },
-          {
-            type: 'object', additionalProperties: false,
-            properties: { value: { type: 'number', required: true } },
-          },
-          {
-            type: 'object', additionalProperties: false,
-            properties: { percent: { type: 'number', required: true } },
-          },
-        ],
-        description: 'act fill/select + drive_command resume value; set_range {value}|{percent}; never invented',
-      },
-      to: {
-        type: 'string', enum: BRIDGE_SCROLL_TARGETS,
-        description: 'act scroll: bottom|top|page; omit to/by = into view',
-      },
-      by: {
-        type: 'integer',
-        description: 'act scroll: pixel delta (beats to); finite, non-zero',
-      },
-      selector: {
-        type: 'string',
-        description: 'CSS for scroll / read / observe / extract (not a hint)',
-      },
-      what: {
-        type: 'string', enum: BRIDGE_READ_WHATS,
-        description: 'read: text | value | count | attr',
-      },
-      attr: { type: 'string', description: 'read what=attr: attribute name.' },
-      rows: { type: 'string', description: 'extract: row CSS selector.' },
-      fields: {
-        type: 'object', additionalProperties: true,
-        description: 'extract: {name: css | row text | @attr}; @ closed set',
-      },
-      max_items: { type: 'integer', description: 'extract: rows per page; count is this page, not total' },
-      offset: {
-        type: 'integer',
-        description: 'extract: next page offset (0-based); advance by count',
-      },
-      save: {
-        type: 'boolean',
-        description: 'extract: page through + save (cap 2000 rows / 4MB)',
-      },
-      wait_settled: {
-        type: 'boolean',
-        description: 'extract: wait for stable row + blank counts (default on)',
-      },
-      signal: {
-        type: 'object', additionalProperties: true,
-        description: 'signal/`wait_for`: verifiable-signal object, same operator set as run done/when signals. '
-          + 'Operators: `url_contains`, `css_exists`, `css_exists_text`, `css_visible_exists`, '
-          + '`css_text_contains`, `css_text_equals`, `css_value_equals`, `css_count_equals`, '
-          + '`css_count_min`, `all_of`, `any_of`, `not`, `manual`.',
-      },
-      timeout_ms: {
-        type: 'integer',
-        description: 'wait_for only: poll window (ms); other ops = config_error',
-      },
-      max: { type: 'integer', description: 'observe: max rows (ElementView cap).' },
-      include_hidden: { type: 'boolean', description: 'observe: include invisible elements.' },
-      include_structure: {
-        type: 'boolean',
-        description: 'observe: add structure_path evidence (never a hint)',
-      },
-      format: {
-        type: 'string', enum: ['rows', 'tree'],
-        description: 'observe: rows (default) | tree',
-      },
-      screenshot: {
-        type: 'boolean',
-        description: 'snapshot: screenshot; act: failure only; image attached inline when available (no read_image needed), else path only',
-      },
-      tab_action: {
-        type: 'string', enum: BRIDGE_TAB_ACTIONS,
-        description: 'tab: list (no switch) | switch (the one match)',
-      },
-      match: {
-        type: 'object', additionalProperties: true,
-        description: 'tab switch: {index|urlContains|titleContains}, AND, 1 hit',
-      },
-      goal: {
-        type: 'string',
-        description: 'open: with it, open + drive at once. drive: one-line goal (omit = reuse the segment, else '
-          + 'handoff_open / drive_terminal). explore: optional (adds a suggested entry). '
-          + 'drive_command resume: refine the question in place — a sharper goal on the same open handoff '
-          + '(decision history kept; unlike redirect, nothing is reset).',
-      },
-      final_signal: {
-        type: 'object', additionalProperties: true,
-        description: 'drive: optional completion signal (run done language); it must hold only after the action — '
-          + 'already true at start = 0 steps, no click.',
-      },
-      intent: {
-        type: 'object', additionalProperties: true,
-        description: 'drive: declared intent constraints; the engine reports enforced/violated/undecidable, never relaxes.',
-      },
-      row_facts: {
-        type: 'object', additionalProperties: true,
-        description: 'drive: L1 candidate facts {row?, fields:[{key, pick}]}, pick in time|currency|number|keyword|regex; omit = none.',
-      },
-      policy: {
-        type: 'object', additionalProperties: true,
-        description: 'drive: caller policy, tighten only; completion.attest opens the endpoint consult; no self-granted waiver.',
-      },
-      max_steps: {
-        type: 'integer',
-        description: `drive: step budget ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} (default 32); `
-          + 'a budget stop is not terminal — continue with drive_command{cmd:"continue"}, not a new session.',
-      },
-      conf_floor: {
-        type: 'number',
-        description: `drive: confidence floor [${BRIDGE_DRIVE_LIMITS.confFloorMin},${BRIDGE_DRIVE_LIMITS.confFloorMax}] (default: engine/provider floor).`,
-      },
-      expect_url: {
-        type: 'string',
-        description: 'drive: expected URL substring; stops with off_task_page when the current URL lacks it (no model call).',
-      },
-      expect_arrival: {
-        type: 'string',
-        description: 'drive: declarative arrival (host+path only, e.g. "/maps"); a hit stops with low_confidence + '
-          + 'abstain_reason:"arrival-suspected" (no model call) — arrival is not completion: declare final_signal to finish.',
-      },
-      driver: {
-        type: 'string', enum: BRIDGE_DRIVE_DRIVERS,
-        description: 'drive: model (default, one vote per step) | agent (waits for resume{hint} per step, 0 model calls).',
-      },
-      slots: {
-        type: 'object', additionalProperties: true,
-        description: 'drive: slot values {name: "value"}; from the caller only, never invented.',
-      },
-      cmd: {
-        type: 'string', enum: BRIDGE_DRIVE_COMMANDS,
-        description: 'drive_command: resume | continue (add budget, same segment) | redirect (new goal/url) | '
-          + 'finish (signal check) | abort | answer (approve|reject a consult).',
-      },
-      extend_steps: {
-        type: 'integer',
-        description: 'drive_command continue: steps to add 1..200 (default 32, ceiling 400); rejected, not clamped.',
-      },
-      hint: {
-        type: 'string',
-        description: 'drive_command resume: a sharper target (unique hit = deterministic, no model call).',
-      },
-      consult_id: { type: 'string', description: 'drive_command answer: id from the consult block.' },
-      answer: { type: 'string', enum: ['approve', 'reject'], description: 'drive_command answer: approve | reject.' },
-      reason: { type: 'string', description: 'drive_command answer: optional reason.' },
-      skip: {
-        type: 'boolean',
-        description: 'drive_command resume: skip the last picked target, continue without a replacement.',
-      },
-      note: { type: 'string', description: 'drive_command: short note recorded with the instruction (e.g. why finishing).' },
-      idle_timeout_ms: {
-        type: 'integer',
-        description: `open only: idle TTL in ms; omit = deployment default, 0 = unlimited; non-integer, `
-          + `1..${BRIDGE_SESSION_IDLE.minExplicitMs - 1} or other ops = config_error.`,
-      },
-      target_resolution: {
-        type: 'string', enum: ['off', 'declared'],
-        description: 'open: declared (default — a pool miss still resolves the same hint shapes in the DOM, '
-          + 'which makes class-only controls addressable) | off',
-      },
-    },
+    parameters: BRIDGE_SESSION_TOOL_PARAMETERS,
     output: {
       // 结果形态按 op 不同（设计师 §2/§3）：只声明公共 ok/op/session_id 与额外的宽松键。
       schema: { type: 'object', additionalProperties: true },
@@ -1796,9 +1539,37 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       ? '\ndispatch: unknown — the action may already have been dispatched (URL unchanged); '
         + 'do NOT retry a destructive action on this result, re-observe first'
       : ''
+    // 统一错误对象：`field` / `allowed` / `details.problems` / `details.needs_value` 都进模型
+    // 可见文本（只存在 JSON 里等于没给）。`allowed` 再按共享上界裁一次，防非规格构造的长表。
+    const errDetails = typeof value.details === 'object' && value.details !== null
+      ? value.details as Record<string, unknown>
+      : undefined
+    const fieldLine = typeof value.field === 'string' && value.field !== '' ? `\nfield: ${value.field}` : ''
+    const allowedList = Array.isArray(value.allowed)
+      ? value.allowed.filter((item): item is string => typeof item === 'string')
+      : []
+    const allowedJoined = allowedList.join(' | ')
+    const allowedLine = allowedJoined === ''
+      ? ''
+      : `\nallowed: ${allowedJoined.slice(0, PROTOCOL_ERROR_LIMITS.allowedMaxChars)}`
+    // 共享错误边界裁掉 allowed 尾部时带 details.allowed_truncated=true；必须向模型显式渲染，
+    // 不能让它把不完整的列表当成闭集全集（allowed 行本身仍 ≤200 字符）。
+    const allowedTruncatedLine = errDetails?.['allowed_truncated'] === true
+      ? '\nallowed_truncated: true — allowed list exceeded 200 chars; showing the prefix only'
+      : ''
+    const needsRaw = errDetails?.['needs_value']
+    const needs = typeof needsRaw === 'object' && needsRaw !== null ? needsRaw as Record<string, unknown> : undefined
+    const needsParts: string[] = []
+    if (needs !== undefined) {
+      if (typeof needs['op'] === 'string') needsParts.push(`op=${needs['op']}`)
+      if (typeof needs['target'] === 'string') needsParts.push(`target=${JSON.stringify(needs['target'])}`)
+      if (typeof needs['executed'] === 'boolean') needsParts.push(`executed=${String(needs['executed'])}`)
+    }
+    const needsLine = needsParts.length === 0 ? '' : `\nneeds_value: ${needsParts.join(' ')}`
     // P0-B：逐字段结构化问题（引擎给才有：extract 的 `fields` 闭集 / 信号形状）。`reason` 是
-    // 给人读的整句（可能被截断），`problems` 是逐字段定位——渲染成有界行，模型才能用上。
-    const problems = Array.isArray(value.problems) ? value.problems.slice(0, 10) : []
+    // 给人读的整句（可能被截断），`details.problems` 是逐字段定位——渲染成有界行，模型才能用上。
+    const problemsRaw = errDetails?.['problems']
+    const problems = Array.isArray(problemsRaw) ? problemsRaw.slice(0, 10) : []
     const problemLines = problems.map((raw) => {
       if (typeof raw === 'string') return `  - ${raw.slice(0, 300)}`
       const row = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
@@ -1818,7 +1589,11 @@ export function renderSessionResult(value: Record<string, unknown>): string {
       : ''
     return `${tag}: ${String(value.code ?? 'error')}${value.reason === undefined ? '' : ` — ${String(value.reason)}`}`
       + (value.session_alive === true ? ' (session still alive)' : '')
+      + fieldLine
+      + allowedLine
+      + allowedTruncatedLine
       + problemsLine
+      + needsLine
       + header
       + detail
       + blocked
@@ -1991,9 +1766,13 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         + nextLine
     case 'extract': {
       const rows = Array.isArray(value.rows) ? value.rows : []
-      const total = typeof value.total === 'number' ? value.total : undefined
       const offset = typeof value.offset === 'number' ? value.offset : 0
-      const more = total === undefined ? 0 : total - offset - rows.length
+      // 结构化 rows 全量回传（默认 ≤500），文本只显示前 EXTRACT_DISPLAY 行；分页按**已显示行数**
+      // 算，否则 rows>20 时 `… +N more` 与下一页 offset 会指向 rows.length（跳过未显示的 480 行）。
+      // 引擎只在 capped/offset>0 时给 total；未给时本页未触上限 = 全部返回，total = offset + rows.length。
+      const total = typeof value.total === 'number' ? value.total : offset + rows.length
+      const shown = Math.min(rows.length, EXTRACT_DISPLAY)
+      const more = Math.max(0, total - offset - shown)
       const savedLine = typeof value.file === 'string'
         ? `\nsaved: ${String(value.file)} (${String(value.saved ?? rows.length)} row(s), ${String(value.bytes ?? 0)} bytes)`
           + (value.truncated === true
@@ -2005,7 +1784,7 @@ export function renderSessionResult(value: Record<string, unknown>): string {
         // C1：只有还有行没显示时才追加两行（≤20 行且无续页时输出与此前逐字节一致）。
         + (more > 0
           ? `\n… +${more} more`
-            + `\ntotal=${String(total)} · offset=${String(offset + rows.length)} for the next page · save:true → extract-<n>.json`
+            + `\ntotal=${String(total)} · offset=${String(offset + shown)} for the next page · save:true → extract-<n>.json`
           : '')
         // F89：懒渲染提示（≤1 行；settled=false 或 blank_rows>0 时才有——骨架/未渲染完的
         // 判别线索：blank_rows>0 = 有行无值，settled=false = 窗口内仍在变化）。

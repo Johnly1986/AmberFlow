@@ -325,12 +325,16 @@ export async function doActScroll(
   rehydrateRescan: boolean,
   recordHints: string[],
   deps: ScrollDeps,
+  specRejected = false,
 ): Promise<Record<string, unknown>> {
   const { page } = deps;
   const started = deps.startedAt;
   // 容器寻址：`rows` 与 `selector` 是同一个面的两个名字（selector 是 CSS 容器选择器）。
   const selectorProblem = containerSelectorProblem(req, actOp, rowsSel, targetRaw, toDir, by);
   if (selectorProblem !== null) return selectorProblem;
+  // 规格已拒该请求（1a 副作用回退字段）：旧 handler 校验通过也不得执行滚动动作。
+  // 旧校验拒绝时上面已返回旧错误（extras 保留）；这里只堵「规格拒、handler 放行」的 fail-open。
+  if (specRejected) return { ok: false };
   const selectorSel = nonEmpty(req["selector"]) ? String(req["selector"]).trim() : undefined;
   const container = rowsSel !== undefined
     ? { selector: String(rowsSel), field: "rows" as const }

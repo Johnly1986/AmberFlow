@@ -466,10 +466,10 @@ export function validateWaitForTargetArgs(hint: unknown, opts: { visible?: unkno
 }
 
 /**
- * 轮询窗口的硬上限（毫秒）：600s = 会话 `wait_for` 既有区间的上界（`session-runtime-evidence`
- * 的 `doWaitFor` 接受 0..600_000）。它**不是**忙轮询保护——`NaN`/`±Infinity` 已由有限性
- * 校验挡住、`pollMs ≥ 1` 保证不空转；这里只保证 ctx 面不比会话面更紧：同一个 600s 请求
- * 收在两处会「回执说 600s、实际只等 30s」，而收窄会话区间是破坏性 API 变更。
+ * 轮询窗口的硬上限（毫秒）：ctx 原语面的独立公共上限 600s，可宽于会话 `wait_for` 的
+ * `SESSION_TIMEOUTS.waitMaxMs`（540s）——600s 看门狗约束的是会话 stdio 静默，不约束 app 脚本
+ * 直接调用 ctx。它**不是**忙轮询保护——`NaN`/`±Infinity` 已由有限性校验挡住、`pollMs ≥ 1`
+ * 保证不空转；这里只保证 ctx 面不比会话面更紧：同一个请求收在两处会「回执说 N 秒、实际只等更短」。
  */
 const WAIT_TIMEOUT_HARD_MAX = 600_000;
 

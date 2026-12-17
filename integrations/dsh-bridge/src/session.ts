@@ -23,18 +23,24 @@ import os from 'node:os'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { buildEnv, cliArgs, type BridgeOptions } from './bridge.ts'
-import { clampElementMax, ELEMENT_DEFAULT_MAX, projectElementViews } from './element-view.ts'
+import { ELEMENT_DEFAULT_MAX, projectElementViews } from './element-view.ts'
 import {
-  BRIDGE_ACT_OPS, BRIDGE_AMBIGUITY_MODES, BRIDGE_DRIVE_COMMANDS, BRIDGE_DRIVE_DRIVERS,
-  BRIDGE_DRIVE_LIMITS, BRIDGE_OP_ENGINE_TYPE, BRIDGE_READ_WHATS,
-  BRIDGE_SESSION_CONCURRENCY, BRIDGE_SESSION_IDLE, BRIDGE_SESSION_OPS, BRIDGE_SESSION_TIMEOUTS,
+  BRIDGE_DRIVE_LIMITS, BRIDGE_OP_ENGINE_TYPE,
+  BRIDGE_SESSION_CONCURRENCY, BRIDGE_SESSION_IDLE, BRIDGE_SESSION_TIMEOUTS,
   BRIDGE_SESSION_WATCHDOG,
-  BRIDGE_TAB_ACTIONS, BRIDGE_WINDOW_MODES,
   type BridgeAmbiguousMode, type BridgeDriveCommand, type BridgeDriveDriver, type BridgeReadWhat,
   type BridgeScrollTarget, type BridgeTabAction, type BridgeWindowMode } from './session-contract.generated.ts'
 import {
+  boundProtocolAllowed, boundProtocolDetails, readBridgeCall,
+  type BridgeCall, type BridgeProtocolError,
+} from './session-protocol.generated.ts'
+import {
+  projectAfter,
+  projectFrameExclusions,
+  projectHandoff,
+} from './session-projection.generated.ts'
+import {
   BRIDGE_EVIDENCE_MISS_SHAPEPROBLEMKINDS,
-  BRIDGE_EVIDENCE_AFTER_CAPS,
   BRIDGE_EVIDENCE_AMBIGUITY_CAPS,
   BRIDGE_EVIDENCE_MISS_CAPS,
   BRIDGE_EVIDENCE_WIDE_CAPS,
@@ -54,8 +60,10 @@ import {
   BRIDGE_EVIDENCE_EXPLORE_CAPS,
   BRIDGE_EVIDENCE_EXPLORE_PAGEROUTES,
   BRIDGE_EVIDENCE_EXPLORE_ROUTECLASSES,
-  BRIDGE_HANDOFF_CAPS,
 } from './session-contract.generated.ts'
+
+type BridgeForwardCall = Extract<BridgeCall, { kind: 'forward' }>
+type BridgeOpenCall = Extract<BridgeCall, { kind: 'open' }>
 
 /** 缺省 idle TTL（桥管理器与引擎 CLI 缺省同值；边界见生成物 `BRIDGE_SESSION_IDLE`）。 */
 export const DEFAULT_SESSION_IDLE_MS = BRIDGE_SESSION_IDLE.defaultMs
@@ -65,8 +73,6 @@ export const DEFAULT_MAX_SESSIONS = BRIDGE_SESSION_CONCURRENCY.defaultMaxSession
 export const CLI_ORPHAN_IDLE_MS = BRIDGE_SESSION_IDLE.orphanDefaultMs
 /** 引擎 stdio 静默看门狗缺省（超时=真故障判定，不是预算；每来一行都复位）。 */
 export const DEFAULT_ENGINE_SILENT_MS = BRIDGE_SESSION_WATCHDOG.engineSilentMs
-/** 返回体有界裁剪（与设计 §6 一致）。observe 的元素行 cap/截断合同在 `./element-view.ts`。 */
-export const EXTRACT_MAX_ROWS = 20
 /**
  * 引擎失败响应里**机器可读** `error` 标记的闭集（桥只透传、不重算）：`bad_selector` 是脚本
  * 声明错，`transport_failed` / `page_builtins_clobbered` 是传输层失败（同一份闭集见引擎
@@ -90,15 +96,6 @@ const REAPED_TOMBSTONES_MAX = 64
 const PENDING_MAX_MS = 30 * 60_000
 /** `pendingMaxMs` 的下限：小于一个 reaper 周期的上限会在正常请求上误杀。 */
 const PENDING_MAX_FLOOR_MS = 1_000
-
-/**
- * P0-B：`config_error` 的 `problems[]` 透传上限（会话 `extract` 的 `fields` 闭集逐字段问题 /
- * `signal`·`waitFor` 的形状问题）。逐项与数组都有界——`reason` 是整句，`problems` 是逐字段定位，
- * 但桥不把无界结构塞进模型面。
- */
-const PROBLEMS_MAX_ITEMS = 10
-const PROBLEM_TEXT_MAX_CHARS = 300
-const PROBLEM_FIELD_MAX_CHARS = 80
 
 /** 工具级错误（会话不可用/桥故障）；引擎结构化失败不走这里。 */
 export class SessionToolError extends Error {
@@ -293,7 +290,7 @@ export interface SessionToolArgs {
   screenshot?: boolean
   /** F76：tab op 的动作（缺省 'list'；非法值 = config_error 报闭集）。 */
   tab_action?: BridgeTabAction
-  /** F76：tab switch 的匹配条件（AND；至少一个键的语义校验在引擎 ctx-validate，桥只做形状校验）。 */
+  /** F76：tab switch 的匹配条件（AND；桥规格先拒缺/空/坏形状与未知键，0/多匹配由引擎 ctx-validate 裁决）。 */
   match?: { index?: number; urlContains?: string; titleContains?: string }
   // ---- drive（pilot 在**同一会话页**上驾驶；不新增工具/命令，op 扩展）----
   /**
@@ -490,38 +487,6 @@ function segmentEndedBy(response: Record<string, unknown>, goalProvided: boolean
   return !goalProvided
 }
 
-/**
- * 交接的现场事实三项（账本 / 禁选 / 池窗口）的桥侧透传：引擎投影已按表界有界化，桥面
- * **原样透传、不裁剪**（与 `evidence_refs` 同纪律：不加桥侧 cap）；只做形状校验——结构不完整的
- * 行/对象不进投影，桥不补键。空禁选集是事实（`[]`），保留该键。
- */
-function liftedHandoffFacts(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  if (Array.isArray(raw['ledger'])) {
-    const rows: Array<{ desc: string; tries: number; last_outcome: string }> = []
-    for (const e of raw['ledger'] as unknown[]) {
-      if (isObj(e) && typeof e['desc'] === 'string' && typeof e['tries'] === 'number' && typeof e['last_outcome'] === 'string') {
-        rows.push({ desc: e['desc'], tries: e['tries'], last_outcome: e['last_outcome'] })
-      }
-    }
-    if (rows.length > 0) out['ledger'] = rows
-  }
-  if (Array.isArray(raw['forbidden'])) {
-    const refs: string[] = []
-    for (const r of raw['forbidden'] as unknown[]) {
-      if (typeof r === 'string') refs.push(r)
-    }
-    out['forbidden'] = refs
-  }
-  if (isObj(raw['pool_window'])) {
-    const w = raw['pool_window']
-    if (typeof w['cap'] === 'number' && typeof w['pool_size'] === 'number' && typeof w['at_cap'] === 'boolean') {
-      out['pool_window'] = { cap: w['cap'], pool_size: w['pool_size'], at_cap: w['at_cap'] }
-    }
-  }
-  return out
-}
-
 export class SessionManager {
   private readonly options: Required<Pick<SessionManagerOptions, 'idleMs' | 'maxSessions' | 'reaperMs' | 'watchdogMs' | 'pendingMaxMs'>> & SessionManagerOptions
   private readonly sessions = new Map<string, SessionState>()
@@ -660,65 +625,81 @@ export class SessionManager {
 
   /** 工具入口：所有 op 的唯一实现。 */
   async handle(args: SessionToolArgs): Promise<SessionToolResult> {
-    const op = typeof args.op === 'string' ? args.op : ''
-    if (!(BRIDGE_SESSION_OPS as readonly string[]).includes(op)) {
-      throw new SessionToolError('config_error', `op must be one of ${BRIDGE_SESSION_OPS.join(' | ')} (got ${JSON.stringify(args.op)})`, {
-        allowed_ops: [...BRIDGE_SESSION_OPS],
-      })
+    const read = readBridgeCall(args as unknown as Record<string, unknown>, {
+      deploymentHeadful: this.options.bridge.headful === true,
+    })
+    if (!read.ok) {
+      const rawOp = typeof args.op === 'string' ? args.op : ''
+      // 顺序不变量：会话查找先于 forward op 的字段校验；信封/全局规则仍先于会话查找。
+      // 生成器 --check 断言所有非 open/list 桥 op 的 spec.fieldPrefix === canonicalOp 且显式
+      // errorField 落在该前缀下，因此 startsWith 判定不会因未来改名而静默跳过查找。
+      const canonicalOp = BRIDGE_OP_ENGINE_TYPE[rawOp as keyof typeof BRIDGE_OP_ENGINE_TYPE] ?? rawOp
+      if (rawOp !== 'open' && rawOp !== 'list' && read.error.field !== undefined
+        && read.error.field.startsWith(`${canonicalOp}.`)) {
+        this.stateFor(args)
+      }
+      // open 的旧顺序：session_limit 检查先于 window/target_resolution 校验。
+      if (rawOp === 'open' && (read.error.field === 'open.window' || read.error.field === 'open.target_resolution')) {
+        const limit = this.sessionLimitError()
+        if (limit !== undefined) throw limit
+      }
+      throw this.protocolError(read.error)
     }
-    // F80：idle_timeout_ms 是 open 专属参数——其他 op 传入 = config_error（不静默忽略）。
-    if (op !== 'open' && args.idle_timeout_ms !== undefined) {
-      throw new SessionToolError('config_error', `idle_timeout_ms is open-only; op ${JSON.stringify(op)} does not accept it`)
-    }
-    // 读超时已移除：`timeout_ms` 只剩 `wait_for` 的 poll window 一个消费者；其余 op 传入 = config_error。
-    if (op !== 'wait_for' && args.timeout_ms !== undefined) {
-      throw new SessionToolError('config_error',
-        `timeout_ms is only accepted by wait_for (poll window); op ${JSON.stringify(op)} waits for a result or a real engine failure`,
-        { removed_param: 'timeout_ms' })
-    }
-    if (op === 'list') return { ok: true, op, sessions: this.list() }
-    if (op === 'open') return await this.openSession(args)
-    const id = nonEmpty(args.session_id) ? args.session_id : ''
-    if (id === '') {
-      throw new SessionToolError('config_error', `op '${op}' needs session_id (open returns one)`, {
-        sessions: this.list(),
-      })
-    }
-    const state = this.sessions.get(id)
-    if (state === undefined || state.dead) {
-      // F80：idle 回收是正常行为，但「不存在」与「因空闲超时被回收」是两件事——后者要
-      // 明说（否则调用方会去猜"是不是我传错 id / 会话崩了"），并给出重开方式。
-      // 桥侧 reaper 回收的会话已出册（原因在墓碑里）；引擎自己报的 session_end(idle_timeout)
-      // 则还留在册、带着 deadReason。
-      const deadReason = state === undefined
-        ? (this.reaped.has(id) ? 'idle_timeout' : undefined)
-        : state.deadReason
-      const reaped = deadReason === 'idle_timeout'
-      throw new SessionToolError('session_not_found', sessionGoneMessage(id, deadReason), {
-        sessions: this.list(),
-        ...(deadReason === undefined ? {} : { last_code: deadReason }),
-        ...(reaped ? { last_code: 'idle_timeout', reclaimed: true } : {}),
-      })
-    }
+    const call = read.value
+    const op = call.op
+    if (call.kind === 'list') return { ok: true, op, sessions: this.list() }
+    if (call.kind === 'open') return await this.openSession(args, call)
+    const state = this.stateFor(args)
     try {
+      const forward = call.kind === 'forward' ? call : undefined
       switch (op) {
-        case 'goto': return this.withDriveNext(state, await this.gotoOp(state, args))
+        case 'goto':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'goto requires a forward protocol call')
+          return this.withDriveNext(state, await this.gotoOp(state, forward))
         // 段级提醒挂在段终态之后真的会被调的五个 op 上（read/extract 只挂段级、不挂入场级：
         // 未驾驶过的取数回执不带任何提醒键，形状不变）。
-        case 'observe': return this.withSegmentNext(state, this.withDriveNext(state, await this.observe(state, args)))
-        case 'explore': return this.withSegmentNext(state, this.withDriveNext(state, await this.exploreOp(state, args)))
-        case 'act': return this.withSegmentNext(state, this.withDriveNext(state, await this.act(state, args)))
-        case 'read': return this.withSegmentNext(state, await this.read(state, args))
-        case 'extract': return this.withSegmentNext(state, await this.extract(state, args))
-        case 'signal': return await this.signal(state, args)
-        case 'wait_for': return await this.waitFor(state, args)
-        case 'snapshot': return await this.snapshot(state, args)
-        case 'tab': return await this.tab(state, args)
-        case 'drive': return await this.driveOp(state, args)
-        case 'drive_command': return await this.driveCommandOp(state, args)
-        case 'drive_status': return await this.driveStatusOp(state)
-        case 'drive_close': return await this.driveCloseOp(state)
-        case 'close': return await this.closeSessionOp(state)
+        case 'observe':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'observe requires a forward protocol call')
+          return this.withSegmentNext(state, this.withDriveNext(state, await this.observe(state, forward)))
+        case 'explore':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'explore requires a forward protocol call')
+          return this.withSegmentNext(state, this.withDriveNext(state, await this.exploreOp(state, forward)))
+        case 'act':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'act requires a forward protocol call')
+          return this.withSegmentNext(state, this.withDriveNext(state, await this.act(state, args, forward)))
+        case 'read':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'read requires a forward protocol call')
+          return this.withSegmentNext(state, await this.read(state, forward))
+        case 'extract':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'extract requires a forward protocol call')
+          return this.withSegmentNext(state, await this.extract(state, forward))
+        case 'signal':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'signal requires a forward protocol call')
+          return await this.signal(state, forward)
+        case 'wait_for':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'wait_for requires a forward protocol call')
+          return await this.waitFor(state, forward)
+        case 'snapshot':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'snapshot requires a forward protocol call')
+          return await this.snapshot(state, forward)
+        case 'tab':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'tab requires a forward protocol call')
+          return await this.tab(state, forward)
+        case 'drive':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'drive requires a forward protocol call')
+          return await this.driveOp(state, forward, args.goal !== undefined)
+        case 'drive_command':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'drive_command requires a forward protocol call')
+          return await this.driveCommandOp(state, forward)
+        case 'drive_status':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'drive_status requires a forward protocol call')
+          return await this.driveStatusOp(state, forward)
+        case 'drive_close':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'drive_close requires a forward protocol call')
+          return await this.driveCloseOp(state, forward)
+        case 'close':
+          if (forward === undefined) throw new SessionToolError('internal_error', 'close requires a forward protocol call')
+          return await this.closeSessionOp(state, forward)
         default:
           throw new SessionToolError('config_error', `unsupported op ${JSON.stringify(op)}`)
       }
@@ -729,76 +710,55 @@ export class SessionManager {
     }
   }
 
-  /* ------------------------------------------------------------ open */
-
-  private validateUrl(url: string): string {
-    const trimmed = url.trim()
-    if (!/^https?:\/\//i.test(trimmed)) {
-      throw new SessionToolError('config_error', 'open needs an http(s) url (relative checkout paths are not allowed through the bridge)')
-    }
-    try {
-      new URL(trimmed)
-    } catch {
-      throw new SessionToolError('config_error', `open url ${JSON.stringify(url)} is not a valid URL`)
-    }
-    return trimmed
+  /** 非 open/list 会话查找（旧墓碑/死因语义与错误形状在这里单点复用）。 */
+  private stateFor(args: SessionToolArgs): SessionState {
+    const id = nonEmpty(args.session_id) ? args.session_id : ''
+    const state = this.sessions.get(id)
+    if (state !== undefined && !state.dead) return state
+    // F80：idle 回收是正常行为，但「不存在」与「因空闲超时被回收」是两件事——后者要
+    // 明说（否则调用方会去猜"是不是我传错 id / 会话崩了"），并给出重开方式。
+    // 桥侧 reaper 回收的会话已出册（原因在墓碑里）；引擎自己报的 session_end(idle_timeout)
+    // 则还留在册、带着 deadReason。
+    const deadReason = state === undefined
+      ? (this.reaped.has(id) ? 'idle_timeout' : undefined)
+      : state.deadReason
+    const reaped = deadReason === 'idle_timeout'
+    throw new SessionToolError('session_not_found', sessionGoneMessage(id, deadReason), {
+      sessions: this.list(),
+      ...(deadReason === undefined ? {} : { last_code: deadReason }),
+      ...(reaped ? { last_code: 'idle_timeout', reclaimed: true } : {}),
+    })
   }
 
-  private async openSession(args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!nonEmpty(args.url)) throw new SessionToolError('config_error', 'open needs a url')
-    // P1 入场委托：goal 在 spawn 之前验形——空串/非串直接拒绝，不静默当成"没给"
-    //（否则会先建会话再悄悄不驾驶，是最坏的假事实）。
-    if (args.goal !== undefined && (typeof args.goal !== 'string' || args.goal.trim() === '')) {
-      throw new SessionToolError('config_error', 'open.goal must be a non-empty string when present')
-    }
-    const url = this.validateUrl(args.url)
-    // F80：open 专属 idle TTL。undefined = 管理器缺省（逐字节不变）；`0` = 不限（仅显式）；
-    // 非整数或 1..999 = config_error（不静默取缺省）。没有上限帽——不受部署 sessionIdleMs
-    // 的 1h 配置帽约束（那约束的是管理器缺省值，不是单会话显式值）。
-    const idleTtl = args.idle_timeout_ms === undefined ? undefined : args.idle_timeout_ms
-    if (args.idle_timeout_ms !== undefined
-      && (typeof args.idle_timeout_ms !== 'number'
-        || !Number.isInteger(args.idle_timeout_ms)
-        || (args.idle_timeout_ms !== 0 && args.idle_timeout_ms < BRIDGE_SESSION_IDLE.minExplicitMs))) {
-      throw new SessionToolError('config_error', `idle_timeout_ms must be 0 or an integer >= ${BRIDGE_SESSION_IDLE.minExplicitMs} (got ${JSON.stringify(args.idle_timeout_ms)})`)
-    }
-    const hosts: string[] = []
-    if (args.hosts !== undefined) {
-      if (!Array.isArray(args.hosts) || args.hosts.some(h => typeof h !== 'string' || h.trim() === '')) {
-        throw new SessionToolError('config_error', 'hosts must be a list of non-empty host strings')
-      }
-      for (const h of args.hosts) hosts.push(h.trim())
-    }
+  /** open 的在册会话上限检查（旧顺序在 hosts 之后、window/target_resolution 之前）。 */
+  private sessionLimitError(): SessionToolError | undefined {
     const live = [...this.sessions.values()].filter(s => !s.dead)
-    if (live.length >= this.options.maxSessions) {
-      throw new SessionToolError('session_limit', `max ${this.options.maxSessions} concurrent session(s); close one first`, {
-        max_sessions: this.options.maxSessions,
-        sessions: this.list(),
-      })
-    }
-    // 窗口尺寸（window）：值闭集 + 必须真有头。无头下静默忽略就是「配了没反应」——
-    // 与引擎侧 session CLI 的校验同一条纪律，桥先拒（结构化 config_error），不靠子进程报错。
-    if (args.window !== undefined && !(BRIDGE_WINDOW_MODES as readonly string[]).includes(args.window)) {
-      throw new SessionToolError('config_error', `window must be one of ${BRIDGE_WINDOW_MODES.join(' | ')} (got ${JSON.stringify(args.window)})`)
-    }
-    const headed = args.headful === true || this.options.bridge.headful === true
-    if (args.window !== undefined && !headed) {
-      throw new SessionToolError('config_error',
-        'window only applies to a headed session: pass headful:true (or enable Config.headful on this deployment)', {
-          hint: 'without a visible window window would be a silent no-op, so it is rejected instead.',
-        })
-    }
-    // P1-C3：declared-DOM 解析开关。值闭集 + 非法值结构化拒绝（与 window/on_ambiguous 同一纪律）；
-    // 缺省不下发旗标（引擎缺省 = "declared"），spawn argv 与本改动前逐字节一致。
-    if (args.target_resolution !== undefined
-      && args.target_resolution !== 'off' && args.target_resolution !== 'declared') {
-      throw new SessionToolError('config_error',
-        `target_resolution must be one of off | declared (got ${JSON.stringify(args.target_resolution)})`,
-        { allowed_modes: ['off', 'declared'] })
-    }
+    if (live.length < this.options.maxSessions) return undefined
+    return new SessionToolError('session_limit', `max ${this.options.maxSessions} concurrent session(s); close one first`, {
+      max_sessions: this.options.maxSessions,
+      sessions: this.list(),
+    })
+  }
+
+  /* ------------------------------------------------------------ open */
+
+  private async openSession(args: SessionToolArgs, call: BridgeOpenCall): Promise<SessionToolResult> {
+    const url = call.request?.url ?? ''
+    const idleTtl = call.start?.idleTimeoutMs
+    const hosts = call.start?.hosts === undefined ? [] : [...call.start.hosts]
+    const headful = call.start?.headful === true
+    const headed = call.start?.headed === true
+    const windowMode = call.start?.window === 'maximized' || call.start?.window === 'fullscreen'
+      ? call.start.window
+      : null
+    const targetResolution = call.start?.targetResolution === 'off' || call.start?.targetResolution === 'declared'
+      ? call.start.targetResolution
+      : null
+    const limit = this.sessionLimitError()
+    if (limit !== undefined) throw limit
     const id = newSessionId()
     const outDir = path.join(this.evidenceRoot, id)
-    const recordPath = args.record === false ? null : path.join(outDir, 'actions.jsonl')
+    const recordPath = call.record === false ? null : path.join(outDir, 'actions.jsonl')
     // F80 spawn 联动（2026-11-16 评审收口）：子进程 idle 与 per-session TTL **同源**——
     // 显式 ttl 原样下发，否则 `idle_timeout_ms:0` 只是桥侧不限、子进程仍在 600s 后自杀
     // （headful 等人 >10min 照样死，F80 的动机没被解决）。规则：
@@ -811,10 +771,10 @@ export class SessionManager {
       : (idleTtl === 0 ? 0 : Math.min(BRIDGE_SESSION_IDLE.orphanCapMs, Math.max(CLI_ORPHAN_IDLE_MS, BRIDGE_SESSION_IDLE.orphanFactor * idleTtl)))
     const argv = this.argvFor({
       url, outDir, recordPath, hosts,
-      headful: args.headful === true,
-      window: args.window ?? null,
+      headful,
+      window: windowMode,
       orphanIdleMs,
-      targetResolution: args.target_resolution ?? null,
+      targetResolution,
     })
     const env = {
       ...buildEnv(this.options.bridge),
@@ -923,16 +883,28 @@ export class SessionManager {
       // "已驾驶"。同一请求里的其它 drive 参数（max_steps/final_signal/driver/policy/slots…）
       // 原样透传，不静默丢弃（否则"配了没生效"就是假事实）；op/url 等 open 专属字段 driveOp 不读。
       if (args.goal !== undefined) {
-        const drive = await this.driveOp(state, { ...args, goal: args.goal.trim() }).catch((error: unknown) =>
-          error instanceof SessionToolError
-            ? { ok: false, op: 'drive', session_id: id, code: error.code, reason: error.message, ...error.extra }
-            : {
-              ok: false,
-              op: 'drive',
-              session_id: id,
-              code: 'internal_error',
-              reason: error instanceof Error ? error.message : String(error),
-            })
+        const driveRaw: Record<string, unknown> = { op: 'drive', session_id: id, goal: args.goal.trim() }
+        for (const key of ['max_steps', 'final_signal', 'intent', 'policy', 'row_facts', 'conf_floor', 'expect_url', 'expect_arrival', 'driver', 'slots']) {
+          const value = (args as Record<string, unknown>)[key]
+          if (value !== undefined) driveRaw[key] = value
+        }
+        const driveRead = readBridgeCall(driveRaw)
+        let drive: SessionToolResult
+        if (!driveRead.ok) {
+          const error = this.protocolError(driveRead.error)
+          drive = { ok: false, op: 'drive', session_id: id, code: error.code, reason: error.message, ...error.extra }
+        } else {
+          drive = await this.driveOp(state, driveRead.value as BridgeForwardCall, true).catch((error: unknown) =>
+            error instanceof SessionToolError
+              ? { ok: false, op: 'drive', session_id: id, code: error.code, reason: error.message, ...error.extra }
+              : {
+                ok: false,
+                op: 'drive',
+                session_id: id,
+                code: 'internal_error',
+                reason: error instanceof Error ? error.message : String(error),
+              })
+        }
         // open 的 `ok` 语义是"会话可用"：委托驾驶把引擎带死了（看门狗判死 / 子进程退出 /
         // session_end）就没有可用会话，不能再报成功——否则调用方拿着一个死 session_id 继续走。
         // 收尾与普通 open 失败同一条路（出册 + 杀残留进程组）。
@@ -970,10 +942,8 @@ export class SessionManager {
    * 成功响应与 open 同形（url/title/hosts）；flap 自愈成功 = additive 诊断字段组（与 open
    * 的 flapFields 同一组键）；自愈失败 = 引擎 ok:false → engineFailure 原样投影。
    */
-  private async gotoOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!nonEmpty(args.url)) throw new SessionToolError('config_error', 'goto needs a url')
-    const url = this.validateUrl(args.url)
-    const response = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.goto, url })
+  private async gotoOp(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, { ...call.wire })
     if (response['ok'] !== true) return this.engineFailure(response, 'goto')
     if (typeof response['url'] === 'string' && response['url'] !== '') state.url = response['url']
     if (typeof response['title'] === 'string' && response['title'] !== '') state.title = response['title']
@@ -1263,25 +1233,13 @@ export class SessionManager {
     return { ...result, advisory: SEGMENT_NEXT }
   }
 
-  private async observe(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
+  private async observe(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
     // P1-B：展示形态只影响桥的输出（rows 缺省 = 逐字节不变；tree 追加一份可读视图）。
-    const format = args.format ?? 'rows'
-    if (format !== 'rows' && format !== 'tree') {
-      throw new SessionToolError('config_error',
-        `observe format must be one of rows | tree (got ${JSON.stringify(args.format)})`,
-        { allowed_formats: ['rows', 'tree'] })
-    }
+    const format = call.fields['format'] === 'tree' ? 'tree' : 'rows'
     // 元素行投影走共享合同（element-view.ts）：与 …_inspect 同形同义（hint_candidates /
     // why_not_admitted / 同一 cap 表）。这里只决定行数钳制与信封字段，不手写字段裁剪。
-    const max = clampElementMax(args.max, ELEMENT_DEFAULT_MAX)
-    const response = await this.request(state, {
-      type: BRIDGE_OP_ENGINE_TYPE.observe,
-      max,
-      ...(args.selector === undefined ? {} : { selector: args.selector }),
-      ...(args.include_hidden === undefined ? {} : { includeHidden: args.include_hidden }),
-      // B 批：结构证据 opt-in 只在显式给值时才进请求体（缺省由引擎给 false）。
-      ...(args.include_structure === undefined ? {} : { includeStructure: args.include_structure }),
-    })
+    const max = typeof call.fields['max'] === 'number' ? call.fields['max'] : ELEMENT_DEFAULT_MAX
+    const response = await this.request(state, { ...call.wire })
     if (response['ok'] !== true) return this.engineFailure(response, 'observe')
     const { elements, truncated } = projectElementViews(response['elements'], max)
     const counts = isObj(response['counts']) ? response['counts'] : undefined
@@ -1328,21 +1286,9 @@ export class SessionManager {
    * 建议、不置 `driveStarted`（所以它会像 observe 一样带 `next:` 提醒）、不产生交接/consult。
    * 失败走既有 `engineFailure`（host_not_allowed / unreachable / config_error 都是引擎码）。
    */
-  private async exploreOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (args.goal !== undefined && (typeof args.goal !== 'string' || args.goal.trim() === '')) {
-      throw new SessionToolError('config_error', 'explore.goal must be a non-empty string when present')
-    }
-    // 只读测量只有一个可选输入：其余参数在**引擎之前**拒绝（与引擎 `exploreProblem` 同一口径，
-    // 两面都拒绝而不是桥静默忽略——静默忽略会把"我传了 max"变成一个假事实）。
-    for (const key of Object.keys(args)) {
-      if (key === 'op' || key === 'session_id' || key === 'goal') continue
-      if ((args as Record<string, unknown>)[key] === undefined) continue
-      throw new SessionToolError('config_error', `explore takes only an optional goal (got ${JSON.stringify(key)})`)
-    }
-    const response = await this.request(state, {
-      type: BRIDGE_OP_ENGINE_TYPE.explore,
-      ...(nonEmpty(args.goal) ? { goal: args.goal } : {}),
-    })
+  private async exploreOp(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    // 形状/键集校验在协议规格（bridge.explore.*）；这里只转发 wire 并投影回执。
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'explore')
     if (typeof response['url'] === 'string' && response['url'] !== '') state.url = response['url']
     return {
@@ -1353,68 +1299,13 @@ export class SessionManager {
     }
   }
 
-  private async act(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    const actOp = typeof args.act_op === 'string' ? args.act_op : ''
-    if (!(BRIDGE_ACT_OPS as readonly string[]).includes(actOp)) {
-      throw new SessionToolError('config_error', `act needs act_op one of ${BRIDGE_ACT_OPS.join(' | ')} (got ${JSON.stringify(args.act_op)})`, {
-        allowed_act_ops: [...BRIDGE_ACT_OPS],
-      })
-    }
-    if (!nonEmpty(args.target) && actOp !== 'scroll') {
-      throw new SessionToolError('config_error', `act op '${actOp}' needs a non-empty target (hint string)`)
-    }
-    if ((actOp === 'fill' || actOp === 'select' || actOp === 'set_range') && args.value === undefined) {
-      throw new SessionToolError('config_error', `act op '${actOp}' needs a value parameter (the tool never invents values)`)
-    }
-    // P1-D-1：`selector` 在 act 面是 **CSS 查询面**，不是 hint。它只对 `scroll` 有意义
-    // （= 要滚的那个容器，与 `rows` 同一条路径）；其余 op 收到它 = 调用方把 CSS 当目标了，
-    // 必须说出来——静默忽略会让"我指定了目标"变成一个假事实。
-    if (args.selector !== undefined && actOp !== 'scroll') {
-      throw new SessionToolError('config_error',
-        `act op '${actOp}' does not take selector: selector is the CSS query surface, not a target hint — `
-        + `use target ("#id" / "tag[attr~substr]" / role word / bare token) for ${actOp}; `
-        + 'selector is only meaningful with act_op:"scroll" (the container to scroll)',
-        { allowed_act_ops_with_selector: ['scroll'] })
-    }
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.act, op: actOp, target: args.target ?? '' }
-    // A2：歧义策略只在显式给值时进请求体（缺省由引擎给 fail）；引擎/CLI 仍是唯一的语义面，
-    // 桥只做形状校验 + 透传。
-    if (args.on_ambiguous !== undefined) {
-      const mode: unknown = args.on_ambiguous
-      if (!(BRIDGE_AMBIGUITY_MODES as readonly unknown[]).includes(mode)) {
-        throw new SessionToolError('config_error', `on_ambiguous must be one of ${BRIDGE_AMBIGUITY_MODES.join(' | ')} (got ${JSON.stringify(args.on_ambiguous)})`, {
-          allowed_modes: [...BRIDGE_AMBIGUITY_MODES],
-        })
-      }
-      body['onAmbiguous'] = mode
-    }
-    if (args.value !== undefined) body['value'] = args.value
-    if (args.to !== undefined) body['to'] = args.to
-    if (args.by !== undefined) body['by'] = args.by
-    // P1-D-1：容器寻址的 CSS 面（引擎里与 `rows` 同一条路径、同一组几何证据）。不放进请求体
-    // 的话，引擎只能按合成目标走 `scrollDocument` 的"溢出最大元素"兜底——同一个 `by` 在每次
-    // 都被重渲染的页面（懒加载/地图面板）上会滚到不同容器，delta 与 scrollTop 对不上。
-    if (args.selector !== undefined) body['selector'] = args.selector
-    // B1：失败截图 opt-in（缺省不传 = 会话不碰截图；只在动作失败时落盘）。
-    if (args.screenshot === true) body['screenshot'] = true
-    // F72：解析落空 + 页面未静默时的有界重扫 opt-in（true 才透传；缺省不传 = 引擎关）。
-    if (args.rehydrate_rescan !== undefined) {
-      if (args.rehydrate_rescan !== true) {
-        throw new SessionToolError('config_error', `rehydrate_rescan must be true when present (got ${JSON.stringify(args.rehydrate_rescan)})`)
-      }
-      body['rehydrateRescan'] = true
-    }
-    // 后置回读 opt-in（缺省不传 = 引擎缺省 false）。形状先校验：既非 boolean 也非合法对象
-    // 在**发出动作前**拒绝，绝不让"先点再报错"发生。对象内部的子形状/闭集由引擎在动作前
-    // 校验（桥只透传，不复制求值语义）。
-    const post: unknown = args.post
-    if (post !== undefined) {
-      if (typeof post !== 'boolean' && !isObj(post)) {
-        throw new SessionToolError('config_error', `post must be a boolean or an object {read?, extract?} (got ${JSON.stringify(post)})`)
-      }
-      body['post'] = post
-    }
-    const response = await this.request(state, body)
+  private async act(state: SessionState, args: SessionToolArgs, call: BridgeForwardCall): Promise<SessionToolResult> {
+    // 缺值（fill/select/set_range）已由 readBridgeCall 按规格本地早拒，到不了这里；本方法只处理
+    // 已通过协议校验的请求。
+    const actOp = String(call.fields['op'])
+    const post = call.fields['post']
+    // 形状/条件规则在协议规格（bridge.act.*）；对象 post 的子形状与闭集由引擎在动作前校验。
+    const response = await this.request(state, call.wire)
     const base = { op: 'act', session_id: state.id, act_op: actOp, target: args.target ?? null }
     // task-36：歧义诊断**原样透传**（引擎有这些键才出现）——交互试错第一诉求是"为什么点错/
     // 是不是多个候选"，而 CLI 会话面已经用 B1 旁路算好了；bridge 只做有界映射，不重算、不猜。
@@ -1455,7 +1346,7 @@ export class SessionManager {
     }
     // 后置回读块（引擎给才有）：缺省 post 时只逐键复制旧四键，形状与旧值逐字节不变；
     // post:true 才对新键（settled/region_text/admitted）与 title 做桥面有界化。
-    const after = this.afterEvidence(response['after'], post === true)
+    const after = projectAfter(response['after'], 'bridge', { post: post === true })
     return {
       ok: true,
       ...base,
@@ -1472,144 +1363,6 @@ export class SessionManager {
       ...(after === undefined ? {} : { after }),
       ...ambiguity,
     }
-  }
-
-  /**
-   * `after` 块的**有界透传**（白名单与 cap 的唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after`
-   * 的生成物）。
-   *
-   * 缺键不补：引擎没给 = 桥不发明；`post` 缺省时 title 与旧值逐字节一致（cap 只服务
-   * post:true 的新形状，不改旧回执）；`admitted` 的 hint 是可照抄的候选，`ref` 永不作动作地址；
-   * 对象 `post` 的 `after.read` / `after.extract` 走各自的 cap 复制（不重算、不补键）。
-   */
-  private afterEvidence(raw: unknown, post: boolean): Record<string, unknown> | undefined {
-    if (!isObj(raw)) return undefined
-    const out: Record<string, unknown> = {}
-    if (typeof raw['url'] === 'string') out['url'] = raw['url']
-    if (isObj(raw['counts'])) out['counts'] = raw['counts']
-    if (typeof raw['truncated'] === 'boolean') out['truncated'] = raw['truncated']
-    if (typeof raw['title'] === 'string') {
-      out['title'] = post ? clip(raw['title'], BRIDGE_EVIDENCE_AFTER_CAPS.titleMaxChars) : raw['title']
-    }
-    const settled = raw['settled']
-    if (post && isObj(settled) && typeof settled['settled'] === 'boolean') {
-      const waited = Number(settled['waited_ms'])
-      const mutations = Number(settled['mutations'])
-      if (Number.isFinite(waited) && Number.isFinite(mutations)) {
-        out['settled'] = {
-          settled: settled['settled'],
-          waited_ms: Math.max(0, Math.round(waited)),
-          mutations: Math.max(0, Math.round(mutations)),
-        }
-      }
-    }
-    if (post && typeof raw['region_text'] === 'string') {
-      out['region_text'] = clip(raw['region_text'], BRIDGE_EVIDENCE_AFTER_CAPS.regionTextMaxChars)
-    }
-    if (post && Array.isArray(raw['admitted'])) {
-      const rows: Array<Record<string, unknown>> = []
-      for (const entry of raw['admitted']) {
-        if (rows.length >= BRIDGE_EVIDENCE_AFTER_CAPS.admittedMaxItems) break
-        if (!isObj(entry) || typeof entry['label'] !== 'string' || typeof entry['hint'] !== 'string') continue
-        rows.push({
-          label: clip(entry['label'], BRIDGE_EVIDENCE_AFTER_CAPS.admittedLabelMaxChars),
-          hint: clip(entry['hint'], BRIDGE_EVIDENCE_AFTER_CAPS.admittedHintMaxChars),
-        })
-      }
-      if (rows.length > 0) out['admitted'] = rows
-    }
-    if (isObj(raw['read'])) {
-      const read = this.postReadEvidence(raw['read'])
-      if (read !== undefined) out['read'] = read
-    }
-    if (isObj(raw['extract'])) {
-      const extract = this.postExtractEvidence(raw['extract'])
-      if (extract !== undefined) out['extract'] = extract
-    }
-    return out
-  }
-
-  /**
-   * `after.read` 的有界复制（`SESSION_EVIDENCE_CAP_TABLE.after` 的 cap 生成物为唯一出处）：
-   * `value` ≤ `readValueMaxChars`（超限带 `value_truncated:true`），selector/attr/code/reason
-   * 同表有界；非字符串标量只做有限性/取整。不重算、不补键（引擎没给 = 桥不发明）。
-   */
-  private postReadEvidence(raw: Record<string, unknown>): Record<string, unknown> | undefined {
-    const out: Record<string, unknown> = {}
-    if (typeof raw['ok'] === 'boolean') out['ok'] = raw['ok']
-    if (typeof raw['code'] === 'string') out['code'] = clip(raw['code'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
-    if (typeof raw['reason'] === 'string') out['reason'] = clip(raw['reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postReasonMaxChars)
-    if (typeof raw['what'] === 'string' && (BRIDGE_READ_WHATS as readonly string[]).includes(raw['what'])) out['what'] = raw['what']
-    if (typeof raw['selector'] === 'string') out['selector'] = clip(raw['selector'], BRIDGE_EVIDENCE_AFTER_CAPS.readSelectorMaxChars)
-    if (typeof raw['attr'] === 'string') out['attr'] = clip(raw['attr'], BRIDGE_EVIDENCE_AFTER_CAPS.readAttrMaxChars)
-    const value = raw['value']
-    if (typeof value === 'string') {
-      out['value'] = clip(value, BRIDGE_EVIDENCE_AFTER_CAPS.readValueMaxChars)
-      if (value.length > BRIDGE_EVIDENCE_AFTER_CAPS.readValueMaxChars || raw['value_truncated'] === true) out['value_truncated'] = true
-    } else if (typeof value === 'number' && Number.isFinite(value)) {
-      out['value'] = value
-    } else if (typeof value === 'boolean' || value === null) {
-      out['value'] = value
-    }
-    if (typeof raw['matched_count'] === 'number' && Number.isFinite(raw['matched_count'])) {
-      out['matched_count'] = Math.max(0, Math.round(raw['matched_count']))
-    }
-    if (raw['matched_zero'] === true) out['matched_zero'] = true
-    return Object.keys(out).length > 0 ? out : undefined
-  }
-
-  /**
-   * `after.extract` 的有界复制（cap 唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after` 生成物）：
-   * 行数 ≤ `extractMaxRows`、每格 ≤ `extractCellMaxChars`、rows 整块 ≤ `extractMaxChars`；
-   * 发生在桥面的裁剪以 `rows_truncated` / `cells_truncated` 如实标出，引擎事实（count/
-   * capped/max_items/blank_rows/settled…/offset/total/has_more）原样复制、不重算。
-   */
-  private postExtractEvidence(raw: Record<string, unknown>): Record<string, unknown> | undefined {
-    const out: Record<string, unknown> = {}
-    if (typeof raw['ok'] === 'boolean') out['ok'] = raw['ok']
-    if (typeof raw['code'] === 'string') out['code'] = clip(raw['code'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
-    if (typeof raw['reason'] === 'string') out['reason'] = clip(raw['reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postReasonMaxChars)
-    if (typeof raw['error'] === 'string') out['error'] = clip(raw['error'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
-    let rowsTruncated = raw['rows_truncated'] === true
-    let cellsTruncated = raw['cells_truncated'] === true
-    if (Array.isArray(raw['rows'])) {
-      const rows: Array<Record<string, unknown>> = []
-      let used = 0
-      for (const entry of raw['rows']) {
-        if (rows.length >= BRIDGE_EVIDENCE_AFTER_CAPS.extractMaxRows) { rowsTruncated = true; break }
-        if (!isObj(entry)) continue
-        const row: Record<string, unknown> = {}
-        for (const [key, value] of Object.entries(entry)) {
-          if (typeof value === 'string') {
-            const clipped = clip(value, BRIDGE_EVIDENCE_AFTER_CAPS.extractCellMaxChars)
-            if (clipped.length !== value.length) cellsTruncated = true
-            row[key] = clipped
-          } else if (typeof value === 'number' && Number.isFinite(value)) {
-            row[key] = value
-          } else if (typeof value === 'boolean' || value === null) {
-            row[key] = value
-          }
-        }
-        const size = JSON.stringify(row).length + 2
-        if (used + size > BRIDGE_EVIDENCE_AFTER_CAPS.extractMaxChars - 2) { rowsTruncated = true; break }
-        rows.push(row)
-        used += size
-      }
-      out['rows'] = rows
-    }
-    if (typeof raw['count'] === 'number' && Number.isFinite(raw['count'])) out['count'] = Math.max(0, Math.round(raw['count']))
-    if (typeof raw['capped'] === 'boolean') out['capped'] = raw['capped']
-    if (typeof raw['max_items'] === 'number' && Number.isFinite(raw['max_items'])) out['max_items'] = Math.max(1, Math.round(raw['max_items']))
-    if (typeof raw['blank_rows'] === 'number' && Number.isFinite(raw['blank_rows'])) out['blank_rows'] = Math.max(0, Math.round(raw['blank_rows']))
-    if (typeof raw['settled'] === 'boolean') out['settled'] = raw['settled']
-    if (typeof raw['settle_reason'] === 'string') out['settle_reason'] = clip(raw['settle_reason'], BRIDGE_EVIDENCE_AFTER_CAPS.postCodeMaxChars)
-    if (typeof raw['scroll_settled'] === 'boolean') out['scroll_settled'] = raw['scroll_settled']
-    if (typeof raw['offset'] === 'number' && Number.isFinite(raw['offset'])) out['offset'] = Math.max(0, Math.round(raw['offset']))
-    if (typeof raw['total'] === 'number' && Number.isFinite(raw['total'])) out['total'] = Math.max(0, Math.round(raw['total']))
-    if (typeof raw['has_more'] === 'boolean') out['has_more'] = raw['has_more']
-    if (rowsTruncated) out['rows_truncated'] = true
-    if (cellsTruncated) out['cells_truncated'] = true
-    return Object.keys(out).length > 0 ? out : undefined
   }
 
   /**
@@ -1835,18 +1588,10 @@ export class SessionManager {
     return Object.keys(out).length > 0 ? out : undefined
   }
 
-  private async read(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    const what = typeof args.what === 'string' ? args.what : ''
-    if (!(BRIDGE_READ_WHATS as readonly string[]).includes(what)) {
-      throw new SessionToolError('config_error', `read needs what one of ${BRIDGE_READ_WHATS.join(' | ')} (got ${JSON.stringify(args.what)})`)
-    }
-    if (!nonEmpty(args.selector)) throw new SessionToolError('config_error', 'read needs a selector')
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.read, what, selector: args.selector }
-    if (what === 'attr') {
-      if (!nonEmpty(args.attr)) throw new SessionToolError('config_error', "read what='attr' needs attr")
-      body['attr'] = args.attr
-    }
-    const response = await this.request(state, body)
+  private async read(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const what = String(call.fields['what'])
+    const selector = String(call.fields['selector'])
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'read')
     const value = response['value']
     const matched = response['matched_count']
@@ -1855,7 +1600,7 @@ export class SessionManager {
       op: 'read',
       session_id: state.id,
       what,
-      selector: args.selector,
+      selector,
       value: typeof value === 'string' ? clip(value, READ_MAX_CHARS) : value,
       ...(typeof value === 'string' && value.length > READ_MAX_CHARS ? { value_truncated: true } : {}),
       // 命中数事实（引擎给才有）：text/value 命中多个时值只取第一个，桥必须把「几个」
@@ -1868,38 +1613,19 @@ export class SessionManager {
     }
   }
 
-  private async extract(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!nonEmpty(args.rows)) throw new SessionToolError('config_error', 'extract needs rows (a CSS selector)')
-    if (!isObj(args.fields) || Object.keys(args.fields).length === 0) {
-      throw new SessionToolError('config_error', 'extract needs fields ({name: css | "." | "@attr"})')
-    }
-    // C1：offset 只做续页起点（0-based 整数 0..10000）；非整数/越界 = config_error，不 clamp。
-    const offset = args.offset === undefined ? 0 : args.offset
-    if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0 || offset > 10_000) {
-      throw new SessionToolError('config_error', `extract offset must be an integer in [0, 10000] (got ${JSON.stringify(args.offset)})`, {
-        hint: 'count is the rows returned on THIS page, not the total; advance offset by count to page through.',
-      })
-    }
-    const maxItems = Math.max(1, Math.min(EXTRACT_MAX_ROWS, Math.floor(args.max_items ?? EXTRACT_MAX_ROWS)))
-    // F89：wait_settled 请求级口径（true = 冗余兼容 / false = 跳过双指标门 opt-out；
-    // 缺省 = 缺省门运行）。非法值 = config_error，不静默取缺省。
-    if (args.wait_settled !== undefined && typeof args.wait_settled !== 'boolean') {
-      throw new SessionToolError('config_error', `extract wait_settled must be a boolean (got ${JSON.stringify(args.wait_settled)})`)
-    }
-    const rows = args.rows
-    const fields = args.fields
-    const response = await this.request(state, {
-      type: BRIDGE_OP_ENGINE_TYPE.extract, rows, fields, maxItems,
-      ...(offset > 0 ? { offset } : {}),
-      ...(args.wait_settled === undefined ? {} : { waitSettled: args.wait_settled }),
-    })
+  private async extract(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const rows = String(call.fields['rows'])
+    const fields = call.fields['fields'] as Record<string, string>
+    const offset = typeof call.fields['offset'] === 'number' ? call.fields['offset'] : 0
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'extract')
     const page = Array.isArray(response['rows']) ? response['rows'] as Array<Record<string, unknown>> : []
     const result: SessionToolResult = {
       ok: true,
       op: 'extract',
       session_id: state.id,
-      rows: page.slice(0, EXTRACT_MAX_ROWS),
+      // 结构化 rows 全量回传（默认 ≤500）；`EXTRACT_DISPLAY=20` 只约束模型可见文本的前 20 行。
+      rows: page,
       count: typeof response['count'] === 'number' ? response['count'] : page.length,
       capped: response['capped'] === true,
       // F89：稳定读证据（引擎有才有——缺省路径恒带 settled；opt-out/settle-off 缺键）。
@@ -1914,7 +1640,7 @@ export class SessionManager {
       ...(typeof response['total'] === 'number' ? { total: response['total'] } : {}),
       ...(typeof response['has_more'] === 'boolean' ? { has_more: response['has_more'] } : {}),
     }
-    if (args.save === true) {
+    if (call.fields['save'] === true) {
       const saved = await this.saveExtract(state, { rows, fields, offset })
       if (saved.ok !== true) return saved.response
       Object.assign(result, saved.fields)
@@ -1997,21 +1723,14 @@ export class SessionManager {
     }
   }
 
-  private async signal(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!isObj(args.signal)) throw new SessionToolError('config_error', 'signal needs a signal object')
-    const response = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.signal, signal: args.signal })
+  private async signal(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'signal')
     return { ok: true, op: 'signal', session_id: state.id, held: response['held'] === true }
   }
 
-  private async waitFor(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    if (!isObj(args.signal)) throw new SessionToolError('config_error', 'wait_for needs a signal object')
-    const timeoutMs = Math.max(BRIDGE_SESSION_TIMEOUTS.waitMinMs, Math.min(BRIDGE_SESSION_TIMEOUTS.waitMaxMs,
-      Math.floor(args.timeout_ms ?? BRIDGE_SESSION_TIMEOUTS.waitDefaultMs)))
-    const response = await this.request(
-      state,
-      { type: BRIDGE_OP_ENGINE_TYPE.wait_for, signal: args.signal, timeoutMs },
-    )
+  private async waitFor(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'wait_for')
     return {
       ok: true,
@@ -2024,12 +1743,10 @@ export class SessionManager {
     }
   }
 
-  private async snapshot(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    const response = await this.request(state, {
-      type: BRIDGE_OP_ENGINE_TYPE.snapshot,
-      // 设计 Q4：桥缺省不截图（模型面只看路径）；显式 screenshot:true 才截。
-      screenshot: args.screenshot === true,
-    })
+  private async snapshot(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    // 两面统一缺省截图（`screenshot !== false`，规格 `booleanNotFalse`）；显式 false 才关；落盘路径由
+    // 宿主 attachments 决定是否内联成 image block，无附件服务时保留 `screenshot_file` 路径事实。
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'snapshot')
     // §15：windowAudit 证据（引擎有才有——doSnapshot additive；缺键 = 旧快照响应形状不变）。
     const window = this.windowAuditEvidence(response['window'])
@@ -2054,37 +1771,9 @@ export class SessionManager {
    * 透传引擎响应（tabs/active/switched），桥不重算、不补键。switch 刷新 idle TTL（与其它 op
    * 同一记活语义——request() 统一更新 lastActivity），list 免费。
    */
-  private async tab(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    const action = args.tab_action === undefined ? 'list' : args.tab_action
-    if (!(BRIDGE_TAB_ACTIONS as readonly string[]).includes(action)) {
-      throw new SessionToolError('config_error', `tab_action must be one of ${BRIDGE_TAB_ACTIONS.join(' | ')} (got ${JSON.stringify(args.tab_action)})`, {
-        allowed_actions: [...BRIDGE_TAB_ACTIONS],
-      })
-    }
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.tab }
-    if (args.tab_action !== undefined) body['action'] = action
-    if (args.match !== undefined) {
-      const m: unknown = args.match
-      if (!isObj(m)) {
-        throw new SessionToolError('config_error', `tab match must be an object like {index} | {urlContains} | {titleContains} (got ${JSON.stringify(m)})`)
-      }
-      const unknown = Object.keys(m).filter(k => k !== 'index' && k !== 'urlContains' && k !== 'titleContains')
-      if (unknown.length > 0) {
-        throw new SessionToolError('config_error', `tab match has unknown key(s) ${unknown.map(k => JSON.stringify(k)).join(', ')} (allowed: index, urlContains, titleContains)`)
-      }
-      const index = m['index']
-      if (index !== undefined && (typeof index !== 'number' || !Number.isInteger(index) || index < 0)) {
-        throw new SessionToolError('config_error', `tab match.index must be a 0-based integer (got ${JSON.stringify(index)})`)
-      }
-      for (const k of ['urlContains', 'titleContains'] as const) {
-        const v = m[k]
-        if (v !== undefined && (typeof v !== 'string' || v.trim() === '')) {
-          throw new SessionToolError('config_error', `tab match.${k} must be a non-empty string (got ${JSON.stringify(v)})`)
-        }
-      }
-      body['match'] = m
-    }
-    const response = await this.request(state, body)
+  private async tab(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const action = String(call.fields['action'])
+    const response = await this.request(state, call.wire)
     if (response['ok'] !== true) return this.engineFailure(response, 'tab')
     const switched = isObj(response['switched']) ? response['switched'] : undefined
     // 换页成功后同步桥侧记账（list 行的 url 与 act 失败回退的 state.url 保持真实）。
@@ -2112,159 +1801,20 @@ export class SessionManager {
    * Agent 可先用 act/observe 人工补一步，再 drive_command 继续——"切换互证"的入口。缺省不创建
    * 任何进程/浏览器（会话已由 open 建好）；不新增工具、不新增 CLI 命令。
    */
-  private async driveOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    // goal 可缺省：缺省 = 透传给引擎（未决交接 → handoff_open；活跃段 → 复用继续；首段 →
-    // 引擎自己 config_error）。桥只在「给了但空」时本地拒绝，错误语义以引擎为准。
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.drive }
-    if (args.goal !== undefined && args.goal !== null) {
-      if (!nonEmpty(args.goal)) {
-        throw new SessionToolError('config_error',
-          'drive.goal must be a non-empty string when present (omit it to reuse the active segment or to get handoff_open/drive_terminal)')
-      }
-      body['goal'] = args.goal.trim()
-    }
-    if (args.max_steps !== undefined) {
-      if (typeof args.max_steps !== 'number' || !Number.isInteger(args.max_steps)
-        || args.max_steps < BRIDGE_DRIVE_LIMITS.maxStepsMin || args.max_steps > BRIDGE_DRIVE_LIMITS.maxStepsMax) {
-        throw new SessionToolError('config_error',
-          `max_steps must be an integer ${BRIDGE_DRIVE_LIMITS.maxStepsMin}..${BRIDGE_DRIVE_LIMITS.maxStepsMax} (got ${JSON.stringify(args.max_steps)})`)
-      }
-      body['max_steps'] = args.max_steps
-    }
-    if (args.final_signal !== undefined) {
-      if (!isObj(args.final_signal)) {
-        throw new SessionToolError('config_error', `final_signal must be a JSON object (got ${JSON.stringify(args.final_signal)})`)
-      }
-      body['final_signal'] = args.final_signal
-    }
-    if (args.intent !== undefined) {
-      if (!isObj(args.intent)) throw new SessionToolError('config_error', 'intent must be a JSON object when present')
-      body['intent'] = args.intent
-    }
-    if (args.policy !== undefined) {
-      if (!isObj(args.policy)) throw new SessionToolError('config_error', 'policy must be a JSON object when present')
-      body['policy'] = args.policy
-    }
-    // L1 候选事实声明：桥只验"是对象"（深校验在引擎，开浏览器前 config_error 拒）。
-    if (args.row_facts !== undefined) {
-      if (!isObj(args.row_facts)) throw new SessionToolError('config_error', 'row_facts must be a JSON object when present')
-      body['row_facts'] = args.row_facts
-    }
-    if (args.conf_floor !== undefined) {
-      if (typeof args.conf_floor !== 'number' || !Number.isFinite(args.conf_floor)
-        || args.conf_floor < BRIDGE_DRIVE_LIMITS.confFloorMin || args.conf_floor > BRIDGE_DRIVE_LIMITS.confFloorMax) {
-        throw new SessionToolError('config_error',
-          `conf_floor must be a number in [${BRIDGE_DRIVE_LIMITS.confFloorMin},${BRIDGE_DRIVE_LIMITS.confFloorMax}] (got ${JSON.stringify(args.conf_floor)})`)
-      }
-      body['conf_floor'] = args.conf_floor
-    }
-    if (args.expect_url !== undefined) {
-      if (!nonEmpty(args.expect_url)) {
-        throw new SessionToolError('config_error', 'expect_url must be a non-empty string when present')
-      }
-      body['expect_url'] = args.expect_url
-    }
-    // 声明式到站：与 expect_url 同型（引擎在开浏览器前校验形状：路径级、禁 query/fragment）。
-    if (args.expect_arrival !== undefined) {
-      if (!nonEmpty(args.expect_arrival)) {
-        throw new SessionToolError('config_error', 'expect_arrival must be a non-empty string when present')
-      }
-      body['expect_arrival'] = args.expect_arrival
-    }
-    if (args.driver !== undefined) {
-      if (!(BRIDGE_DRIVE_DRIVERS as readonly string[]).includes(args.driver)) {
-        throw new SessionToolError('config_error', `driver must be one of ${BRIDGE_DRIVE_DRIVERS.join(' | ')} (got ${JSON.stringify(args.driver)})`, {
-          allowed_drivers: [...BRIDGE_DRIVE_DRIVERS],
-        })
-      }
-      body['driver'] = args.driver
-    }
-    if (args.slots !== undefined) {
-      const slots: unknown = args.slots
-      if (!isObj(slots) || Object.values(slots).some((v) => typeof v !== 'string')) {
-        throw new SessionToolError('config_error', 'slots must be an object of string values (the bridge never invents values)')
-      }
-      body['slots'] = slots
-    }
-    // `timeout_ms` 已从 drive 面移除：一次 drive 会一直跑到停因；预算用 max_steps / continue。
-    if (args.timeout_ms !== undefined) {
-      throw new SessionToolError('config_error',
-        'drive no longer accepts timeout_ms (the call waits for a stop code); use max_steps or drive_command{cmd:"continue"} to change the step budget',
-        { removed_param: 'timeout_ms' })
-    }
-    const response = await this.request(state, body)
+  private async driveOp(state: SessionState, call: BridgeForwardCall, goalGiven: boolean): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     const result = this.driveResult(state, 'drive', response)
     // 首个**成功**驾驶回执即置位：停在交接/咨询/完成都算"已经交给主驾"，此后手工 op 不再带
-    // 入场级 `next:`；引擎拒绝（handoff_open/drive_terminal/config_error）不置位。段终态另行
-    // 记账（`lastSegmentEnded`），供后续手工 op 的段级提醒使用。
+    // 入场级 `next:`；引擎拒绝（handoff_open/drive_terminal/config_error）不置位。
     if (response['ok'] === true) state.driveStarted = true
-    const ended = segmentEndedBy(response, args.goal !== undefined)
+    const ended = segmentEndedBy(response, goalGiven)
     if (ended !== undefined) state.lastSegmentEnded = ended
     return result
   }
 
   /** drive_command：把兜底指令（resume/redirect/finish/abort 闭集）交给驾驶面；drive 时继续一轮。 */
-  private async driveCommandOp(state: SessionState, args: SessionToolArgs): Promise<SessionToolResult> {
-    const cmd = args.cmd
-    if (cmd === undefined || !(BRIDGE_DRIVE_COMMANDS as readonly string[]).includes(cmd)) {
-      throw new SessionToolError('config_error', `cmd must be one of ${BRIDGE_DRIVE_COMMANDS.join(' | ')} (got ${JSON.stringify(args.cmd)})`, {
-        allowed_cmds: [...BRIDGE_DRIVE_COMMANDS],
-      })
-    }
-    const body: Record<string, unknown> = { type: BRIDGE_OP_ENGINE_TYPE.drive_command, cmd }
-    if (args.signal !== undefined) {
-      if (!isObj(args.signal)) throw new SessionToolError('config_error', 'signal must be a JSON object when present')
-      body['signal'] = args.signal
-    }
-    if (args.hint !== undefined) {
-      if (!nonEmpty(args.hint)) throw new SessionToolError('config_error', 'hint must be a non-empty string when present')
-      body['hint'] = args.hint
-    }
-    if (args.value !== undefined) body['value'] = args.value
-    // resume 字符串值 + target = 显式值袋键（AGENT_INTERFACE 文档承诺的"键取 target"，
-    // 此前桥静默丢弃；对象值不需要它）。
-    if (args.target !== undefined) {
-      if (!nonEmpty(args.target)) throw new SessionToolError('config_error', 'target must be a non-empty string when present')
-      body['target'] = args.target
-    }
-    if (args.goal !== undefined) {
-      if (!nonEmpty(args.goal)) throw new SessionToolError('config_error', 'goal must be a non-empty string when present')
-      body['goal'] = args.goal
-    }
-    if (args.url !== undefined) {
-      if (!nonEmpty(args.url)) throw new SessionToolError('config_error', 'url must be a non-empty string when present')
-      body['url'] = args.url
-    }
-    if (args.note !== undefined) {
-      if (!nonEmpty(args.note)) throw new SessionToolError('config_error', 'note must be a non-empty string when present')
-      body['note'] = args.note
-    }
-    if (args.skip !== undefined) {
-      if (typeof args.skip !== 'boolean') throw new SessionToolError('config_error', 'skip must be a boolean when present')
-      body['skip'] = args.skip
-    }
-    // `continue.extend_steps`：显式预算授予，1..200 整数；越界/非整数 = config_error（不静默 clamp）。
-    if (args.extend_steps !== undefined) {
-      const extend = args.extend_steps
-      if (typeof extend !== 'number' || !Number.isInteger(extend) || extend < 1 || extend > 200) {
-        throw new SessionToolError('config_error',
-          `extend_steps must be an integer 1..200 (got ${JSON.stringify(extend)})`)
-      }
-      body['extend_steps'] = extend
-    }
-    if (args.consult_id !== undefined) {
-      if (!nonEmpty(args.consult_id)) throw new SessionToolError('config_error', 'consult_id must be a non-empty string when present')
-      body['consult_id'] = args.consult_id
-    }
-    if (args.answer !== undefined) {
-      if (args.answer !== 'approve' && args.answer !== 'reject') throw new SessionToolError('config_error', 'answer must be approve|reject')
-      body['answer'] = args.answer
-    }
-    if (args.reason !== undefined) {
-      if (!nonEmpty(args.reason)) throw new SessionToolError('config_error', 'reason must be a non-empty string when present')
-      body['reason'] = args.reason
-    }
-    const response = await this.request(state, body)
+  private async driveCommandOp(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     const result = this.driveResult(state, 'drive_command', response)
     const ended = segmentEndedBy(response, false)
     if (ended !== undefined) state.lastSegmentEnded = ended
@@ -2272,14 +1822,14 @@ export class SessionManager {
   }
 
   /** drive_status：只读回显（url/步数/咨询数/未决交接/证据目录；不推进驾驶）。 */
-  private async driveStatusOp(state: SessionState): Promise<SessionToolResult> {
-    const response = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.drive_status })
+  private async driveStatusOp(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     return this.driveResult(state, 'drive_status', response)
   }
 
   /** drive_close：收尾驾驶面（宿主浏览器归 session 所有，不在这里关闭）。 */
-  private async driveCloseOp(state: SessionState): Promise<SessionToolResult> {
-    const response = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.drive_close })
+  private async driveCloseOp(state: SessionState, call: BridgeForwardCall): Promise<SessionToolResult> {
+    const response = await this.request(state, call.wire)
     return this.driveResult(state, 'drive_close', response)
   }
 
@@ -2343,12 +1893,12 @@ export class SessionManager {
     }
     const degraded = this.driveDegraded(response['degraded'])
     if (degraded !== undefined) out['degraded'] = degraded
-    const handoff = this.driveHandoff(response['handoff'])
+    const handoff = projectHandoff(response['handoff'], 'bridge')
     if (handoff !== undefined) out['handoff'] = handoff
-    const openHandoff = this.driveHandoff(response['handoff_open'])
+    const openHandoff = projectHandoff(response['handoff_open'], 'bridge')
     if (openHandoff !== undefined) out['handoff_open'] = openHandoff
-    // 新段首包：上一段停因与被新段作废的未决交接（同一 driveHandoff 有界投影，形状同 handoff_open）。
-    const previousHandoff = this.driveHandoff(response['previous_handoff'])
+    // 新段首包：上一段停因与被新段作废的未决交接（同一桥面 handoff projector，形状同 handoff_open）。
+    const previousHandoff = projectHandoff(response['previous_handoff'], 'bridge')
     if (previousHandoff !== undefined) out['previous_handoff'] = previousHandoff
     if (response['previous_stop_code'] === null || typeof response['previous_stop_code'] === 'string') {
       out['previous_stop_code'] = response['previous_stop_code']
@@ -2373,16 +1923,9 @@ export class SessionManager {
    * 引擎不给 ⇒ 整键不出现（旧形状不变）。
    */
   private frameExclusions(raw: unknown): Array<{ origin: string; index: number }> | undefined {
-    if (!Array.isArray(raw)) return undefined
-    const out: Array<{ origin: string; index: number }> = []
-    for (const item of raw) {
-      if (out.length >= BRIDGE_HANDOFF_CAPS.framesExcludedMaxItems) break
-      if (!isObj(item) || typeof item['index'] !== 'number') continue
-      const origin = typeof item['origin'] === 'string' ? item['origin'] : ''
-      out.push({ origin: clip(origin, BRIDGE_HANDOFF_CAPS.frameExcludedOriginMaxChars), index: item['index'] })
-    }
-    return out.length === 0 ? undefined : out
+    return projectFrameExclusions(raw, 'bridge')
   }
+
 
   /** 降级事实的有界投影：reason/scope 有界，since 只认数字；缺键 = 桥不补。 */
   private driveDegraded(raw: unknown): Record<string, unknown> | undefined {
@@ -2398,171 +1941,6 @@ export class SessionManager {
     }
   }
 
-  /** 交接块有界投影（step_id/stop_code/低置信分类/停因专属事实/现场定位键/现场事实三项（账本·禁选·池窗口）/被排除 frame/goal_digest/summary/url/≤3 条解锁建议/证据路径 + 结束态可见性）。 */
-  private driveHandoff(raw: unknown): Record<string, unknown> | undefined {
-    if (!isObj(raw)) return undefined
-    const out: Record<string, unknown> = {}
-    if (typeof raw['step_id'] === 'number') out['step_id'] = raw['step_id']
-    if (typeof raw['stop_code'] === 'string') out['stop_code'] = raw['stop_code']    // 停驶恢复动作：桥只做有界投影（引擎已按 ≤3 生成；hint 按 cap 裁剪）。
-    if (Array.isArray(raw['resume_actions'])) {
-      const acts = (raw['resume_actions'] as unknown[]).filter(isObj).slice(0, 3).map((a) => {
-        const args = isObj(a['args']) ? a['args'] : {}
-        const hint = typeof args['hint'] === 'string' ? clip(args['hint'], BRIDGE_HANDOFF_CAPS.resumeActionHintMaxChars) : undefined
-        const skip = args['skip'] === true
-        return { cmd: 'resume' as const, args: { ...(hint === undefined ? {} : { hint }), ...(skip ? { skip: true } : {}) } }
-      }).filter((a) => a.args.hint !== undefined || a.args.skip === true)
-      if (acts.length > 0) out['resume_actions'] = acts
-    }
-
-    // 路线事实（驾驶准入批次）：派生停因/页面级路线/动作前否决/墙面/回程 URL。
-    // 键缺省 = 桥不补（旧形状不变）；墙面固定 host/path 两键，host 同源时为空串。
-    if (typeof raw['stop_reason'] === 'string') {
-      out['stop_reason'] = clip(raw['stop_reason'], BRIDGE_HANDOFF_CAPS.stopReasonMaxChars)
-    }
-    if (typeof raw['route_kind'] === 'string') {
-      out['route_kind'] = clip(raw['route_kind'], BRIDGE_HANDOFF_CAPS.routeKindMaxChars)
-    }
-    if (raw['blocked_before_action'] === true) out['blocked_before_action'] = true
-    if (isObj(raw['wall'])) {
-      const wall = raw['wall']
-      out['wall'] = {
-        host: typeof wall['host'] === 'string' ? clip(wall['host'], BRIDGE_HANDOFF_CAPS.wallHostMaxChars) : '',
-        path: typeof wall['path'] === 'string' ? clip(wall['path'], BRIDGE_HANDOFF_CAPS.wallPathMaxChars) : '',
-      }
-    }
-    if (typeof raw['from_url'] === 'string') {
-      out['from_url'] = clip(raw['from_url'], BRIDGE_HANDOFF_CAPS.fromUrlMaxChars)
-    }
-    // 被 hosts 信封排除的 frame（引擎只给事实；`what_would_unblock` 已按它给出加 hosts 的建议）。
-    const frames = this.frameExclusions(raw['frames_excluded'])
-    if (frames !== undefined) out['frames_excluded'] = frames
-    // 低置信三义分类（引擎只在这个档位上给；其它停因键不出现 = 旧形状不变）。
-    if (typeof raw['low_confidence_kind'] === 'string') {
-      out['low_confidence_kind'] = clip(raw['low_confidence_kind'], BRIDGE_HANDOFF_CAPS.lowConfidenceKindMaxChars)
-    }
-    // 停因专属事实（引擎只在对应停因给；其它停因键不出现 = 旧形状不变）。
-    // 文本项按桥界裁剪；整数项**全有才透出**（只认固定键，形状恒为紧凑形，桥不补键）。
-    if (typeof raw['nav_error'] === 'string') out['nav_error'] = clip(raw['nav_error'], BRIDGE_HANDOFF_CAPS.navErrorMaxChars)
-    if (typeof raw['off_envelope'] === 'string') out['off_envelope'] = clip(raw['off_envelope'], BRIDGE_HANDOFF_CAPS.offEnvelopeMaxChars)
-    if (isObj(raw['model_abstain'])) {
-      const ab = raw['model_abstain']
-      if (typeof ab['pool_size'] === 'number' && typeof ab['asks'] === 'number') {
-        out['model_abstain'] = { pool_size: ab['pool_size'], asks: ab['asks'] }
-      }
-    }
-    // 低置信 top-k（引擎只在有模型信号时给）：最多 5 条，ref/label 有界，score 原样。
-    if (Array.isArray(raw['top_k'])) {
-      const picks = (raw['top_k'] as unknown[]).filter(isObj).slice(0, 5).map((p) => ({
-        ref: typeof p['ref'] === 'string' ? clip(p['ref'], 24) : '',
-        label: typeof p['label'] === 'string' ? clip(p['label'], 40) : '',
-        score: typeof p['score'] === 'number' ? p['score'] : 0,
-      })).filter((p) => p.ref !== '')
-      if (picks.length > 0) out['top_k'] = picks
-    }
-    if (isObj(raw['observation'])) {
-      const ob = raw['observation']
-      if (typeof ob['pool_size'] === 'number' && typeof ob['forbidden'] === 'number' && typeof ob['empty_labels'] === 'number') {
-        out['observation'] = { pool_size: ob['pool_size'], forbidden: ob['forbidden'], empty_labels: ob['empty_labels'] }
-      }
-    }
-    // 现场定位键（期望页 / 值需求 / 落空点名）：引擎只在对应情形给，缺键 = 桥不补。
-    // 文本按桥界裁剪；对象按固定键重建（三键全在 / missed:true 才透出），形状恒为紧凑形。
-    if (typeof raw['expect_url'] === 'string') out['expect_url'] = clip(raw['expect_url'], BRIDGE_HANDOFF_CAPS.expectUrlMaxChars)
-    if (isObj(raw['needs_value'])) {
-      const need = raw['needs_value']
-      if (typeof need['target'] === 'string' && typeof need['key'] === 'string' && typeof need['ref'] === 'string') {
-        out['needs_value'] = {
-          target: clip(need['target'], BRIDGE_HANDOFF_CAPS.needsValueItemMaxChars),
-          key: clip(need['key'], BRIDGE_HANDOFF_CAPS.needsValueItemMaxChars),
-          ref: clip(need['ref'], BRIDGE_HANDOFF_CAPS.needsValueItemMaxChars),
-        }
-      }
-    }
-    if (isObj(raw['resume_hint']) && raw['resume_hint']['missed'] === true && typeof raw['resume_hint']['hint'] === 'string') {
-      out['resume_hint'] = {
-        hint: clip(raw['resume_hint']['hint'], BRIDGE_HANDOFF_CAPS.resumeHintMaxChars),
-        missed: true,
-      }
-    }
-    // 现场事实三项（账本 / 禁选 / 池窗口）：引擎投影已按表界有界化，桥面原样透传、不裁剪；
-    // 形状校验在 liftedHandoffFacts（畸形行/半截对象不进投影，桥不补键）。
-    const lifted = liftedHandoffFacts(raw)
-    for (const k of ['ledger', 'forbidden', 'pool_window'] as const) {
-      if (lifted[k] !== undefined) out[k] = lifted[k]
-    }
-    if (typeof raw['goal_digest'] === 'string') out['goal_digest'] = clip(raw['goal_digest'], BRIDGE_HANDOFF_CAPS.goalDigestMaxChars)
-    if (typeof raw['url'] === 'string') out['url'] = clip(raw['url'], BRIDGE_HANDOFF_CAPS.urlMaxChars)
-    // 结束态可见性（evidence-only）：无完成信号声明 = 显式 null；无低置信票 = 键不出现。
-    if (raw['final_signal'] === null) out['final_signal'] = null
-    else if (typeof raw['final_signal'] === 'string') out['final_signal'] = clip(raw['final_signal'], BRIDGE_HANDOFF_CAPS.finalSignalMaxChars)
-    if (typeof raw['signal_source'] === 'string') {
-      out['signal_source'] = clip(raw['signal_source'], BRIDGE_HANDOFF_CAPS.signalSourceMaxChars)
-    }
-    if (isObj(raw['policy_refused'])) {
-      const p = raw['policy_refused']
-      if (typeof p['key'] === 'string' && typeof p['requested'] === 'string' && p['effective'] === 'denied') {
-        out['policy_refused'] = {
-          key: clip(p['key'], BRIDGE_HANDOFF_CAPS.policyRefusedKeyMaxChars),
-          requested: clip(p['requested'], BRIDGE_HANDOFF_CAPS.policyRefusedRequestedMaxChars),
-          effective: 'denied',
-        }
-      }
-    }
-    if (typeof raw['abstain_reason'] === 'string') {
-      out['abstain_reason'] = clip(raw['abstain_reason'], BRIDGE_HANDOFF_CAPS.abstainReasonMaxChars)
-    }
-    if (Array.isArray(raw['unblock_actions'])) {
-      const actions = raw['unblock_actions'].filter(isObj).slice(0, BRIDGE_HANDOFF_CAPS.unblockActionsMaxItems).map((a) => {
-        const args: Record<string, string> = {}
-        if (isObj(a['args']) && typeof a['args']['value'] === 'string') {
-          args['value'] = clip(a['args']['value'], BRIDGE_HANDOFF_CAPS.unblockActionArgsMaxChars)
-        }
-        return {
-          cmd: clip(typeof a['cmd'] === 'string' ? a['cmd'] : '', BRIDGE_HANDOFF_CAPS.unblockActionCmdMaxChars),
-          args,
-        }
-      })
-      if (actions.length > 0) out['unblock_actions'] = actions
-    }
-    if (isObj(raw['precondition_named'])) {
-      const p = raw['precondition_named']
-      if (typeof p['name'] === 'string' && typeof p['evidence'] === 'string') {
-        out['precondition_named'] = {
-          name: clip(p['name'], BRIDGE_HANDOFF_CAPS.preconditionNameMaxChars),
-          evidence: clip(p['evidence'], BRIDGE_HANDOFF_CAPS.preconditionEvidenceMaxChars),
-        }
-      }
-    }
-    if (Array.isArray(raw['weak_picks'])) {
-      const picks = raw['weak_picks'].filter(isObj).slice(0, BRIDGE_HANDOFF_CAPS.weakPicksMax).map((p) => {
-        const row: Record<string, unknown> = {}
-        if (typeof p['step'] === 'number') row['step'] = p['step']
-        if (typeof p['target'] === 'string') row['target'] = clip(p['target'], BRIDGE_HANDOFF_CAPS.weakPickTargetMaxChars)
-        if (typeof p['conf'] === 'number') row['conf'] = p['conf']
-        if (typeof p['picked_by'] === 'string') row['picked_by'] = clip(p['picked_by'], BRIDGE_HANDOFF_CAPS.weakPickPickedByMaxChars)
-        return row
-      })
-      if (picks.length > 0) out['weak_picks'] = picks
-    }
-    const why = isObj(raw['why_stuck']) ? raw['why_stuck'] : undefined
-    if (why !== undefined && typeof why['summary'] === 'string') out['summary'] = clip(why['summary'], BRIDGE_HANDOFF_CAPS.summaryMaxChars)
-    if (Array.isArray(raw['what_would_unblock'])) {
-      out['what_would_unblock'] = raw['what_would_unblock']
-        .filter((x): x is string => typeof x === 'string')
-        .slice(0, BRIDGE_HANDOFF_CAPS.unblockMaxItems)
-        .map((s) => clip(s, BRIDGE_HANDOFF_CAPS.unblockItemMaxChars))
-    }
-    if (isObj(raw['evidence_refs'])) {
-      const refs: Record<string, unknown> = {}
-      for (const k of ['screenshot', 'dom', 'pool_snapshot', 'observe'] as const) {
-        if (typeof raw['evidence_refs'][k] === 'string') refs[k] = raw['evidence_refs'][k]
-      }
-      if (Object.keys(refs).length > 0) out['evidence_refs'] = refs
-    }
-    return Object.keys(out).length > 0 ? out : undefined
-  }
-
-  /** drive_command 的单行回执（command_result/error）有界投影：ok/code/reason + 少量事实键。 */
   /** consult 的有界投影（kind 闭集 = attest + RESCUE_KINDS，v1 另有 login_wall；六字段同形）。 */
   private driveConsult(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
@@ -2571,13 +1949,15 @@ export class SessionManager {
     if (typeof raw['question_digest'] !== 'string' || typeof raw['evidence'] !== 'string') return undefined
     if (typeof raw['deadline_ms'] !== 'number' || !Array.isArray(raw['answer_set'])) return undefined
     const answerSet = raw['answer_set'].filter((x): x is string => typeof x === 'string')
-    return {
-      id: clip(raw['id'], BRIDGE_EVIDENCE_CONSULT_CAPS.idMaxChars), kind,
-      question_digest: clip(raw['question_digest'], BRIDGE_EVIDENCE_CONSULT_CAPS.questionDigestMaxChars),
-      answer_set: answerSet.slice(0, BRIDGE_EVIDENCE_CONSULT_CAPS.answerSetMaxItems),
-      deadline_ms: raw['deadline_ms'],
-      evidence: clip(raw['evidence'], BRIDGE_EVIDENCE_CONSULT_CAPS.evidenceMaxChars),
-    }
+    // 显式 `out[...]` 顶层赋值：生成器的白名单 ↔ 桥投影源码双向校验按该形状扫描键集。
+    const out: Record<string, unknown> = {}
+    out['id'] = clip(raw['id'], BRIDGE_EVIDENCE_CONSULT_CAPS.idMaxChars)
+    out['kind'] = kind
+    out['question_digest'] = clip(raw['question_digest'], BRIDGE_EVIDENCE_CONSULT_CAPS.questionDigestMaxChars)
+    out['answer_set'] = answerSet.slice(0, BRIDGE_EVIDENCE_CONSULT_CAPS.answerSetMaxItems)
+    out['deadline_ms'] = raw['deadline_ms']
+    out['evidence'] = clip(raw['evidence'], BRIDGE_EVIDENCE_CONSULT_CAPS.evidenceMaxChars)
+    return out
   }
 
   /** 声明式意图事实的有界投影（只有 status + constraints 行；无声明不出现）。 */
@@ -2603,6 +1983,7 @@ export class SessionManager {
     return { status, constraints: rows }
   }
 
+  /** drive_command 的单行回执（command_result/error）有界投影：ok/code/reason + 少量事实键。 */
   private driveCommandSummary(raw: unknown): Record<string, unknown> | undefined {
     if (!isObj(raw)) return undefined
     const out: Record<string, unknown> = {}
@@ -2729,15 +2110,15 @@ export class SessionManager {
       // `handoff` 事件携带**完整交接块**（pilot 自己在停驶时发的 unsolicited 行）；
       // 只留白名单会把 Agent 最需要的停因事实整块丢掉——与顶层 `handoff` 同一投影。
       if (e['type'] === 'handoff') {
-        const handoff = this.driveHandoff(e['handoff'])
+        const handoff = projectHandoff(e['handoff'], 'bridge')
         if (handoff !== undefined) out['handoff'] = handoff
       }
       return out
     })
   }
 
-  private async closeSessionOp(state: SessionState): Promise<SessionToolResult> {
-    const summary = await this.closeSession(state.id, 'closed')
+  private async closeSessionOp(state: SessionState, call?: BridgeForwardCall): Promise<SessionToolResult> {
+    const summary = await this.closeSession(state.id, 'closed', call?.wire)
     return {
       ok: true,
       op: 'close',
@@ -2753,35 +2134,6 @@ export class SessionManager {
         ? ['sessions are gone; evidence dir kept for inspection']
         : [`amber session export --record ${summary.record} --id <appId>  (then: amber apps check <appId>)`],
     }
-  }
-
-  /**
-   * P0-B：`config_error` 的结构化逐字段问题（有才出，逐项有界）。
-   *
-   * 两个来源共用本键：会话 `extract` 的 `fields` 闭集（对象项 `field`/`kind`/`raw`/`attr`/`value`）
-   * 与 `signal`/`waitFor` 的形状校验（字符串项）。桥不重算、不补默认值——引擎不给 ⇒ 整键不出现，
-   * 失败面既有键集逐字节不变。`reason` 是给人读的整句，`problems` 是给机器/模型逐字段定位的。
-   */
-  private errorProblems(raw: unknown): Array<string | Record<string, unknown>> | undefined {
-    if (!Array.isArray(raw) || raw.length === 0) return undefined
-    const out: Array<string | Record<string, unknown>> = []
-    for (const item of raw.slice(0, PROBLEMS_MAX_ITEMS)) {
-      if (typeof item === 'string') {
-        out.push(clip(item, PROBLEM_TEXT_MAX_CHARS))
-        continue
-      }
-      if (!isObj(item)) continue
-      const row: Record<string, unknown> = {}
-      for (const k of ['field', 'kind', 'raw', 'attr'] as const) {
-        if (typeof item[k] === 'string') row[k] = clip(item[k], PROBLEM_FIELD_MAX_CHARS)
-      }
-      const value = item['value']
-      if (typeof value === 'string') row['value'] = clip(value, PROBLEM_FIELD_MAX_CHARS)
-      else if (typeof value === 'number' || typeof value === 'boolean' || value === null) row['value'] = value
-      if (Object.keys(row).length === 0) continue
-      out.push(row)
-    }
-    return out.length === 0 ? undefined : out
   }
 
   /**
@@ -2999,20 +2351,26 @@ export class SessionManager {
     const diagnostics = this.missDiagnosticsEvidence(response['diagnostics'])
     // F6：歧义/落空的宽扫回传（引擎有才有——只在这两个停因出现；其它 op/停因缺键形状不变）。
     const wide = this.wideScanEvidence(response['wide_scan'])
-    // P0-B：逐字段结构化问题（extract 的 fields 闭集 / 信号形状；引擎有才有）。
-    const problems = this.errorProblems(response['problems'])
+    // 统一错误对象三键原样透传（已由协议边界/引擎侧裁剪；桥再走同一有界投影，幂等）。
+    const field = typeof response['field'] === 'string' ? response['field'] : undefined
+    const details = isObj(response['details']) ? boundProtocolDetails(response['details']) : undefined
+    const allowed = Array.isArray(response['allowed'])
+      ? boundProtocolAllowed(response['allowed'].filter((v): v is string => typeof v === 'string'))
+      : undefined
     return {
       ok: false,
       op,
       code: typeof response['code'] === 'string' ? response['code'] : 'engine_error',
       reason: typeof response['reason'] === 'string' ? clip(response['reason'], 1000) : '',
+      ...(field === undefined ? {} : { field }),
+      ...(details === undefined ? {} : { details }),
+      ...(allowed === undefined ? {} : { allowed }),
       // C2：引擎的机器可读错误标记原样透传（闭集见 BRIDGE_SESSION_ERROR_VALUES；传输失败两值
       // 是「失败必须可见」的一部分——把 `page_builtins_clobbered` 洗成裸 code 会让调用方
       // 把「页面把内建换了」误当成目标写错。其它失败面不设置 ⇒ 键集与之前逐字节一致）。桥不重算/不补键。
       ...((BRIDGE_SESSION_ERROR_VALUES as readonly unknown[]).includes(response['error'])
         ? { error: response['error'] as string } : {}),
       session_alive: true,
-      ...(problems === undefined ? {} : { problems }),
       ...(ambiguity === undefined ? {} : { ambiguity }),
       ...(diagnostics === undefined ? {} : { diagnostics }),
       // 形状判别提到顶层（与 diagnostics.shape_problem 同值）：agent 读失败面时"我写错了吗"
@@ -3024,6 +2382,21 @@ export class SessionManager {
       ...(typeof response['remembered_hint'] === 'string' && response['remembered_hint'] !== ''
         ? { remembered_hint: clip(response['remembered_hint'], 200) } : {}),
     }
+  }
+
+  /**
+   * 协议错误到桥工具错误：`{code, reason, field?, details?, allowed?}` 原样投影（已由共享规格
+   * 收口）；`session_id` 错误仍补桥侧的会话清单（bounded tool context）。
+   */
+  private protocolError(error: BridgeProtocolError): SessionToolError {
+    const details = error.details === undefined ? undefined : boundProtocolDetails(error.details)
+    const allowed = error.allowed === undefined ? undefined : boundProtocolAllowed(error.allowed)
+    return new SessionToolError(error.code, error.reason, {
+      ...(error.field === undefined ? {} : { field: error.field }),
+      ...(details === undefined ? {} : { details }),
+      ...(allowed === undefined ? {} : { allowed }),
+      ...(error.field === 'session_id' ? { sessions: this.list() } : {}),
+    })
   }
 
   /**
@@ -3129,7 +2502,7 @@ export class SessionManager {
 
   /* ------------------------------------------------------------ 关闭 / 杀进程树 */
 
-  private async closeSession(id: string, reason: string): Promise<{
+  private async closeSession(id: string, reason: string, wire?: Readonly<Record<string, unknown>>): Promise<{
     requests: number; actions: number; duration_ms: number; urls: string[]; evidence_dir: string; record?: string
   }> {
     const state = this.sessions.get(id)
@@ -3142,7 +2515,7 @@ export class SessionManager {
     if (!state.dead && !state.closing) {
       state.closing = true
       try {
-        summary = await this.request(state, { type: BRIDGE_OP_ENGINE_TYPE.close })
+        summary = await this.request(state, wire === undefined ? { type: BRIDGE_OP_ENGINE_TYPE.close } : { ...wire })
       } catch {
         // close 失败不影响"会话必须结束"：走 kill 树兜底。
       }

@@ -270,8 +270,9 @@ export async function doActSetRange(
   if (problem !== null) {
     return {
       ok: false, code: "config_error", reason: problem,
+      field: "act.value",
+      details: { allowed_value_shapes: ["{ value: <finite number> }", "{ percent: <number 0..100> }"] },
       op: "set_range", target, executed: false,
-      allowed_value_shapes: ["{ value: <finite number> }", "{ percent: <number 0..100> }"],
       ...(wanted === value ? {} : { value_normalized: "json-string" }),
     };
   }

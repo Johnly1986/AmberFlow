@@ -12,18 +12,18 @@ import { takeHintMatchOthers } from "../engine/rules.ts";
 import { HINT_CLOSED_SET_TEXT } from "../engine/grammar-prompt.ts";
 import { countAnyFrame, rowStatsAnyFrame, type PageLike } from "../engine/extraction.ts";
 import { pageText } from "../engine/state-text.ts";
-import { clipText } from "../support/text.ts";
-import { SESSION_EVIDENCE_CAP_TABLE } from "../support/session-contract.ts";
+import { SESSION_TIMEOUTS, SESSION_WAIT_FOR_LIMITS } from "../support/session-contract.ts";
+import { projectAfter } from "../support/session-projection-after.ts";
 import { sleepMs } from "../support/sleep.ts";
 import type { ActionabilityDetail, ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
 import type { ClickSettleEvidence } from "../engine/executor-actionability.ts";
-import type { ObserveElement } from "../engine/observe.ts";
 import { parseHint, type HintShapeProblem } from "../engine/hint.ts";
 import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { HintMemoryLike } from "../model/hint-memory.ts";
 import type { Ctx } from "./ctx.ts";
 import { errMsg, intIn, nonEmpty, type SessionActOp, type SessionOptions } from "./session-runtime-contract.ts";
-import { parseActPost, runActPost, type ActPostExecutors } from "./session-act-post.ts";
+import { runActPost, type ActPostExecutors } from "./session-act-post.ts";
+import { shapeProtocolError } from "../support/session-protocol.ts";
 
 /**
  * 弱档旁路命中事实 → act 响应的歧义/撞词字段（只读回显，不改解析与执行）。
@@ -189,29 +189,14 @@ export async function failureScreenshot(outDir: string, log: (line: string) => v
  * `onAmbiguous` 同一纪律：不静默取缺省。调用方必须在**动作执行前**调用它——回执阶段才
  * 发现参数错会变成"先点再报错"。
  */
-export function actPostProblem(req: Record<string, unknown>): Record<string, unknown> | null {
-  const parsed = parseActPost(req["post"]);
-  return parsed.ok ? null : parsed.problem;
-}
-
-/** `after` 块的 cap 与形状（唯一出处 = `SESSION_EVIDENCE_CAP_TABLE.after`）。 */
-const AFTER_CAPS = SESSION_EVIDENCE_CAP_TABLE.after;
-/** region_text 取文上限：证据不能把一行回执拖挂（与会话标题读取同口径）。 */
-const REGION_TEXT_READ_MS = 2_000;
-
-/** `settled` 只回执行器已算出的三键事实；没有该事实 = 缺键（不补默认值）。 */
-function settledFact(settled: ClickSettleEvidence | undefined): Record<string, unknown> | undefined {
-  return settled === undefined
-    ? undefined
-    : { settled: settled.settled === true, waited_ms: settled.waited_ms, mutations: settled.mutations };
-}
-
 /**
  * 主 frame 正文（`region_text`）：复用决策面的 `pageText` 取文。
  *
  * `head=295 + "\n...\n"(5) + tail=150` = 450，恰是 cap；长页保留头尾两端而不是只切头。
  * 读不到/超时 = 缺键：这是 additive 证据，绝不改动作事实。
  */
+const REGION_TEXT_READ_MS = 2_000;
+
 async function regionTextOf(page: (() => Promise<PageLike>) | undefined): Promise<string | undefined> {
   if (page === undefined) return undefined;
   try {
@@ -219,7 +204,7 @@ async function regionTextOf(page: (() => Promise<PageLike>) | undefined): Promis
       pageText(await page(), 295, 150),
       new Promise<string>((resolve) => setTimeout(() => resolve(""), REGION_TEXT_READ_MS)),
     ])).trim();
-    return text === "" ? undefined : clipText(text, AFTER_CAPS.regionTextMaxChars);
+    return text === "" ? undefined : text;
   } catch {
     return undefined;
   }
@@ -243,29 +228,6 @@ export async function sessionTitleOf(page: () => Promise<AnyPage>): Promise<stri
   }
 }
 
-/**
- * 本次回读的元素投影 → `admitted`（≤5 条 `{label, hint}`）。
- *
- * `hint` 取该行**已自证唯一命中**的 hint 候选（`suggestHints` 的同一份），不在候选里的行
- * 不入选——宁可少给一条，也不给一个照抄会落空的地址。`ref` 永不作动作地址，故不出现。
- */
-function admittedFacts(elements: readonly ObserveElement[]): Array<{ label: string; hint: string }> | undefined {
-  const rows: Array<{ label: string; hint: string }> = [];
-  for (const e of elements) {
-    if (rows.length >= AFTER_CAPS.admittedMaxItems) break;
-    if (e.admitted !== true) continue;
-    const hint = (e.hint_candidates ?? []).find((h) => typeof h === "string" && h.trim() !== "");
-    if (hint === undefined) continue;
-    const label = String(e.label ?? e.text ?? "").trim();
-    if (label === "") continue;
-    rows.push({
-      label: clipText(label, AFTER_CAPS.admittedLabelMaxChars),
-      hint: clipText(hint, AFTER_CAPS.admittedHintMaxChars),
-    });
-  }
-  return rows.length === 0 ? undefined : rows;
-}
-
 /** `observeAfter` 的引擎侧可选事实（缺省 = 只回既有四键，形状逐字节不变）。 */
 export interface AfterEvidenceOptions {
   /** 执行器已算出的点击后稳定门（仅 click/check 有）；没有 = `settled` 缺键。 */
@@ -286,43 +248,48 @@ export async function observeAfter(
   if (observeOff && !postObject) return {};
   // post 缺省/false：旧键集与旧值逐字节不变（title 的 cap 也只在 post:true 生效）。
   const post = postRaw === true;
-  let after: Record<string, unknown> | undefined;
+  const rawAfter: Record<string, unknown> = {};
   if (!observeOff) {
     try {
       const result = await ctx.observe({ max: 40 });
-      const title = post && result.title !== undefined
-        ? clipText(result.title, AFTER_CAPS.titleMaxChars)
-        : result.title;
-      const settled = post ? settledFact(opts.clickSettled) : undefined;
-      const regionText = post ? await regionTextOf(opts.page) : undefined;
-      const admitted = post && Array.isArray(result.elements) ? admittedFacts(result.elements) : undefined;
-      after = {
-        url: result.url,
-        counts: result.counts,
-        truncated: result.truncated,
-        ...(title === undefined ? {} : { title }),
-        ...(settled === undefined ? {} : { settled }),
-        ...(regionText === undefined ? {} : { region_text: regionText }),
-        ...(admitted === undefined ? {} : { admitted }),
-      };
+      rawAfter["url"] = result.url;
+      rawAfter["counts"] = result.counts;
+      rawAfter["truncated"] = result.truncated;
+      if (result.title !== undefined) rawAfter["title"] = result.title;
+      if (post && opts.clickSettled !== undefined) rawAfter["settled"] = opts.clickSettled;
+      if (post) {
+        const regionText = await regionTextOf(opts.page);
+        if (regionText !== undefined) rawAfter["region_text"] = regionText;
+        if (Array.isArray(result.elements)) rawAfter["elements"] = result.elements;
+      }
     } catch {
-      after = undefined; // 回读失败不影响动作事实（动作已经发生）
+      // 回读失败不影响动作事实（动作已经发生）
     }
   }
   // post 对象：动作成功后的后置 read/extract（失败只落进子块 ok:false，不改动作/不抛）。
   if (postObject) {
-    const extra = await runActPost(postRaw, opts.post);
-    if (Object.keys(extra).length > 0) after = { ...(after ?? {}), ...extra };
+    // post 已由共享规格（actPostRule）在动作前校验；这里只执行已校验数据，不重解析。
+    const extra = await runActPost(postRaw as Record<string, unknown>, opts.post);
+    Object.assign(rawAfter, extra);
   }
-  return after === undefined ? {} : { after };
+  if (Object.keys(rawAfter).length === 0) return {};
+  const projected = projectAfter(rawAfter, "engine", { post });
+  return projected === undefined || Object.keys(projected).length === 0 ? {} : { after: projected };
 }
 
 export function signalSpec(req: Record<string, unknown>): { ok: true; spec: Record<string, unknown> } | { ok: false; resp: Record<string, unknown> } {
   const spec = req["signal"];
   const problems = validateSignalSpec(spec, "signal");
   if (problems.length > 0) {
-    // C3：reason 与 CLI/加载期**同一份**合法形态提示（json 版示例串）；problems 数组原样。
-    return { ok: false, resp: { ok: false, code: "config_error", reason: signalProblemText(problems, "json"), problems } };
+    // C3：reason 与 CLI/加载期**同一份**合法形态提示（json 版示例串）；problems 落 details。
+    const field = req["type"] === "waitFor" ? "waitFor.signal" : "signal.signal";
+    return {
+      ok: false,
+      resp: {
+        ok: false,
+        ...shapeProtocolError({ code: "config_error", reason: signalProblemText(problems, "json"), field, details: { problems } }),
+      },
+    };
   }
   return { ok: true, spec: spec as Record<string, unknown> };
 }
@@ -454,8 +421,11 @@ async function waitForTimeoutDiagnostics(
 export async function doWaitFor(ctx: Ctx, log: (line: string) => void, req: Record<string, unknown>): Promise<Record<string, unknown>> {
   const parsed = signalSpec(req);
   if (!parsed.ok) return parsed.resp;
-  const timeoutMs = intIn(req["timeoutMs"], 0, 600_000) ?? 15_000;
-  const pollMs = intIn(req["pollMs"], 1, 60_000) ?? 200;
+  // 上界直接读共享 `SESSION_TIMEOUTS.waitMaxMs`（540s）：低于 600s 引擎静默看门狗，长等不会误判死。
+  const timeoutMs = intIn(req["timeoutMs"], SESSION_TIMEOUTS.waitMinMs, SESSION_TIMEOUTS.waitMaxMs)
+    ?? SESSION_TIMEOUTS.waitDefaultMs;
+  const pollMs = intIn(req["pollMs"], SESSION_WAIT_FOR_LIMITS.enginePollMsMin, SESSION_WAIT_FOR_LIMITS.enginePollMsMax)
+    ?? SESSION_WAIT_FOR_LIMITS.enginePollMsDefault;
   const started = Date.now();
   const held = await ctx.waitFor(parsed.spec as never, { timeoutMs, pollMs });
   log(`waitFor held=${held} (${Date.now() - started}ms)`);

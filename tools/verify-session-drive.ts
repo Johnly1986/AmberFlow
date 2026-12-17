@@ -287,10 +287,57 @@ async function scenarioAttachDrive(env: NodeJS.ProcessEnv, origin: string): Prom
     assert.equal(badCmd["ok"], false);
     assert.equal(badCmd["code"], "config_error");
     assert.equal(badCmd["session_id"], RUN_ID);
+    // 07 语义统一：answer 仅随 cmd=answer 出现（新增 fail-closed，引擎面同拒）；长度界与 value 类型同表层。
+    const commandRejects: Array<[Record<string, unknown>, string, string, string]> = [
+      [{ cmd: "resume", answer: "approve" }, "driveCommand.answer", 'driveCommand.answer is only accepted with cmd "answer"', "answer only with cmd=answer"],
+      [{ cmd: "finish", note: "x".repeat(301) }, "driveCommand.note", "driveCommand.note must be at most 300 characters (got 301)", "note >300"],
+      [{ cmd: "answer", consult_id: "x".repeat(201), answer: "approve" }, "driveCommand.consult_id", "driveCommand.answer.consult_id must be ≤200 chars", "consult_id >200"],
+      [{ cmd: "answer", consult_id: "c", answer: "approve", reason: "x".repeat(301) }, "driveCommand.reason", "driveCommand.answer.reason must be a non-empty string ≤300 chars when present", "answer.reason >300"],
+      [{ cmd: "resume", value: 1 }, "driveCommand.value", "driveCommand.value must be a string or a JSON object of slot name → scalar", "value must be string/object"],
+    ];
+    for (const [args, field, reason, label] of commandRejects) {
+      const rejected = await request("driveCommand", args);
+      assert.equal(rejected["ok"], false, `driveCommand/${label} must be rejected`);
+      assert.equal(rejected["code"], "config_error", `driveCommand/${label} must be config_error`);
+      assert.equal(rejected["field"], field, `driveCommand/${label} field`);
+      assert.equal(rejected["reason"], reason, `driveCommand/${label} reason`);
+      assert.equal(rejected["session_id"], RUN_ID, `driveCommand/${label} keeps the join key`);
+    }
+    // 08 未知键 1c 首轮：drive 族 reject，allowed 列引擎面可用名（type/id + 字段；不是桥的 op/session_id）。
+    const unknownRejects: Array<[string, Record<string, unknown>, string]> = [
+      ["drive", { goal: "x", bogus_key: 1 }, "drive.bogus_key"],
+      ["driveCommand", { cmd: "resume", bogus_key: 1 }, "driveCommand.bogus_key"],
+      ["driveStatus", { bogus_key: 1 }, "driveStatus.bogus_key"],
+      ["driveClose", { bogus_key: 1 }, "driveClose.bogus_key"],
+    ];
+    for (const [type, args, field] of unknownRejects) {
+      const rejected = await request(type, args);
+      assert.equal(rejected["ok"], false, `${type}/unknown key must be rejected`);
+      assert.equal(rejected["code"], "config_error", `${type}/unknown key must be config_error`);
+      assert.equal(rejected["field"], field, `${type}/unknown key field`);
+      const allowed = rejected["allowed"] as unknown;
+      assert.ok(Array.isArray(allowed) && allowed.includes("type") && allowed.includes("id")
+        && !allowed.includes("op") && !allowed.includes("session_id"),
+      `${type}/unknown key allowed must list engine-face names: ${JSON.stringify(allowed)}`);
+      assert.ok(String(rejected["reason"]).includes("has unknown key"), `${type}/unknown key reason`);
+      // M7：drive/driveCommand 沿用旧 driver 校验错误的 session_id join key；driveStatus/driveClose
+      // 旧 runtime 无字段校验、无旧 session_id 错误形状，新协议错误按引擎通用形状（不带 session_id）。
+      if (type === "drive" || type === "driveCommand") {
+        assert.equal(rejected["session_id"], RUN_ID, `${type}/unknown key keeps the session_id join key`);
+      } else {
+        assert.ok(!("session_id" in rejected), `${type}/unknown key keeps the generic engine error shape (no session_id)`);
+      }
+      if (type === "driveCommand") {
+        assert.ok((allowed as unknown[]).includes("skip"), "driveCommand allowed must include engine skip field");
+      }
+    }
+    // 组合错误优先级：已知字段（goal）错误先于未知键。
+    const goalBeforeUnknown = await request("drive", { goal: "", bogus_key: 1 });
+    assert.equal(goalBeforeUnknown["field"], "drive.goal", "known-field error takes precedence over unknown key");
     const unknownType = await request("frobnicate");
     assert.equal(unknownType["ok"], false);
     assert.equal(unknownType["code"], "config_error");
-    const allowedTypes = unknownType["allowed_types"] as string[];
+    const allowedTypes = unknownType["allowed"] as string[];
     assert.ok(Array.isArray(allowedTypes)
       && ["drive", "driveCommand", "driveStatus", "driveClose"].every((t) => allowedTypes.includes(t)),
       "the drive ops join the closed request-type set");
@@ -1278,9 +1325,23 @@ async function scenarioValidationBeforeBrowser(env: NodeJS.ProcessEnv): Promise<
     const rejected = await request("drive", { max_steps: 5 });
     assert.equal(rejected["ok"], false);
     assert.equal(rejected["code"], "config_error");
+    // M2：状态机错误（首段无 goal）保持旧 {ok:false,session_id,code,reason} 字节，不凭空造 field/details/allowed；
+    // 协议字段错误（如 max_steps=0）才走 engineErrorShape 带 field。
+    assert.equal(rejected["reason"], "drive needs a non-empty goal string");
+    assert.equal(rejected["session_id"], "verify-session-drive-bare");
+    assert.ok(!("field" in rejected) && !("details" in rejected) && !("allowed" in rejected),
+      "state-machine error keeps old shape (no field/details/allowed)");
+    const badField = await request("drive", { goal: "x", max_steps: 0 });
+    assert.equal(badField["ok"], false);
+    assert.equal(badField["code"], "config_error");
+    assert.equal(badField["field"], "drive.max_steps", "protocol field error goes through engineErrorShape with field");
+    assert.equal(badField["session_id"], "verify-session-drive-bare");
     const noDriver = await request("driveCommand", { cmd: "resume", hint: "#go" });
     assert.equal(noDriver["ok"], false);
     assert.equal(noDriver["code"], "config_error", "driveCommand before drive is a structured config error");
+    assert.equal(noDriver["reason"], "driveCommand needs an active pilot driver; send drive first");
+    assert.ok(!("field" in noDriver) && !("details" in noDriver) && !("allowed" in noDriver),
+      "driveCommand state-machine error keeps old shape (no field/details/allowed)");
     assert.equal((rt as unknown as SessionInternals).holder.session, null,
       "an invalid drive must not launch the browser");
   } finally {

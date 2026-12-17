@@ -27,7 +27,7 @@ import {
 import { PilotRuntime } from "./pilot-runtime.ts";
 import { PILOT_CONSULT_STOP_CODES } from "./intervention-adapter.ts";
 import {
-  driveCommandLine, driveCommandProblem, driveStartProblem, errMsg, isObj, nonEmpty,
+  driveCommandLine, errMsg, isObj, nonEmpty,
 } from "./session-runtime-contract.ts";
 import { CaptureSink, mergeEvents, projectHandoff } from "./session-driver-projection.ts";
 // 投影 helper 的外部消费面（tools 的契约交叉校验/投影断言）留在本模块的导出名上。
@@ -201,7 +201,7 @@ export class SessionPilotDriver {
   /**
    * 本段是否**缺完成判据**（既无 `final_signal` 也无 `expect_arrival`）：只在交接投影的摘要尾句
    * 显式警告「无法裁决完成」，不改执行、不新增键/停因。空对象 `final_signal` = 未声明（与
-   * `finalSignalHeldImpl` 同一口径）；`expect_arrival` 的形状由 `driveStartProblem` 先拒过。
+   * `finalSignalHeldImpl` 同一口径）；`expect_arrival` 的形状已由共享规格的 drive 规则先拒过。
    */
   private get completionUnjudged(): boolean {
     const signal = this.segmentFinalSignal;
@@ -241,10 +241,8 @@ export class SessionPilotDriver {
    * （未决交接）；运行终态（browser_dead）或段数用满 = `drive_terminal`。
    */
   async start(req: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const invalid = driveStartProblem(req);
-    if (invalid !== null) {
-      return { ok: false, session_id: this.sessionId, code: "config_error", reason: invalid };
-    }
+    // 协议字段形状已由共享规格在进入 dispatch 前校验（失败走 engineErrorShape）；本方法只负责
+    // 驾驶状态机与首段 goal 语义（后者无 field，保持旧 {ok:false,session_id,code,reason} 字节）。
     if (this.closed) {
       return {
         ok: false, session_id: this.sessionId, code: "drive_closed",
@@ -459,10 +457,8 @@ export class SessionPilotDriver {
    * 立刻再驾驶一步并把该步结果合并进同一响应；stay/close 原样回执（单行失败不杀会话）。
    */
   async command(req: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const invalid = driveCommandProblem(req);
-    if (invalid !== null) {
-      return { ok: false, session_id: this.sessionId, code: "config_error", reason: invalid };
-    }
+    // 协议字段形状已由共享规格在进入 dispatch 前校验（失败走 engineErrorShape）；本方法只负责
+    // 指令分派与状态机。
     if (this.closed) {
       return { ok: false, session_id: this.sessionId, code: "drive_closed", reason: "the pilot driver is already closed" };
     }

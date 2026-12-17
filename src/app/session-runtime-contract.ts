@@ -5,8 +5,6 @@
  * 运行时类、入口（runSession）与证据 helper 共用同一份声明面；入口本体在
  * `session-runtime-entry.ts`，CLI 直接从那里 import（运行时不 re-export 入口，避免反向依赖）。
  */
-import { pilotIntentProblem } from "./pilot-intent.ts";
-import { rowFactsSpecProblem } from "./row-facts-spec.ts";
 import { sleepMs } from "../support/sleep.ts";
 import { SESSION_IDLE_TIMEOUT_MS } from "../support/tuning.ts";
 import type { ActMissDiagnostics, AnyPage } from "../engine/executor.ts";
@@ -14,9 +12,7 @@ import type { AmbiguityView } from "../engine/ambiguity.ts";
 import type { RangeValue } from "../engine/range.ts";
 import type { LaunchWindowMode } from "../browser/browser-env.ts";
 import type { HintMemoryLike } from "../model/hint-memory.ts";
-import { signalProblemText, validateSignalSpec } from "../engine/signals.ts";
-import { pilotCallerPolicyProblem } from "./pilot-policy.ts";
-import { expectArrivalProblem } from "./pilot-contract.ts";
+import { readEngineCall } from "./session-protocol-engine.ts";
 
 /** `act` 的 MVP 能力面（执行器里 drag/upload/clickAt 也有，但 authoring MVP 不暴露）。 */
 export const SESSION_ACT_OPS = ["click", "check", "fill", "select", "hover", "scroll", "set_range"] as const;
@@ -492,130 +488,28 @@ export const SESSION_DRIVE_EXTEND_STEPS = { min: 1, max: 200 } as const;
 export const SESSION_DRIVE_MAX_STEPS = { min: 1, max: 200 } as const;
 /**
  * `driveCommand.note` 上界（桥描述口径 "short note"）：有界是为了调用方别把 pilot 轨迹写爆；
- * 非空/上界都在形状校验里拒绝，pilot 侧不再二次截断（唯一出处 = `driveCommandProblem`）。
+ * 非空/上界都在共享规格的 driveCommand.note 规则里拒绝，pilot 侧不再二次截断。
  */
 export const SESSION_DRIVE_NOTE_MAX_CHARS = 300;
 
 /**
- * `drive` 请求的形状校验（返回 null = 合法；否则为给人读的 config_error 文案）。
+ * `drive` 请求的形状校验薄包装（返回 null = 合法；否则为规格给出的 config_error reason）。
  *
- * 只校验**协议形状**：值不猜、不补缺省；合法性口径与 pilot 面一致——`final_signal` 走
- * 同一个 `validateSignalSpec`（signal/waitFor 的加载期校验器），不合法即 config_error。
+ * 唯一实现源 = 共享协议规格（`readEngineCall` 的 drive 规则与委托校验器）；会话路径已在
+ * `SessionRuntime.handleLine` 由规格早拒，这里只保留给非会话调用方（verify-pilot / prompt-hit）。
  */
 export function driveStartProblem(req: Record<string, unknown>): string | null {
-  // goal 可缺省：首段由 start() 拒绝（必须给目标），段终态上无 goal = drive_terminal /
-  // handoff_open 的判据，活跃段上无 goal = 复用继续。给了就必须是非空字符串。
-  if (req["goal"] !== undefined && req["goal"] !== null && !nonEmpty(req["goal"])) {
-    return "drive.goal must be a non-empty string when present";
-  }
-  // L1 候选事实声明：形状在开浏览器前校验（词汇闭集 + 正则可编译 + 有界），校验不过 = config_error。
-  if (req["row_facts"] !== undefined) {
-    const problem = rowFactsSpecProblem(req["row_facts"]);
-    if (problem !== null) return problem;
-  }
-  const maxSteps = req["max_steps"];
-  if (maxSteps !== undefined) {
-    const { min, max } = SESSION_DRIVE_MAX_STEPS;
-    if (typeof maxSteps !== "number" || !Number.isInteger(maxSteps) || maxSteps < min || maxSteps > max) {
-      return `drive.max_steps must be an integer in [${min}, ${max}] (got ${JSON.stringify(maxSteps)})`;
-    }
-  }
-  const driver = req["driver"];
-  if (driver !== undefined && !(SESSION_DRIVE_DRIVERS as readonly unknown[]).includes(driver)) {
-    return `drive.driver must be one of ${SESSION_DRIVE_DRIVERS.join(" | ")} (got ${JSON.stringify(driver)})`;
-  }
-  const floor = req["conf_floor"];
-  if (floor !== undefined && (typeof floor !== "number" || !Number.isFinite(floor) || floor < 0 || floor > 1)) {
-    return `drive.conf_floor must be a number in [0, 1] (got ${JSON.stringify(floor)})`;
-  }
-  const expectUrl = req["expect_url"];
-  if (expectUrl !== undefined && !nonEmpty(expectUrl)) {
-    return "drive.expect_url must be a non-empty string when present";
-  }
-  const arrivalProblem = expectArrivalProblem(req["expect_arrival"]);
-  if (arrivalProblem !== null) return `drive.${arrivalProblem}`;
-  const signal = req["final_signal"];
-  if (signal !== undefined && signal !== null) {
-    if (!isObj(signal)) return "drive.final_signal must be a JSON object when present";
-    const problems = validateSignalSpec(signal, "drive.final_signal");
-    if (problems.length > 0) return signalProblemText(problems, "json");
-  }
-  if (req["intent"] !== undefined) {
-    const intentProblem = pilotIntentProblem(req["intent"]);
-    if (intentProblem !== null) return `drive.intent: ${intentProblem}`;
-  }
-  const policy = pilotCallerPolicyProblem(req["policy"]);
-  if (policy !== null) return policy;
-  const slots = req["slots"];
-  if (slots !== undefined && slots !== null) {
-    if (!isObj(slots)) return "drive.slots must be a JSON object of slot name → string value";
-    for (const [k, v] of Object.entries(slots)) {
-      if (typeof v !== "string") return `drive.slots.${k} must be a string value`;
-    }
-  }
-  return null;
+  // 薄包装：协议形状的唯一实现源是共享规格（readEngineCall）；非会话调用方（verify-pilot /
+  // prompt-hit）仍可复用本函数，但不再维护第二套字段规则。会话路径已由 handleLine 早拒。
+  const read = readEngineCall({ ...req, type: "drive" });
+  return read.ok ? null : read.error.reason;
 }
 
-/** `driveCommand` 请求的形状校验（cmd 闭集 + 各指令参数的类型；语义仍归 pilot 兜底分派）。 */
+/** `driveCommand` 请求的形状校验薄包装（唯一实现源 = 共享规格；语义仍归 pilot 兜底分派）。 */
 export function driveCommandProblem(req: Record<string, unknown>): string | null {
-  const cmd = req["cmd"];
-  if (typeof cmd !== "string" || !(SESSION_DRIVE_COMMANDS as readonly string[]).includes(cmd)) {
-    return `driveCommand.cmd must be one of ${SESSION_DRIVE_COMMANDS.join(" | ")} (got ${JSON.stringify(cmd)})`;
-  }
-  if (req["hint"] !== undefined && !nonEmpty(req["hint"])) {
-    return "driveCommand.hint must be a non-empty string when present";
-  }
-  if (cmd === "answer") {
-    if (!nonEmpty(req["consult_id"])) return "driveCommand.answer needs a non-empty consult_id";
-    if (String(req["consult_id"]).length > 200) return "driveCommand.answer.consult_id must be ≤200 chars";
-    if (req["answer"] !== "approve" && req["answer"] !== "reject") {
-      return "driveCommand.answer must be approve|reject";
-    }
-    if (req["reason"] !== undefined && (!nonEmpty(req["reason"]) || String(req["reason"]).length > 300)) {
-      return "driveCommand.answer.reason must be a non-empty string ≤300 chars when present";
-    }
-  }
-  // resume 字符串值的显式值袋键（对象键/字符串+target 两条文档化路径必须真可达；桥与
-  // session-driver 都透传它，这里只做形状校验，语义归 pilot 兜底分派）。
-  if (req["target"] !== undefined && !nonEmpty(req["target"])) {
-    return "driveCommand.target must be a non-empty string when present";
-  }
-  if (req["url"] !== undefined && !nonEmpty(req["url"])) {
-    return "driveCommand.url must be a non-empty string when present";
-  }
-  if (req["goal"] !== undefined && !nonEmpty(req["goal"])) {
-    return "driveCommand.goal must be a non-empty string when present";
-  }
-  const value = req["value"];
-  if (value !== undefined && !(typeof value === "string" || isObj(value))) {
-    return "driveCommand.value must be a string or a JSON object of slot name → scalar";
-  }
-  // `note` 是调用方备注（桥 schema/描述承诺「recorded」）：放行前必须在入口验有界非空，
-  // 否则超长备注会原样写进 pilot 轨迹；它只进 pilot 自身 trace/record，不进响应。
-  const note = req["note"];
-  if (note !== undefined) {
-    if (!nonEmpty(note)) return "driveCommand.note must be a non-empty string when present";
-    if (note.length > SESSION_DRIVE_NOTE_MAX_CHARS) {
-      return `driveCommand.note must be at most ${SESSION_DRIVE_NOTE_MAX_CHARS} characters (got ${note.length})`;
-    }
-  }
-  // `finish` 的 Agent 现场声明：与 `drive.final_signal` 同一校验器；不合法即 config_error，
-  // 不把坏形状带进 pilot 的 `checkSignal`。
-  const signal = req["signal"];
-  if (signal !== undefined && signal !== null) {
-    if (!isObj(signal)) return "driveCommand.signal must be a JSON object when present";
-    const problems = validateSignalSpec(signal, "driveCommand.signal");
-    if (problems.length > 0) return signalProblemText(problems, "json");
-  }
-  // `continue.extend_steps` 是显式预算授予：越界/非整数一律拒绝（不静默 clamp）。
-  const extend = req["extend_steps"];
-  if (extend !== undefined) {
-    if (typeof extend !== "number" || !Number.isInteger(extend)
-      || extend < SESSION_DRIVE_EXTEND_STEPS.min || extend > SESSION_DRIVE_EXTEND_STEPS.max) {
-      return `driveCommand.extend_steps must be an integer ${SESSION_DRIVE_EXTEND_STEPS.min}..${SESSION_DRIVE_EXTEND_STEPS.max} (got ${JSON.stringify(extend)})`;
-    }
-  }
-  return null;
+  // 薄包装：同上；cmd/各参数形状与 answer 作用域都由规格给出。
+  const read = readEngineCall({ ...req, type: "driveCommand" });
+  return read.ok ? null : read.error.reason;
 }
 
 /**
@@ -637,8 +531,7 @@ export function driveCommandLine(req: Record<string, unknown>): string {
     ...(nonEmpty(req["note"]) ? { note: String(req["note"]) } : {}),
     ...(isObj(req["signal"]) ? { signal: req["signal"] } : {}),
     ...(nonEmpty(req["consult_id"]) ? { consult_id: String(req["consult_id"]) } : {}),
-    ...(req["answer"] === "approve" || req["answer"] === "reject" ? { answer: req["answer"] } : {}),
+    ...(String(req["cmd"]) === "answer" && (req["answer"] === "approve" || req["answer"] === "reject") ? { answer: req["answer"] } : {}),
     ...(nonEmpty(req["reason"]) ? { reason: String(req["reason"]) } : {}),
   });
 }
-

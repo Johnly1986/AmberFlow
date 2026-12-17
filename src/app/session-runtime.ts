@@ -55,9 +55,12 @@ import { extractElements } from "./candidate-scan.ts";
 import { takeHintMatchOthers } from "../engine/rules.ts";
 import { DEFAULT_SETTLE } from "../engine/settle.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope, type HostsEnvelopeNormalization } from "../engine/host-envelope.ts";
-import { actAmbiguity, actPostProblem, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions, sessionTitleOf, settleDisabled } from "./session-runtime-evidence.ts";
+import { actAmbiguity, ActRepairMemory, ambiguityMode, ambiguityRecord, displayHow, doRead, doSignal, doWaitFor, extractSettleEvidence, hintsForRecord, missDiagnosticsResponse, navProbeFacts, observeAfter, RecentResolutions, sessionTitleOf, settleDisabled } from "./session-runtime-evidence.ts";
 import { extractFieldsReason, normalizeExtractFields } from "./session-extract-fields.ts";
-import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, errStackHead, SESSION_REQUEST_TYPES, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
+import { assertPageAlive, browserStartupProblem, FLAP_HEAL_SETTLE_MS, landedNavigationFacts, FLAP_QUIET_EXIT_MS, FLAP_WINDOW_MS, SESSION_ACT_OPS, SESSION_DEFAULT_MAX_REQUEST_BYTES, encodedFormUrl, errMsg, errStackHead, intIn, isDeadPageError, isObj, judgeFlapNavs, nonEmpty, sessionTargetResolution, type FlapHealResult, type FlapJudgement, type NavEvent, type SessionActOp, type SessionExit, type SessionOptions, type SessionSink } from "./session-runtime-contract.ts";
+import { engineActErrorFallthrough, engineErrorFields, engineErrorShape, mergeEngineActFallthrough, readEngineCall } from "./session-protocol-engine.ts";
+import type { ProtocolError } from "../support/session-protocol.ts";
+import { SESSION_ACT_LIMITS, SESSION_EXTRACT_LIMITS, SESSION_OPEN_LIMITS } from "../support/session-contract.ts";
 export * from "./session-runtime-contract.ts";
 export class SessionRuntime {
   readonly runId: string;
@@ -322,17 +325,20 @@ export class SessionRuntime {
     }
     const id = parsed["id"] === undefined ? null : parsed["id"];
     const type = typeof parsed["type"] === "string" ? parsed["type"] : "";
-    if (!(SESSION_REQUEST_TYPES as readonly string[]).includes(type)) {
-      this.respond({
-        id, type: type || "error", ok: false, code: "config_error",
-        reason: `unknown request type ${JSON.stringify(parsed["type"])}`,
-        allowed_types: [...SESSION_REQUEST_TYPES],
-      });
-      return false;
-    }
     let resp: Record<string, unknown>;
+    let fallthrough: ProtocolError | undefined;
     try {
-      resp = await this.dispatch({ ...parsed, type });
+      const read = readEngineCall(parsed);
+      if (!read.ok && !(type === "act" && engineActErrorFallthrough(read.error))) {
+        // 旧顺序：已知 type 先走死页守卫，再进入 handler 字段校验；未知 type 仍在守卫之前。
+        if (read.error.field !== "type") assertPageAlive(this.holder.session, type);
+        // M7：drive/driveCommand 旧校验错误带 session_id；driveStatus/driveClose 旧无字段校验 → 通用形（无 session_id）。
+        this.respond({ id, type: type || "error", ok: false, ...engineErrorShape(read.error, type === "drive" || type === "driveCommand" ? this.runId : undefined) });
+        return false;
+      }
+      if (!read.ok) fallthrough = read.error;
+      const call = read.ok ? read.value : null;
+      resp = await this.dispatch(call !== null && call.kind !== "raw" ? { ...parsed, ...call.fields, type } : parsed, fallthrough);
     } catch (e) {
       const msg = errMsg(e);
       if (e instanceof StopError) {
@@ -350,18 +356,19 @@ export class SessionRuntime {
         };
       }
     }
+    if (fallthrough !== undefined && resp["ok"] === false) resp = mergeEngineActFallthrough(resp, fallthrough);
     this.respond({ id, type, ...resp });
     return type === "close" && resp["ok"] === true;
   }
 
-  private async dispatch(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async dispatch(req: Record<string, unknown>, actSpecError?: ProtocolError): Promise<Record<string, unknown>> {
     assertPageAlive(this.holder.session, req["type"]);
     switch (req["type"]) {
       case "open": return this.doOpen(req);
       case "goto": return this.doGoto(req);
       case "observe": return this.doObserve(req);
       case "explore": return this.exploreOp(req);
-      case "act": return actPostProblem(req) ?? this.doAct(req);
+      case "act": return this.doAct(req, actSpecError);
       case "read": return doRead(this.ctx(), req);
       case "extract": return this.doExtract(req);
       case "waitFor": return doWaitFor(this.ctx(), (l) => this.log(l), req);
@@ -403,7 +410,7 @@ export class SessionRuntime {
     if (!nonEmpty(url)) {
       return { ok: false, code: "config_error", reason: `${op} needs a non-empty url string` };
     }
-    const timeoutMs = intIn(req["timeoutMs"], 1, 120_000);
+    const timeoutMs = intIn(req["timeoutMs"], SESSION_OPEN_LIMITS.timeoutMsMin, SESSION_OPEN_LIMITS.timeoutMsMax);
     const ctx = this.ctx();
     const page = await this.page();
     // task-38：主 frame 导航监听。挂在 ctx.open **之前**——flap 若在 goto 返回与挂监听
@@ -557,25 +564,17 @@ export class SessionRuntime {
     return out;
   }
 
-  private async doAct(req: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async doAct(req: Record<string, unknown>, specError?: ProtocolError): Promise<Record<string, unknown>> {
     const op = req["op"];
     if (typeof op !== "string" || !(SESSION_ACT_OPS as readonly string[]).includes(op)) {
-      return {
-        ok: false, code: "config_error",
-        reason: `act.op must be one of ${SESSION_ACT_OPS.join(" | ")} (got ${JSON.stringify(op)})`,
-        allowed_ops: [...SESSION_ACT_OPS],
-      };
+      return { ok: false, ...engineErrorFields({ code: "config_error", reason: `act.op must be one of ${SESSION_ACT_OPS.join(" | ")} (got ${JSON.stringify(op)})`, field: "act.op", allowed: [...SESSION_ACT_OPS] }) };
     }
     const actOp = op as SessionActOp;
     // A2：本行歧义策略 = 请求字段 onAmbiguous（桥逐调用透传）> 会话旗标/缺省 fail。
     // 非法值 = 结构化 config_error（与其它请求字段同一形状校验纪律，不静默取缺省）。
     const ambiguousMode = ambiguityMode(req, this.opts.onAmbiguous);
     if (ambiguousMode === null) {
-      return {
-        ok: false, code: "config_error",
-        reason: `act.onAmbiguous must be one of fail | act (got ${JSON.stringify(req["onAmbiguous"])})`,
-        allowed_modes: ["fail", "act"],
-      };
+      return { ok: false, ...engineErrorFields({ code: "config_error", reason: `act.onAmbiguous must be one of fail | act (got ${JSON.stringify(req["onAmbiguous"])})`, field: "act.onAmbiguous", allowed: ["fail", "act"] }) };
     }
     // F72：rehydrateRescan 是显式 opt-in（缺省不出现 = 既有行为逐字节不变）；非法值 = 结构化
     // config_error（与 onAmbiguous 同一纪律，不静默取缺省）。
@@ -626,13 +625,15 @@ export class SessionRuntime {
           startedAt: started, log: (l) => this.log(l),
           recordAction: (e) => this.recordAction(e),
           mw: () => this.mw(), ctx: () => this.ctx(), post: postRun,
-        });
+        }, specError !== undefined);
     }
 
     if (!nonEmpty(targetRaw)) {
       return { ok: false, code: "config_error", reason: `act op '${actOp}' needs a non-empty target (hint string)` };
     }
     const target = String(targetRaw);
+    // 规格已拒且属 1a 回退字段：旧校验也拒绝时上面已返回旧错误；若旧校验放行则 fail-closed（不执行动作）。
+    if (specError !== undefined) return { ok: false };
 
     // ---- set_range：滑杆设值原语（与 ctx.setRange 同一条 mw.setRange / range.ts 三策略；
     //      越界 = value_out_of_range 零动作，绝不假装成功）。执行体在 session-act-range.ts
@@ -651,7 +652,7 @@ export class SessionRuntime {
     let bind: { value: unknown; byValue?: boolean } | null = null;
     if (actOp === "fill" || actOp === "select") {
       if (req["value"] === undefined) {
-        return { ok: false, code: "needs_value", reason: `act op '${actOp}' needs a value`, op: actOp, target, executed: false };
+        return { ok: false, ...engineErrorFields({ code: "needs_value", reason: `act op '${actOp}' needs a value`, field: "act.value", details: { needs_value: { op: actOp, target, executed: false } } }) };
       }
       bind = { value: req["value"] };
     }
@@ -712,8 +713,8 @@ export class SessionRuntime {
     // S3：opt-in 的同标签页导航事实探测（缺省不出现 = 零额外等待、键集不变）。
     // 只报事实不判完成——`same_tab_navigation` 不是 done 信号，与 waitFor/signal 不冒充。
     // 成功路径专属：失败现场证据已有自己的归因面，不做这次探测。
-    if (req["navProbeMs"] !== undefined && (typeof req["navProbeMs"] !== "number" || !Number.isInteger(req["navProbeMs"]) || req["navProbeMs"] < 100 || req["navProbeMs"] > 3000)) {
-      return { ok: false, code: "config_error", reason: `act.navProbeMs must be an integer in [100, 3000] (got ${JSON.stringify(req["navProbeMs"])})` };
+    if (req["navProbeMs"] !== undefined && (typeof req["navProbeMs"] !== "number" || !Number.isInteger(req["navProbeMs"]) || req["navProbeMs"] < SESSION_ACT_LIMITS.navProbeMsMin || req["navProbeMs"] > SESSION_ACT_LIMITS.navProbeMsMax)) {
+      return { ok: false, ...engineErrorFields({ code: "config_error", reason: `act.navProbeMs must be an integer in [${SESSION_ACT_LIMITS.navProbeMsMin}, ${SESSION_ACT_LIMITS.navProbeMsMax}] (got ${JSON.stringify(req["navProbeMs"])})`, field: "act.navProbeMs" }) };
     }
     const navProbeMs = typeof req["navProbeMs"] === "number" ? req["navProbeMs"] : undefined;
     let navFacts: Record<string, unknown> = {};
@@ -764,16 +765,17 @@ export class SessionRuntime {
     // 未知名字在入口就是 config_error，不再静默给空串（区分「页面没内容」与「字段名写错」）。
     const fieldsCheck = normalizeExtractFields(fields as Record<string, unknown>);
     if (!fieldsCheck.ok) {
-      return { ok: false, code: "config_error", reason: extractFieldsReason(fieldsCheck.problems), problems: fieldsCheck.problems };
+      return { ok: false, ...engineErrorFields({ code: "config_error", reason: extractFieldsReason(fieldsCheck.problems), field: "extract.fields", details: { problems: fieldsCheck.problems } }) };
     }
     const cellFields = fieldsCheck.fields;
-    const maxItems = intIn(req["maxItems"], 1, 500);
-    const cap = maxItems ?? 500;
+    const maxItems = intIn(req["maxItems"], 1, SESSION_EXTRACT_LIMITS.engineMax);
+    const cap = maxItems ?? SESSION_EXTRACT_LIMITS.engineDefaultMax;
     // C1：offset = 续页起点（0-based 整数 0..10000）。非整数/越界 = config_error，
     // 绝不 clamp——悄悄改分页起点会让「续页不重不漏」变成假话。
     const rawOffset = req["offset"];
     if (rawOffset !== undefined
-      && (typeof rawOffset !== "number" || !Number.isInteger(rawOffset) || rawOffset < 0 || rawOffset > 10_000)) {
+      && (typeof rawOffset !== "number" || !Number.isInteger(rawOffset) || rawOffset < 0
+        || rawOffset > SESSION_EXTRACT_LIMITS.offsetMax)) {
       return {
         ok: false, code: "config_error",
         reason: `extract.offset must be an integer in [0, 10000] (got ${JSON.stringify(rawOffset)})`,

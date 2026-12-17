@@ -17,12 +17,16 @@ _Avoid_: 协议表、契约表、闭集表（指 `session-contract.ts` 的纯数
 _Avoid_: 子校验器、hook、插件
 
 **引擎面（engine face）**:
-**会话协议**在 `amber session` JSONL 请求线的 adapter 面，也是共享语义的准绳：两面同一字段的缺省、边界与错误码有分歧时，以引擎行为为准。
+**会话协议**在 `amber session` JSONL 请求线的 adapter 面，也是共享语义的准绳：两面同一字段的缺省、边界与错误码有分歧时，以引擎行为为准；**显式面绑定**除外。
 _Avoid_: 引擎侧、后端、服务端
 
 **桥面（bridge face）**:
 **会话协议**在 `amberflow_session` 工具面的 adapter 面。
 _Avoid_: 桥侧、前端、客户端
+
+**显式面绑定（explicit face binding）**:
+**协议规格**中为某一面显式声明、与另一面不同的取值或规则（如 `observe.max` 的桥面缺省 60、桥工具参数集的 `format`/`save`/`record`），必须逐项登记理由与实测依据；未登记的两面差异仍算漂移。
+_Avoid_: 面 profile、差异、例外
 
 **会话启动选项（session start options）**:
 建立会话时传入的参数（`open` 的 headful / window / hosts / target_resolution / idle_timeout_ms 与 `amber session` 的对应旗标）；与请求 op 同属**会话协议**，桥的 `open` 与 CLI 各自是它在两面的 adapter。
@@ -31,6 +35,14 @@ _Avoid_: 启动参数、open 参数
 **闭集（closed set）**:
 协议中取值被限定为固定有限集合的规则；集合外的值必须被结构化拒绝，不做静默降级。
 _Avoid_: 枚举、白名单（白名单指可列举但不穷尽的允许表，如 `extract.fields` 的 `@attr` 白名单）
+
+**未知键策略（unknown-key policy）**:
+每个 op 对未声明入参的显式策略：`reject`（动作前 `config_error`，`allowed` 列出错这一面的可用名）、`ignore`（静默忽略）与 `deferred`。**`deferred` 在当前解释器中与 `ignore` 运行时完全等价**，仅作首轮灰度审计元数据（登记暂缓扩围的 op），不是另一种运行时语义；首轮 `reject` 覆盖 `explore`、整个 drive 族（`drive`/`driveCommand`/`driveStatus`/`driveClose` 及桥对应 op）与 `act.post` 顶层/嵌套闭集。`act.post` 闭集由引擎在动作前拒绝、桥读层转发；`act` 顶层未知键仍 deferred。
+_Avoid_: 宽松模式、deferred 当成"以后再校验"
+
+**桥本地早拒（bridge local early reject）**:
+在发出引擎请求或执行动作之前，由桥读层按规格中为桥面显式登记的规则直接返回结构化错误（同一错误对象外壳，无引擎往返、不 spawn、不动作）。典型：`act` 的 `fill`/`select` 缺 `value` 回 `needs_value`、`set_range` 缺 `value` 回 `config_error` + `details.allowed_value_shapes`、`act.selector` 非 scroll、`target`/`on_ambiguous`、`tab` 空/缺 `match`；与"引擎拒绝/桥读层转发"的规则（如 `act.post` 顶层/嵌套闭集）按面区分。桥只在 `value === undefined` 时算缺值；`set_range` 值存在但形状非法与 `value:null` 仍转发引擎。
+_Avoid_: 本地校验、提前报错、engine-rejected
 
 **投影规格（projection spec）**:
 声明一个响应块如何从上游事实投影为下游结构的规格：字段的源键与目标键、类型、**三层投影**的界、条目上限、闭集、省略与截断语义与命名的特殊变换；**引擎面**与**桥面**共用同一个 projector。

@@ -115,7 +115,7 @@ export const BRIDGE_SESSION_TIMEOUTS = {
   reaperDefaultMs: 5000,
   reaperFloorMs: 50,
   waitMinMs: 0,
-  waitMaxMs: 120000,
+  waitMaxMs: 540000,
   waitDefaultMs: 15000,
 } as const;
 

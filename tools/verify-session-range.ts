@@ -322,6 +322,11 @@ function assertScript(run: SessionRun, steps: Step[]): string[] {
     check(problems, bad["ok"] === false, `#${id} 非法请求应 ok:false`);
     check(problems, bad["code"] === "config_error", `#${id} 非法请求应 code:"config_error"（拿到 ${JSON.stringify(bad["code"])}）`);
     check(problems, bad["executed"] === false, `#${id} 非法请求应 executed:false（形状校验先于动作）`);
+    check(problems, bad["field"] === "act.value", `#${id} 非法请求 field 应为 act.value（拿到 ${JSON.stringify(bad["field"])}）`);
+    const details = bad["details"] as Record<string, unknown> | undefined;
+    check(problems, Array.isArray(details?.["allowed_value_shapes"]),
+      `#${id} 值形状错误应在 details.allowed_value_shapes 给出可用形状（拿到 ${JSON.stringify(details)}）`);
+    check(problems, !("allowed_value_shapes" in bad), `#${id} 旧顶层 allowed_value_shapes 不再出现`);
   }
   const finalRead = expectResponse(run, steps, 12, problems);
   if (finalRead !== undefined) {

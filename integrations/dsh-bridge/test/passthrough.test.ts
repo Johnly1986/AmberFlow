@@ -439,6 +439,57 @@ test('snapshot screenshot：无 attachments 时 handleSessionTool 保留 screens
   }
 })
 
+test('snapshot 缺省截图：缺省发 screenshot:true 并带 screenshot_file，attachments 自动附图；screenshot:false 关闭', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'af-snapshot-default-shot-'))
+  try {
+    const png = path.join(dir, 'snapshot-1.png')
+    fs.writeFileSync(png, PNG_1X1)
+    await withHarness({
+      routes: [
+        {
+          type: 'snapshot', lineIncludes: '"screenshot":true',
+          respond: {
+            ok: true, url: 'http://fixture.local/page', title: 'Fixture',
+            snapshot_file: 'snapshot-1.json', pool_file: 'pool-1.json',
+            screenshot_file: png, counts: { pool: 4 },
+          },
+        },
+        {
+          type: 'snapshot', lineIncludes: '"screenshot":false',
+          respond: {
+            ok: true, url: 'http://fixture.local/page', title: 'Fixture',
+            snapshot_file: 'snapshot-2.json', pool_file: 'pool-2.json', counts: { pool: 4 },
+          },
+        },
+      ],
+    }, async (h) => {
+      const r = await h.call({ op: 'snapshot' })
+      assert.equal(r['screenshot_file'], png, 'default snapshot must request + return screenshot_file')
+      const saved: Array<Record<string, unknown>> = []
+      const store = {
+        async saveImage(input: { data: Uint8Array; mediaType: string; name?: string }) {
+          saved.push({ bytes: input.data.byteLength, mediaType: input.mediaType, name: input.name })
+          return {
+            attachmentId: 'sha256:default-shot', mediaType: 'image/png',
+            bytes: input.data.byteLength, width: 1, height: 1, name: input.name,
+          }
+        },
+      }
+      const out = await attachSessionScreenshot(r, { get: (name: string) => (name === 'attachments' ? store : undefined) })
+      assert.equal((out['screenshot_image'] as Record<string, unknown> | undefined)?.['attachmentId'], 'sha256:default-shot')
+      assert.equal(saved.length, 1, 'default screenshot is auto-attached when attachments is mounted')
+      const content = renderSessionContent(out)
+      assert.equal(content.length, 2, 'text hint + image block')
+      assert.ok((content[0] as { type: 'text'; text: string }).text.includes('(attached inline — no read_image needed)'))
+      const off = await h.call({ op: 'snapshot', screenshot: false })
+      assert.equal('screenshot_file' in off, false, 'explicit screenshot:false still disables the screenshot')
+      assert.equal((renderSessionContent(off)[0] as { type: 'text'; text: string }).text.includes('screenshot:'), false)
+    })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('open/goto：基础往返 + engineFailure 投影', async () => {
   await withHarness({
     routes: [

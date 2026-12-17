@@ -270,7 +270,12 @@ if (actual !== expected) {
 // 不支持，多列 = 桥承诺了引擎会拒绝的算子。
 
 const BRIDGE_INDEX_SRC_PATH = path.join(REPO, "integrations", "dsh-bridge", "src", "index.ts");
-const bridgeDescriptionTexts = extractDescriptions(fs.readFileSync(BRIDGE_INDEX_SRC_PATH, "utf-8"));
+const BRIDGE_SESSION_PROTOCOL_PATH = path.join(REPO, "integrations", "dsh-bridge", "src", "session-protocol.generated.ts");
+// 54 参 schema 的描述随协议生成物投影（不再内联 index.ts）；描述闭集检查同样要扫生成物。
+const bridgeDescriptionTexts = [
+  ...extractDescriptions(fs.readFileSync(BRIDGE_INDEX_SRC_PATH, "utf-8")),
+  ...extractDescriptions(fs.readFileSync(BRIDGE_SESSION_PROTOCOL_PATH, "utf-8")),
+];
 const signalDescription = bridgeDescriptionTexts.find(
   (t) => t.includes("same operator set as run done/when signals"),
 );
@@ -300,6 +305,28 @@ if (driveCommandProblem({ cmd: "finish", note: "" }) === null) {
 }
 if (driveCommandProblem({ cmd: "finish", note: "x".repeat(SESSION_DRIVE_NOTE_MAX_CHARS + 1) }) === null) {
   problems.push(`bridge: driveCommandProblem 放行了超过 ${SESSION_DRIVE_NOTE_MAX_CHARS} 字符的 note——有界字符串协议失守`);
+}
+if (driveCommandProblem({ cmd: "resume", answer: "approve" }) === null) {
+  problems.push("bridge: driveCommandProblem 放行了非 answer 命令的 answer——answer 仅随 cmd=answer 的 fail-closed 规则失守");
+}
+if (driveCommandProblem({ cmd: "answer", consult_id: "x".repeat(201), answer: "approve" }) === null) {
+  problems.push("bridge: driveCommandProblem 放行了 >200 字符的 consult_id——有界字符串协议失守");
+}
+if (driveCommandProblem({ cmd: "answer", consult_id: "c", answer: "approve", reason: "x".repeat(301) }) === null) {
+  problems.push("bridge: driveCommandProblem 放行了 >300 字符的 answer.reason——有界字符串协议失守");
+}
+if (driveCommandProblem({ cmd: "resume", value: 1 }) === null) {
+  problems.push("bridge: driveCommandProblem 放行了非 string/object 的 value——统一 value 类型失守");
+}
+{
+  const answerLine = JSON.parse(driveCommandLine({ cmd: "answer", consult_id: "c", answer: "approve" })) as Record<string, unknown>;
+  if (answerLine["answer"] !== "approve" || answerLine["consult_id"] !== "c") {
+    problems.push("bridge: driveCommandLine 漏透传 cmd=answer 的 answer/consult_id——answer 指令进不了 pilot");
+  }
+  const resumeLine = JSON.parse(driveCommandLine({ cmd: "resume", answer: "approve" })) as Record<string, unknown>;
+  if ("answer" in resumeLine) {
+    problems.push("bridge: driveCommandLine 对非 answer 命令仍透传 answer——answer 仅随 cmd=answer 的 fail-closed 失守");
+  }
 }
 {
   const withNote = JSON.parse(driveCommandLine({ cmd: "abort", note: "why aborting" })) as Record<string, unknown>;
@@ -941,15 +968,18 @@ const evidenceSamples: ReadonlyArray<{ id: (typeof EVIDENCE_SPECS)[number]["id"]
 // 桥工具描述是 Agent 可见 prompt 的第三块（82 条手写 description）。本轮只做**只读覆盖**：
 // 长度预算 ≤800/条、`amber <cmd>` 死链、站点/业务专名——全部只 warn，不改变退出码
 // （桥面模板化留待后续；warn 是覆盖度观测，不是门禁阻断）。
+// 复核定位（ADR-0001 §6）：保持 warn-only、不升为 fail——条数基线漂移只观测（新增/删除描述需重审
+// 长度预算），避免正常描述演进阻断 PR；若未来升级 fail，须先单独评审基线与新增描述流程。
 
 /**
- * 从 `description:` 值表达式里抽出字面量拼接文本（支持跨行 `'a' + 'b'`，不 import TS）。
+ * 从 `description:` / `"description":` 值表达式里抽出字面量拼接文本（支持跨行 `'a' + 'b'`、
+ * 生成物里的 JSON 字符串；不 import TS）。
  * @param text - 待抽取的源码文本。
  * @returns 每个 `description:` 的字面量拼接结果（顺序为源码序）。
  */
 function extractDescriptions(text: string): string[] {
   const out: string[] = [];
-  const re = /description\s*:/g;
+  const re = /description"?\s*:/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     let i = m.index + m[0].length;
@@ -967,7 +997,10 @@ function extractDescriptions(text: string): string[] {
       }
       if (c === "'" || c === '"' || c === "`") { quote = c; expr += c; continue; }
       if (c === "(" || c === "[" || c === "{") { depth += 1; expr += c; continue; }
-      if (c === ")" || c === "]" || c === "}") { depth -= 1; expr += c; continue; }
+      if (c === ")" || c === "]" || c === "}") {
+        if (depth === 0) break;
+        depth -= 1; expr += c; continue;
+      }
       if (c === "," && depth === 0) break;
       expr += c;
     }
@@ -988,9 +1021,11 @@ const BRIDGE_DESC_MAX_CHARS = 800;
   // 的假 warning，所以两处一起扫（生成物本身由 `run-args:check` 把关）。
   const bridgePath = path.join(REPO, "integrations", "dsh-bridge", "src", "index.ts");
   const bridgeContractPath = path.join(REPO, "integrations", "dsh-bridge", "src", "run-contract.generated.ts");
+  const bridgeSessionProtocolPath = path.join(REPO, "integrations", "dsh-bridge", "src", "session-protocol.generated.ts");
   const descriptions = [
     ...extractDescriptions(fs.readFileSync(bridgePath, "utf-8")),
     ...extractDescriptions(fs.readFileSync(bridgeContractPath, "utf-8")),
+    ...extractDescriptions(fs.readFileSync(bridgeSessionProtocolPath, "utf-8")),
   ];
   const knownCommands = new Set<string>(["help", "version", "completion", ...COMMANDS.map((c) => c.name)]);
   let totalChars = 0;

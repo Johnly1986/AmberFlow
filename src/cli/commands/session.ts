@@ -26,6 +26,7 @@ import { exportSessionRecord } from "../../app/session-export.ts";
 import { hostsEnvelopeLogLine, normalizeHostsEnvelope } from "../../engine/host-envelope.ts";
 import { commandHelp } from "../registry.ts";
 import { stringValue } from "../args.ts";
+import { readStartOptions, type StartOptions } from "../../support/session-protocol.ts";
 
 const EXPORT_USAGE = `amber session export --record <轨迹文件> [--out <app.mjs|目录>] [--id <appId>]
                      [--goal "<一句话>"] [--host HOST]... [--force] [--json]
@@ -182,6 +183,22 @@ function sessionHintMemory(
   return { memory: createHintMemory({ path: hintPath, max: 64 }), path: hintPath };
 }
 
+/** CLI 启动选项的共享规格校验：按旧顺序分段取字段，失败转 usageError。 */
+function readCliStartOptions(raw: Record<string, unknown>, only: readonly string[]): StartOptions {
+  const read = readStartOptions("cli", raw, { deploymentHeadful: false }, only);
+  if (!read.ok) {
+    const details = read.error.details;
+    const hint = typeof details?.["hint"] === "string" ? details["hint"] : undefined;
+    const nextRaw = details?.["next"];
+    const next = Array.isArray(nextRaw) ? nextRaw.filter((x): x is string => typeof x === "string") : undefined;
+    throw usageError(read.error.reason, {
+      ...(hint === undefined ? {} : { hint }),
+      ...(next === undefined ? {} : { next }),
+    });
+  }
+  return read.value;
+}
+
 export async function runSessionCommand(args: string[], ctx: CliContext): Promise<number> {
   // Phase 2：`session export` 是同一命令下的子动词（聚合在 session 面，见 docs）。
   if (args[0] === "export") return runSessionExport(args.slice(1), ctx);
@@ -226,11 +243,6 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
   const explicitHosts: string[] = [];
   for (const h of v.host ?? []) for (const part of h.split(",")) if (part.trim()) explicitHosts.push(part.trim());
   if (typeof v.hosts === "string") for (const part of v.hosts.split(",")) if (part.trim()) explicitHosts.push(part.trim());
-  // P1-B：声明期归一化 + 校验（`hostMatchesEnv` 只做全等/子域后缀，所以一条带
-  // scheme/port/path/query 的声明**永远不可能**命中——它是一条永假规则）。这里把每条解释成
-  // 它想说的 host，单条告警在会话起来后打到 stderr；解释结果本身也回显成人话（见下方 sink.log）。
-  const hostsNorm = normalizeHostsEnvelope(explicitHosts.length > 0 ? explicitHosts : inferHosts(v.url));
-  const hosts = hostsNorm.hosts;
 
   const runId = `${Date.now().toString(36)}-${process.pid}`;
   const outDir = typeof v.out === "string" && v.out.trim() !== ""
@@ -247,7 +259,27 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
     }
     return n;
   };
-  const idleTimeoutMs = num(v["idle-timeout-ms"], "--idle-timeout-ms", 0, 24 * 60 * 60 * 1000, true);
+  // 运行参数的配置默认值（AMBERFLOW_HEADFUL 等 env 层）：--headful 旗标仍最优先。坏配置响亮报错。
+  const { defaults: runDefaults, errors: runDefaultErrors } = parseRunDefaults();
+  const headful = v.headful === true || runDefaults.headful === true;
+  const rawWindow = typeof v.window === "string" ? v.window.trim() : "";
+  const rawHosts = explicitHosts.length > 0 ? explicitHosts : inferHosts(v.url);
+  const startRaw = {
+    headful,
+    ...(rawWindow === "" ? {} : { window: rawWindow }),
+    ...(rawHosts === null ? {} : { hosts: rawHosts }),
+    ...(v["idle-timeout-ms"] === undefined ? {} : { idleTimeoutMs: v["idle-timeout-ms"] }),
+    ...(v["target-resolution"] === undefined ? {} : { targetResolution: v["target-resolution"] }),
+  };
+  // 启动选项的共享规格按旧 CLI 校验顺序分段取值（同源规则，无第二套实现）。
+  const startHead = readCliStartOptions(startRaw, ["headful", "idleTimeoutMs", "hosts"]);
+  const idleTimeoutMs = startHead.idleTimeoutMs;
+  // P1-B：声明期归一化 + 校验（`hostMatchesEnv` 只做全等/子域后缀，所以一条带
+  // scheme/port/path/query 的声明**永远不可能**命中——它是一条永假规则）。这里把每条解释成
+  // 它想说的 host，单条告警在会话起来后打到 stderr；解释结果本身也回显成人话（见下方 sink.log）。
+  const hostsNorm = normalizeHostsEnvelope(startHead.hosts === undefined ? null : [...startHead.hosts]);
+  const hosts = hostsNorm.hosts;
+
   const maxRequestBytes = num(v["max-request-bytes"], "--max-request-bytes", 1024, 16 * 1024 * 1024, false);
   // A2：--on-ambiguous 闭集 fail|act；非法值 = 用法错误（exit 2 系），不静默取缺省。
   const onAmbiguousRaw = v["on-ambiguous"];
@@ -257,15 +289,10 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
       next: ["amber session --help"],
     });
   }
-
-  // P0-C：--target-resolution 闭集 off|declared；非法值 = 用法错误（exit 2 系），不静默取缺省。
-  const targetResolutionRaw = v["target-resolution"];
-  if (targetResolutionRaw !== undefined && targetResolutionRaw !== "off" && targetResolutionRaw !== "declared") {
-    throw usageError(`--target-resolution 需要 off 或 declared（拿到 ${JSON.stringify(targetResolutionRaw)}）`, {
-      hint: "缺省 declared：class-only 控件（无 id/data-test/aria-label）要靠它在池落空后按 DOM 结构解析才可寻址；off = 关掉这层兜底（池内解析逐字节不变）。",
-      next: ["amber session --help"],
-    });
-  }
+  const startTarget = readCliStartOptions(startRaw, ["headful", "targetResolution"]);
+  const targetResolutionRaw = startTarget.targetResolution === "off" || startTarget.targetResolution === "declared"
+    ? startTarget.targetResolution
+    : undefined;
 
   const { memory: hintMemory, path: hintMemoryPath } = sessionHintMemory(stringValue(v["hint-memory"]), ctx.cwd, ctx.env);
 
@@ -280,30 +307,14 @@ export async function runSessionCommand(args: string[], ctx: CliContext): Promis
   const hostsLog = hostsEnvelopeLogLine(hostsNorm);
   if (hostsLog !== null) sink.log(hostsLog);
   if (hostsNorm.warning !== null) sink.log(hostsNorm.warning);
-  // 运行参数的配置默认值（AMBERFLOW_HEADFUL 等 env 层）：--headful 旗标仍最优先。坏配置响亮报错。
-  const { defaults: runDefaults, errors: runDefaultErrors } = parseRunDefaults();
   if (runDefaultErrors.length) {
     for (const e of runDefaultErrors) console.error(e);
     return 2;
   }
-  const headful = v.headful === true || runDefaults.headful === true;
-  // 窗口尺寸模式（--window）：值闭集校验；只有有头能生效——headless 下静默忽略就是「配了没
-  // 反应」，按仓库纪律响亮报用法错误（exit 2）。
-  const windowRaw = typeof v.window === "string" ? v.window.trim() : "";
-  let windowMode: "maximized" | "fullscreen" | undefined;
-  if (windowRaw !== "") {
-    if (windowRaw !== "maximized" && windowRaw !== "fullscreen") {
-      throw usageError(`--window 只接受 maximized 或 fullscreen（拿到 ${JSON.stringify(windowRaw)}）`, {
-        next: ["amber session --url <页面> --headful --window maximized"],
-      });
-    }
-    if (!headful) {
-      throw usageError("--window 只在有头模式生效：与 --headful 一起用（或配置层 AMBERFLOW_HEADFUL=1）", {
-        next: ["amber session --url <页面> --headful --window maximized"],
-      });
-    }
-    windowMode = windowRaw;
-  }
+  const startWindow = readCliStartOptions(startRaw, ["headful", "window"]);
+  const windowMode = startWindow.window === "maximized" || startWindow.window === "fullscreen"
+    ? startWindow.window
+    : undefined;
   if (hintMemoryPath !== null) diag(ctx, `[session] 修复记忆 ${hintMemory?.stats?.().entries ?? 0} 条（sidecar ${hintMemoryPath}；只作落空提示，不自动执行）`);
   const code = await runSession({
     url: v.url ?? null,

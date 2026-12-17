@@ -22,6 +22,7 @@ import { StopError } from "../src/app/ctx-types.ts";
 import { validateExtractOptions, waitTiming } from "../src/app/ctx-validate.ts";
 import { dryRunFlow, loadScriptApp } from "../src/app/app-script.ts";
 import { doWaitFor } from "../src/app/session-runtime-evidence.ts";
+import { SESSION_TIMEOUTS } from "../src/support/session-contract.ts";
 
 const problems: string[] = [];
 
@@ -191,8 +192,9 @@ async function caseWaitTiming(): Promise<void> {
   if (!held || last?.call !== "waitFor" || timing?.timeout_ms !== 15_000 || timing?.poll_ms !== 200) {
     problems.push(`dry waitFor 缺省回执变了：held=${String(held)} call=${String(last?.call)} result=${JSON.stringify(timing)}`);
   }
-  // 会话面 `wait_for` 的区间（0..600_000）与 ctx 面同一上界：600s 请求原样到达轮询参数，
-  // 回执不再与实际等待分叉（会话面的请求区间本批不动，这里只验对齐）。
+  // 会话面 `wait_for` 的上界读共享 `SESSION_TIMEOUTS.waitMaxMs`（540s，低于 600s 看门狗）；
+  // ctx 原语面保留独立 600s 硬上限（可宽于会话面）。这里验会话面超界请求钳到共享上界，
+  // 且回执与实际等待的 timeoutMs 不再分叉。
   const received: Array<{ timeoutMs?: number; pollMs?: number }> = [];
   const spyCtx = {
     waitFor: async (_sig: unknown, opts: { timeoutMs?: number; pollMs?: number }): Promise<boolean> => {
@@ -202,13 +204,13 @@ async function caseWaitTiming(): Promise<void> {
   };
   const sessionResp = await doWaitFor(spyCtx as never, () => { /* 会话日志不参与断言 */ },
     { signal: { css_exists: "#x" }, timeoutMs: 600_000 });
-  if (received[0]?.timeoutMs !== 600_000) {
-    problems.push(`session wait_for: ctx.waitFor 收到 timeoutMs=${String(received[0]?.timeoutMs)}（期望 600000，须与 ctx 面上界一致）`);
+  if (received[0]?.timeoutMs !== SESSION_TIMEOUTS.waitMaxMs) {
+    problems.push(`session wait_for: ctx.waitFor 收到 timeoutMs=${String(received[0]?.timeoutMs)}（期望 ${SESSION_TIMEOUTS.waitMaxMs}，须读共享 waitMaxMs）`);
   }
-  if (sessionResp["timeout_ms"] !== 600_000) {
-    problems.push(`session wait_for: 回执 timeout_ms=${String(sessionResp["timeout_ms"])}（期望 600000）`);
+  if (sessionResp["timeout_ms"] !== SESSION_TIMEOUTS.waitMaxMs) {
+    problems.push(`session wait_for: 回执 timeout_ms=${String(sessionResp["timeout_ms"])}（期望 ${SESSION_TIMEOUTS.waitMaxMs}）`);
   }
-  console.log("D(waitTiming): 缺省/钳制边界逐值固定（1e9→600000）；NaN/Infinity/非数字串在共享面与 dry 面都是 config_error；dry 合法回执不变；会话 wait_for 的 600s 原样到达 ctx.waitFor");
+  console.log(`D(waitTiming): 缺省/钳制边界逐值固定（ctx 1e9→600000）；NaN/Infinity/非数字串在共享面与 dry 面都是 config_error；dry 合法回执不变；会话 wait_for 600s 请求钳到共享 waitMaxMs=${SESSION_TIMEOUTS.waitMaxMs}`);
 }
 
 async function main(): Promise<number> {

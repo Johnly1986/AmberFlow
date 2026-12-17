@@ -16,6 +16,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import {
   SESSION_ACT_OPS as ENGINE_SESSION_ACT_OPS,
   SESSION_DEFAULT_IDLE_TIMEOUT_MS as ENGINE_SESSION_DEFAULT_IDLE_TIMEOUT_MS,
@@ -42,11 +43,15 @@ import {
   SESSION_SCROLL_TARGETS,
   SESSION_TAB_ACTIONS,
   SESSION_TIMEOUTS,
+  SESSION_WAIT_FOR_LIMITS,
+  SESSION_EXTRACT_LIMITS,
   SESSION_WATCHDOG,
   SESSION_WINDOW_MODES,
   SESSION_ELEMENT_VIEW_FACES,
   SESSION_ELEMENT_VIEW_FIELDS,
   SESSION_ELEMENT_VIEW_LIMITS,
+  SESSION_OBSERVE_LIMITS,
+  SESSION_SNAPSHOT_LIMITS,
   SESSION_EVIDENCE_CAP_TABLE,
   PILOT_ABSTAIN_REASON_MAX_CHARS, SESSION_HANDOFF_CAP_TABLE,
 } from "../src/support/session-contract.ts";
@@ -69,11 +74,29 @@ import { buildHandoff, topLiftedFacts } from "../src/app/pilot-handoff.ts";
 import { PilotLedger } from "../src/app/pilot-ledger.ts";
 import { ROUTE_CLASSES as ENGINE_ROUTE_CLASSES } from "../src/app/pilot-route.ts";
 import { PILOT_ABSTAIN_REASONS, PILOT_STOP_CODES, unblockHintsFor, type ObservationFacts, type PilotHandoff } from "../src/app/pilot-contract.ts";
+import { readBridgeCall, SESSION_PROTOCOL } from "../src/support/session-protocol.ts";
+import { signalProblemText } from "../src/engine/signals.ts";
+import { SESSION_PROTOCOL_VECTORS } from "../src/support/session-protocol-vectors.ts";
+import { SESSION_HANDOFF_PROJECTION_SPEC, projectHandoff as projectHandoffShared } from "../src/support/session-projection.ts";
+import { SESSION_AFTER_PROJECTION_SPEC, projectAfter, projectPostExtractEngine, projectPostRead } from "../src/support/session-projection-after.ts";
+import { SESSION_TOOL_PARAMETERS, SESSION_TOOL_PARAMETER_KEYS } from "../src/support/session-tool-parameters.ts";
+import { readInterpreterInlined, zeroDepSourceProblems } from "./session-protocol-inline.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const GENERATED_PATH = path.join(REPO, "integrations", "dsh-bridge", "src", "session-contract.generated.ts");
+const SESSION_PROTOCOL_GENERATED_PATH = path.join(
+  REPO, "integrations", "dsh-bridge", "src", "session-protocol.generated.ts",
+);
+const PROJECTION_SRC_PATH = path.join(REPO, "src", "support", "session-projection.ts");
+const PROJECTION_AFTER_SRC_PATH = path.join(REPO, "src", "support", "session-projection-after.ts");
+const SESSION_PROJECTION_GENERATED_PATH = path.join(
+  REPO, "integrations", "dsh-bridge", "src", "session-projection.generated.ts",
+);
 const ELEMENT_VIEW_GENERATED_PATH = path.join(
   REPO, "integrations", "dsh-bridge", "src", "element-view.constants.generated.ts",
+);
+const TOOL_PARAMETER_SNAPSHOT_PATH = path.join(
+  REPO, "integrations", "dsh-bridge", "test", "session-tool-parameters.snapshot.json",
 );
 /** 字段合同的三个对端源码（双向交叉校验的数据源；只做源码文本扫描，不求值类型）。 */
 const OBSERVE_SRC_PATH = path.join(REPO, "src", "engine", "observe.ts");
@@ -196,6 +219,23 @@ function checkBounds(): string[] {
   range("SESSION_DRIVE_LIMITS.confFloor", SESSION_DRIVE_LIMITS.confFloorMin, SESSION_DRIVE_LIMITS.confFloorMax);
   range("SESSION_TIMEOUTS.wait", SESSION_TIMEOUTS.waitMinMs, SESSION_TIMEOUTS.waitMaxMs);
   range("SESSION_WATCHDOG.engineSilent", SESSION_WATCHDOG.floorMs, SESSION_WATCHDOG.engineSilentMs);
+  // wait_for 长等不得撞引擎静默看门狗：上界必须严格低于看门狗并留 ≥60s 余量。
+  if (SESSION_TIMEOUTS.waitMaxMs >= SESSION_WATCHDOG.engineSilentMs) {
+    problems.push("SESSION_TIMEOUTS.waitMaxMs 必须小于 SESSION_WATCHDOG.engineSilentMs（长等会被判 engine_unresponsive）");
+  } else if (SESSION_WATCHDOG.engineSilentMs - SESSION_TIMEOUTS.waitMaxMs < 60_000) {
+    problems.push("SESSION_TIMEOUTS.waitMaxMs 与 SESSION_WATCHDOG.engineSilentMs 的余量必须 ≥60s");
+  }
+  if (SESSION_WAIT_FOR_LIMITS.engineTimeoutMsMax !== SESSION_TIMEOUTS.waitMaxMs
+    || SESSION_WAIT_FOR_LIMITS.bridgeTimeoutMsMax !== SESSION_TIMEOUTS.waitMaxMs) {
+    problems.push("SESSION_WAIT_FOR_LIMITS 两面 timeoutMax 必须都读 SESSION_TIMEOUTS.waitMaxMs");
+  }
+  const extractLimits = [
+    SESSION_EXTRACT_LIMITS.engineDefaultMax, SESSION_EXTRACT_LIMITS.engineMax,
+    SESSION_EXTRACT_LIMITS.bridgeDefaultMax, SESSION_EXTRACT_LIMITS.bridgeMax,
+  ];
+  if (extractLimits.some((v) => v !== extractLimits[0]) || extractLimits[0]! < 1) {
+    problems.push("SESSION_EXTRACT_LIMITS：两面 max_items 缺省/上界必须同为合法正整数");
+  }
   range("SESSION_IDLE.engineCli", SESSION_IDLE.engineCliMinMs, SESSION_IDLE.engineCliMaxMs);
   range("SESSION_IDLE.config", SESSION_IDLE.configMinMs, SESSION_IDLE.configMaxMs);
   range("SESSION_CONCURRENCY.config", SESSION_CONCURRENCY.configMinSessions, SESSION_CONCURRENCY.configMaxSessions);
@@ -618,7 +658,7 @@ function checkEvidenceCaps(): string[] {
  * 断言空转，同样判红（源码形状变了必须回来改这里，而不是让门禁静默通过）。
  */
 const EVIDENCE_PROJECTIONS = [
-  ["after", "afterEvidence"],
+  ["consult", "driveConsult"],
   ["scroll", "scrollDiagnostics"],
   ["range", "rangeDiagnostics"],
   ["ambiguity", "ambiguityDiagnostics"],
@@ -708,6 +748,14 @@ function emittedProjectionKeys(body: string): string[] {
 /** 双向：桥发的字段必须都在表里；表里的字段必须真的被桥发。 */
 function checkEvidenceProjections(): string[] {
   const problems: string[] = [];
+  // 覆盖性：表里的每一块都必须被扫描面覆盖（`after` 由 `checkProjectionSpec` 行为断言覆盖），否则新增/漏登记
+  // 的块会像 consult 一样静默逃过白名单 ↔ 桥投影源码的双向校验。
+  const covered = new Set<string>([...EVIDENCE_PROJECTIONS.map(([block]) => block), "after"]);
+  for (const block of Object.keys(SESSION_EVIDENCE_CAP_TABLE)) {
+    if (!covered.has(block)) {
+      problems.push(`evidence ${block}：未纳入白名单 ↔ 桥投影源码双向校验（也不属投影规格行为断言覆盖）——新增证据块必须登记扫描面`);
+    }
+  }
   const text = fs.existsSync(SESSION_SRC_PATH) ? fs.readFileSync(SESSION_SRC_PATH, "utf8") : "";
   if (text === "") {
     problems.push("evidence：桥 session.ts 读不到——白名单 ↔ 源码的双向校验空转");
@@ -735,33 +783,6 @@ function checkEvidenceProjections(): string[] {
         problems.push(`evidence ${block}：表登记 '${key}'，但桥投影 ${method} 不产它（表与源码脱钩 = Agent 预期一个永不到来的键）`);
       }
     }
-  }
-  return problems;
-}
-
-/**
- * 交接块桥投影（`driveHandoff`）与 `SESSION_HANDOFF_CAP_TABLE` 的**顶层键**双向校验：
- * 表里的每个 exposed 字段都必须真的被桥发，桥发的每个顶层键都必须在表里。
- * 只做 summary 的双向校验会漏掉 handoff（这正是 `signal_source`/`policy_refused` 滑过去的原因）。
- */
-function checkHandoffProjection(): string[] {
-  const problems: string[] = [];
-  const text = fs.existsSync(SESSION_SRC_PATH) ? fs.readFileSync(SESSION_SRC_PATH, "utf8") : "";
-  if (text === "") { problems.push("handoff：桥 session.ts 读不到——交接块投影校验空转"); return problems; }
-  const body = projectionBody(text, "driveHandoff");
-  if (body === null) { problems.push("handoff：driveHandoff 扫不到（源码形状变了，断言空转）"); return problems; }
-  const emitted = emittedProjectionKeys(body);
-  if (emitted.length === 0) { problems.push("handoff：driveHandoff 扫不到任何 out 键（源码形状变了，断言空转）"); return problems; }
-  const declaredKeys: string[] = [];
-  for (const row of SESSION_HANDOFF_CAP_TABLE) {
-    if (typeof row.exposed === "string" && !declaredKeys.includes(row.exposed)) declaredKeys.push(row.exposed);
-  }
-  const declared = declaredKeys;
-  for (const key of emitted) {
-    if (!declared.includes(key)) problems.push(`handoff：桥投影发 '${key}'，但 SESSION_HANDOFF_CAP_TABLE 未登记 exposed`);
-  }
-  for (const key of declared) {
-    if (!emitted.includes(key)) problems.push(`handoff：表登记 exposed '${key}'，但桥投影 driveHandoff 不产它`);
   }
   return problems;
 }
@@ -1224,6 +1245,481 @@ function elementViewFieldsSource(): string[] {
   return lines;
 }
 
+/* ------------------------------------------------------------- 会话协议规格投影 */
+
+/**
+ * 54 参工具 schema 的冻结快照自证（committed 文件，--check 与 --write 都先比）：
+ * 快照是 1a 前 HEAD 基线 54 参键集的冻结值；本轮仅 `answer` / `idle_timeout_ms` 两条描述
+ * 随 07 语义统一更新（键集不变），来源与差异见 ticket 03/07 与 ADR §6。这里把比较纳入
+ * 生成器自检，不只靠 bridge:test；任何后续描述/形状变化都须评审后显式更新快照。
+ */
+function checkToolParameterSnapshot(): string[] {
+  const problems: string[] = [];
+  if (!fs.existsSync(TOOL_PARAMETER_SNAPSHOT_PATH)) {
+    return [`54 参快照缺失：${path.relative(REPO, TOOL_PARAMETER_SNAPSHOT_PATH)}`];
+  }
+  let snapshot: unknown;
+  try {
+    snapshot = JSON.parse(fs.readFileSync(TOOL_PARAMETER_SNAPSHOT_PATH, "utf8"));
+  } catch (error) {
+    return [`54 参快照不是合法 JSON：${error instanceof Error ? error.message : String(error)}`];
+  }
+  if (JSON.stringify(snapshot) !== JSON.stringify(SESSION_TOOL_PARAMETERS)) {
+    const snapRecord = typeof snapshot === "object" && snapshot !== null && !Array.isArray(snapshot)
+      ? snapshot as Record<string, unknown> : {};
+    const expected = SESSION_TOOL_PARAMETERS as unknown as Record<string, unknown>;
+    const keys = [...new Set([...Object.keys(snapRecord), ...Object.keys(expected)])];
+    const changed = keys.filter((key) => JSON.stringify(snapRecord[key]) !== JSON.stringify(expected[key]));
+    problems.push(`54 参工具快照与规格不一致（差异键：${changed.join(", ") || "?"}）——schema 变化须评审后显式更新 ${path.relative(REPO, TOOL_PARAMETER_SNAPSHOT_PATH)}`);
+  }
+  return problems;
+}
+
+function checkSessionProtocol(): string[] {
+  const problems: string[] = [];
+  // 同层零依赖源内联自检：model → core 白名单相对 import、两源语法/零外部依赖、内联产物无 import。
+  problems.push(...readInterpreterInlined(REPO).problems);
+  if (!sameArray(SESSION_PROTOCOL.engineRequestTypes, SESSION_ENGINE_REQUEST_TYPES)) {
+    problems.push("SESSION_PROTOCOL.engineRequestTypes ≠ SESSION_ENGINE_REQUEST_TYPES");
+  }
+  if (!sameArray(SESSION_PROTOCOL.bridgeOps, SESSION_BRIDGE_OPS)) {
+    problems.push("SESSION_PROTOCOL.bridgeOps ≠ SESSION_BRIDGE_OPS");
+  }
+  const expectedTypes = opEngineTypes();
+  for (const [op, type] of expectedTypes) {
+    if (SESSION_PROTOCOL.bridgeOpEngineType[op] !== type) {
+      problems.push(`SESSION_PROTOCOL.bridgeOpEngineType.${op} ≠ ${type}`);
+    }
+  }
+  // 桥 handle 的「会话查找先于字段错」按 error.field 是否以引擎规范 op 名为前缀判定（open/list 除外）。
+  // 对所有桥 op（含 deferred/ignore，不只 reject）断言：有 fieldPrefix 则等于 bridge canonical op 名，
+  // 且显式 errorField 都落在该前缀下；无 fieldPrefix 仅允许无字段规则且非 reject（list/close）。
+  // 这样未来 errorField 显式改名或 fieldPrefix 漂移会在 --check 判红，不会静默跳过会话查找顺序。
+  for (const [op, spec] of Object.entries(SESSION_PROTOCOL.bridgeRequests)) {
+    const canonical = SESSION_PROTOCOL.bridgeOpEngineType[op] ?? op;
+    if (spec.fieldPrefix === undefined) {
+      if (spec.rules.length > 0 || spec.unknown === "reject") {
+        problems.push(`bridge ${op}: 无 fieldPrefix 却声明了字段/未知键拒绝规则（会话查找先于字段错的前缀契约）`);
+      }
+      continue;
+    }
+    if (spec.fieldPrefix !== canonical) {
+      problems.push(`bridge ${op}: fieldPrefix ${JSON.stringify(spec.fieldPrefix)} ≠ canonicalOp ${JSON.stringify(canonical)}（会话查找先于字段错的前缀契约）`);
+    }
+    for (const rule of spec.rules) {
+      if (rule.errorField !== undefined && !rule.errorField.startsWith(`${canonical}.`)) {
+        problems.push(`bridge ${op}: 显式 errorField ${JSON.stringify(rule.errorField)} 不以 ${canonical}. 开头（会话查找先于字段错的前缀契约）`);
+      }
+    }
+  }
+  for (const op of Object.keys(SESSION_PROTOCOL.engineRequests)) {
+    if (!(SESSION_ENGINE_REQUEST_TYPES as readonly string[]).includes(op)) {
+      problems.push(`SESSION_PROTOCOL.engineRequests 含未知 op ${JSON.stringify(op)}`);
+    }
+  }
+  for (const op of Object.keys(SESSION_PROTOCOL.bridgeRequests)) {
+    if (!(SESSION_BRIDGE_OPS as readonly string[]).includes(op)) {
+      problems.push(`SESSION_PROTOCOL.bridgeRequests 含未知 op ${JSON.stringify(op)}`);
+    }
+  }
+  const ids = new Set<string>();
+  for (const vector of SESSION_PROTOCOL_VECTORS) {
+    if (ids.has(vector.id)) problems.push(`SESSION_PROTOCOL_VECTORS 重复 id ${JSON.stringify(vector.id)}`);
+    ids.add(vector.id);
+    if (!["engine", "bridge", "cli"].includes(vector.face)) {
+      problems.push(`SESSION_PROTOCOL_VECTORS ${vector.id} face 非法 ${JSON.stringify(vector.face)}`);
+    }
+    if (vector.expect === undefined) problems.push(`SESSION_PROTOCOL_VECTORS ${vector.id} 缺 expect`);
+  }
+  for (const face of ["engine", "bridge", "cli"] as const) {
+    if (!SESSION_PROTOCOL_VECTORS.some((v) => v.face === face)) {
+      problems.push(`SESSION_PROTOCOL_VECTORS 缺 ${face} 面子向量`);
+    }
+  }
+  if (SESSION_TOOL_PARAMETER_KEYS.length !== 54) {
+    problems.push(`SESSION_TOOL_PARAMETERS 键数应为 54（当前 ${SESSION_TOOL_PARAMETER_KEYS.length}）`);
+  }
+  if (new Set(SESSION_TOOL_PARAMETER_KEYS).size !== SESSION_TOOL_PARAMETER_KEYS.length) {
+    problems.push("SESSION_TOOL_PARAMETERS 存在重复键");
+  }
+  const opParam = SESSION_TOOL_PARAMETERS.op;
+  if (!sameArray(opParam.enum, SESSION_BRIDGE_OPS)) {
+    problems.push("SESSION_TOOL_PARAMETERS.op.enum ≠ SESSION_BRIDGE_OPS");
+  }
+  if (SESSION_OBSERVE_LIMITS.engineDefaultMax !== ENGINE_OBSERVE_DEFAULT_MAX) {
+    problems.push(`SESSION_OBSERVE_LIMITS.engineDefaultMax ≠ OBSERVE_DEFAULT_MAX (${ENGINE_OBSERVE_DEFAULT_MAX})`);
+  }
+  if (SESSION_OBSERVE_LIMITS.hardMax !== ENGINE_OBSERVE_HARD_MAX) {
+    problems.push(`SESSION_OBSERVE_LIMITS.hardMax ≠ OBSERVE_HARD_MAX (${ENGINE_OBSERVE_HARD_MAX})`);
+  }
+  if (SESSION_OBSERVE_LIMITS.bridgeDefaultMax !== SESSION_ELEMENT_VIEW_LIMITS.elementDefaultMax.value) {
+    problems.push(`SESSION_OBSERVE_LIMITS.bridgeDefaultMax ≠ SESSION_ELEMENT_VIEW_LIMITS.elementDefaultMax`);
+  }
+  // faceDefaults 自检：登记项必须匹配两面规则 default；共同字段缺省不同必须登记；禁止静默两面差异。
+  // 唯一例外 observe.max（桥 60 / 引擎 120，回执体积实验证成前）必须显式登记。
+  const bridgeOpOf = (engineOp: string): string | undefined =>
+    SESSION_BRIDGE_OPS.find((op) => SESSION_PROTOCOL.bridgeOpEngineType[op] === engineOp);
+  const ruleDefault = (face: "engine" | "bridge", engineOp: string, field: string): unknown => {
+    const spec = face === "engine"
+      ? SESSION_PROTOCOL.engineRequests[engineOp]
+      : SESSION_PROTOCOL.bridgeRequests[bridgeOpOf(engineOp) ?? ""];
+    return spec?.rules.find((rule) => rule.field === field && rule.default !== undefined)?.default;
+  };
+  const declaredFaceDefaults = new Set<string>();
+  for (const entry of SESSION_PROTOCOL.faceDefaults ?? []) {
+    const key = `${entry.op}.${entry.field}`;
+    declaredFaceDefaults.add(key);
+    const engineDefault = ruleDefault("engine", entry.op, entry.field);
+    const bridgeDefault = ruleDefault("bridge", entry.op, entry.field);
+    if (!Object.is(engineDefault, entry.engine) || !Object.is(bridgeDefault, entry.bridge)) {
+      problems.push(`faceDefaults ${key} 与规则 default 不一致（声明 ${JSON.stringify(entry.engine)}/${JSON.stringify(entry.bridge)}，规则 ${JSON.stringify(engineDefault)}/${JSON.stringify(bridgeDefault)}）`);
+    }
+  }
+  for (const [engineOp, engineSpec] of Object.entries(SESSION_PROTOCOL.engineRequests)) {
+    const bridgeOp = bridgeOpOf(engineOp);
+    if (bridgeOp === undefined) continue;
+    const bridgeSpec = SESSION_PROTOCOL.bridgeRequests[bridgeOp];
+    const sharedFields = new Set<string>();
+    for (const rule of engineSpec.rules) {
+      if (rule.default !== undefined && bridgeSpec?.rules.some((b) => b.field === rule.field && b.default !== undefined)) {
+        sharedFields.add(rule.field);
+      }
+    }
+    for (const field of sharedFields) {
+      const engineDefault = ruleDefault("engine", engineOp, field);
+      const bridgeDefault = ruleDefault("bridge", engineOp, field);
+      if (Object.is(engineDefault, bridgeDefault)) continue;
+      const key = `${engineOp}.${field}`;
+      if (!declaredFaceDefaults.has(key)) {
+        problems.push(`两面缺省不同但未在 faceDefaults 登记：${key}（engine=${JSON.stringify(engineDefault)} bridge=${JSON.stringify(bridgeDefault)}）`);
+      }
+    }
+  }
+  if (SESSION_SNAPSHOT_LIMITS.engineScreenshotDefault !== true || SESSION_SNAPSHOT_LIMITS.bridgeScreenshotDefault !== true) {
+    problems.push("SESSION_SNAPSHOT_LIMITS 两面 screenshot 缺省必须均为 true（!== false 即截图）");
+  }
+  // 引擎委托的 signal 非对象问题（validateSignalSpec → signalProblemText）与桥面共享规则
+  // 必须逐字节一致：漂移即打断生成，而不是等运行时两面各说各话。
+  const signalObjectReason = signalProblemText(["signal: signal must be an object"], "json");
+  const expectedSignalObject = {
+    ok: false,
+    error: {
+      code: "config_error",
+      reason: signalObjectReason,
+      field: "signal.signal",
+      details: { problems: ["signal: signal must be an object"] },
+    },
+  };
+  if (JSON.stringify(readBridgeCall({ op: "signal", session_id: "s1" })) !== JSON.stringify(expectedSignalObject)) {
+    problems.push("桥 signal 非对象错误与引擎 signalProblemText 不一致（SIGNAL_OBJECT_REASON 漂移）");
+  }
+  const expectedWaitFor = { ok: false, error: { ...expectedSignalObject.error, field: "waitFor.signal" } };
+  if (JSON.stringify(readBridgeCall({ op: "wait_for", session_id: "s1" })) !== JSON.stringify(expectedWaitFor)) {
+    problems.push("桥 wait_for 非对象错误与引擎 signalProblemText 不一致");
+  }
+  // 未知键逐 op 灰度策略自检（1c）：所有 op 必须显式声明 reject/ignore/deferred；
+  // 首轮 reject 仅限 explore + 整个 drive 族 + act.post（act 顶层暂缓，post 闭集由 actPostRule 拒）；
+  // open 经证实可全量透传驱动字段，登记 ignore；其余一律 deferred。
+  // ignore 与 deferred 在解释器里运行时完全等价（deferred 仅作首轮灰度审计元数据）；这里只校验
+  // 名单/面事实与 reason 字节，不赋予 deferred 另一套行为。
+  const firstRoundEngineReject = ["explore", "drive", "driveCommand", "driveStatus", "driveClose"];
+  const firstRoundBridgeReject = ["explore", "drive", "drive_command", "drive_status", "drive_close"];
+  const expectIgnoreEngine = ["open"];
+  const unknownModes = new Set(["reject", "ignore", "deferred"]);
+  for (const [engineOp, engineSpec] of Object.entries(SESSION_PROTOCOL.engineRequests)) {
+    const bridgeOp = bridgeOpOf(engineOp);
+    if (engineSpec.unknown === undefined || !unknownModes.has(engineSpec.unknown)) {
+      problems.push(`未知键策略缺失/非法：engine ${engineOp} unknown=${JSON.stringify(engineSpec.unknown)}`);
+    }
+    const wantReject = firstRoundEngineReject.includes(engineOp);
+    if (wantReject && engineSpec.unknown !== "reject") problems.push(`1c 首轮 op ${engineOp} 必须 unknown:"reject"（当前 ${JSON.stringify(engineSpec.unknown)}）`);
+    if (!wantReject && engineSpec.unknown === "reject") problems.push(`1c 首轮外 op ${engineOp} 不得 reject（当前 reject；其余应 deferred/ignore）`);
+    if (expectIgnoreEngine.includes(engineOp) && engineSpec.unknown !== "ignore") problems.push(`已登记 ignore 的 op ${engineOp} 必须 unknown:"ignore"`);
+    if (!expectIgnoreEngine.includes(engineOp) && engineSpec.unknown === "ignore") problems.push(`未经登记 ignore 的 op ${engineOp}（当前 ignore）`);
+    if (engineSpec.unknown === "reject") {
+      const policy = engineSpec.unknownKeys;
+      const derived = ["type", "id", ...new Set(engineSpec.rules.map((r) => r.field))];
+      if (policy === undefined) {
+        problems.push(`未知键 reject 缺 unknownKeys：engine ${engineOp}`);
+      } else {
+        if (!sameArray(policy.allow, derived)) problems.push(`engine ${engineOp} unknownKeys.allow ≠ 该面可用名（${JSON.stringify(policy.allow)} vs ${JSON.stringify(derived)}）`);
+        if (!sameArray(policy.allowed ?? [], derived)) problems.push(`engine ${engineOp} unknownKeys.allowed ≠ 该面可用名（${JSON.stringify(policy.allowed)} vs ${JSON.stringify(derived)}）`);
+        if (policy.reason.trim() === "") problems.push(`engine ${engineOp} unknownKeys.reason 为空`);
+        if (bridgeOp !== undefined) {
+          const bridgeSpec = SESSION_PROTOCOL.bridgeRequests[bridgeOp];
+          if (bridgeSpec?.unknown !== "reject") problems.push(`桥映射 op ${bridgeOp} 必须随 engine ${engineOp} 同步 reject`);
+          const bridgePolicy = bridgeSpec?.unknownKeys;
+          const bridgeDerived = ["op", "session_id", ...new Set((bridgeSpec?.rules ?? []).map((r) => r.raw ?? r.field))];
+          if (bridgePolicy === undefined) {
+            problems.push(`未知键 reject 缺 unknownKeys：bridge ${bridgeOp}`);
+          } else {
+            if (!sameArray(bridgePolicy.allow, bridgeDerived)) problems.push(`bridge ${bridgeOp} unknownKeys.allow ≠ 该面可用名（${JSON.stringify(bridgePolicy.allow)} vs ${JSON.stringify(bridgeDerived)}）`);
+            if (!sameArray(bridgePolicy.allowed ?? [], bridgeDerived)) problems.push(`bridge ${bridgeOp} unknownKeys.allowed ≠ 该面可用名（${JSON.stringify(bridgePolicy.allowed)} vs ${JSON.stringify(bridgeDerived)}）`);
+            if (bridgePolicy.reason !== policy.reason) problems.push(`未知键 reason 两面不同：engine ${engineOp} ≠ bridge ${bridgeOp}`);
+            if ((bridgeSpec?.fieldPrefix ?? bridgeOp) !== (engineSpec.fieldPrefix ?? engineOp)) {
+              problems.push(`未知键 field 前缀两面不同：engine ${engineOp} vs bridge ${bridgeOp}`);
+            }
+          }
+        }
+      }
+    } else if (engineSpec.unknownKeys !== undefined) {
+      problems.push(`非 reject op ${engineOp} 不应携带 unknownKeys`);
+    }
+  }
+  for (const [bridgeOp, bridgeSpec] of Object.entries(SESSION_PROTOCOL.bridgeRequests)) {
+    if (bridgeSpec.unknown === undefined || !unknownModes.has(bridgeSpec.unknown)) {
+      problems.push(`未知键策略缺失/非法：bridge ${bridgeOp} unknown=${JSON.stringify(bridgeSpec.unknown)}`);
+    }
+    if (bridgeSpec.unknown === "reject" && bridgeSpec.unknownKeys === undefined) {
+      problems.push(`未知键 reject 缺 unknownKeys：bridge ${bridgeOp}`);
+    }
+    if (bridgeSpec.unknown === "reject" && !firstRoundBridgeReject.includes(bridgeOp)) {
+      problems.push(`1c 首轮外桥 op ${bridgeOp} 不得 reject（应 deferred/ignore）`);
+    }
+    if (bridgeSpec.unknown === "ignore" && bridgeOp !== "open") {
+      problems.push(`未经登记 ignore 的桥 op ${bridgeOp}（当前 ignore）`);
+    }
+    if (bridgeSpec.unknown !== "reject" && bridgeSpec.unknownKeys !== undefined) {
+      problems.push(`非 reject op bridge ${bridgeOp} 不应携带 unknownKeys`);
+    }
+  }
+  for (const engineOp of expectIgnoreEngine) {
+    const bridgeOp = bridgeOpOf(engineOp);
+    if (bridgeOp !== undefined && SESSION_PROTOCOL.bridgeRequests[bridgeOp]?.unknown !== "ignore") {
+      problems.push(`已登记 ignore 的桥 op ${bridgeOp} 必须 unknown:"ignore"`);
+    }
+  }
+  if (SESSION_PROTOCOL.engineRequests["act"]?.unknown !== "deferred" || SESSION_PROTOCOL.bridgeRequests["act"]?.unknown !== "deferred") {
+    problems.push("act 顶层未知键应暂缓（deferred），仅 act.post 闭集 reject");
+  }
+  const enginePostRule = SESSION_PROTOCOL.engineRequests["act"]?.rules.find((r) => r.field === "post");
+  if (enginePostRule?.closedKeys === undefined || enginePostRule.unknownKeyFirst !== true
+    || !sameArray(enginePostRule.closedKeys, ["read", "extract"])) {
+    problems.push("act.post 未知键闭集丢失（engine act.post 应 closedKeys read|extract + unknownKeyFirst）");
+  }
+  return problems;
+}
+
+function renderSessionProtocolGenerated(): string {
+  const inlined = readInterpreterInlined(REPO);
+  if (inlined.problems.length > 0) {
+    throw new Error(`解释器零依赖源内联自检失败：\n${inlined.problems.join("\n")}`);
+  }
+  const source = inlined.source;
+  const specJson = JSON.stringify(SESSION_PROTOCOL);
+  const vectorsJson = JSON.stringify(SESSION_PROTOCOL_VECTORS);
+  const digest = createHash("sha256")
+    .update(source)
+    .update("\n")
+    .update(specJson)
+    .update("\n")
+    .update(vectorsJson)
+    .digest("hex");
+  const parts: string[] = [];
+  parts.push(
+    "/**\n"
+    + " * 生成物（勿手改）：由 tools/session-contract-gen.ts 从下面的源逐字投影。\n"
+    + " * 重新生成：npm run session-contract:gen；校验：npm run session-contract:check。\n"
+    + " *\n"
+    + " * 源：src/support/session-protocol-interpreter-model.ts → session-protocol-interpreter.ts\n"
+    + " * （同层零依赖解释器，按 model→core 内联为单文件逐字嵌入；仅允许白名单相对 import）+\n"
+    + " * src/support/session-protocol.ts 及 act/drive/start-rules 族（规格）+\n"
+    + " * src/support/session-protocol-vectors.ts 及 vectors-* 族（共享向量，按 op 族/批次汇总）。\n"
+    + " * 桥包自带 tsconfig（rootDir=src）不能 import 仓库 src，所以只发布桥面 port 与数据；\n"
+    + " * 解释器运行期入口是 PROTOCOL_INTERPRETER（源里本就导出）；不发布引擎面 readEngine* 入口。\n"
+    + " */\n",
+  );
+  parts.push(source);
+  parts.push(`export const BRIDGE_SESSION_PROTOCOL_DIGEST = ${JSON.stringify(digest)};\n`);
+  parts.push(`export const BRIDGE_SESSION_PROTOCOL_SPEC: unknown = ${specJson};\n`);
+  parts.push(`export const BRIDGE_SESSION_PROTOCOL_VECTORS: readonly unknown[] = ${vectorsJson};\n`);
+  parts.push(`export const BRIDGE_SESSION_TOOL_PARAMETERS = ${JSON.stringify(SESSION_TOOL_PARAMETERS)} as const;\n`);
+  parts.push("export type BridgeCall = InterpretedRequest;\n");
+  parts.push("export type BridgeProtocolError = ProtocolError;\n");
+  parts.push(
+    "export function readBridgeCall(\n"
+    + "  raw: unknown,\n"
+    + "  ctx?: ProtocolContext,\n"
+    + "): ProtocolRead<BridgeCall> {\n"
+    + "  return PROTOCOL_INTERPRETER.interpretRequest(\n"
+    + "    BRIDGE_SESSION_PROTOCOL_SPEC as ProtocolSpec, \"bridge\", raw, ctx,\n"
+    + "  );\n"
+    + "}\n",
+  );
+  return parts.join("");
+}
+
+/**
+ * 批 2 投影生成物：handoff / after 的声明式规格 + 共用 projector（两个零依赖源逐字嵌入）。
+ * 源顺序 = handoff 模块在前、after 模块在后；两者的 helper 已分别前缀（after*）避免重名。
+ */
+function renderSessionProjectionGenerated(): string {
+  const handoffSource = fs.readFileSync(PROJECTION_SRC_PATH, "utf8");
+  const afterSource = fs.readFileSync(PROJECTION_AFTER_SRC_PATH, "utf8");
+  const spec = { handoff: SESSION_HANDOFF_PROJECTION_SPEC, after: SESSION_AFTER_PROJECTION_SPEC };
+  const specJson = JSON.stringify(spec);
+  const digest = createHash("sha256")
+    .update(handoffSource).update("\n").update(afterSource).update("\n").update(specJson).digest("hex");
+  return "/**\n"
+    + " * 生成物（勿手改）：由 tools/session-contract-gen.ts 从下面的源逐字投影。\n"
+    + " * 重新生成：npm run session-contract:gen；校验：npm run session-contract:check。\n"
+    + " *\n"
+    + " * 源：src/support/session-projection.ts（handoff 规格 + projector，零依赖，逐字嵌入）+\n"
+    + " * src/support/session-projection-after.ts（after 规格 + projector，零依赖，逐字嵌入）。\n"
+    + " * 桥包自带 tsconfig（rootDir=src）不能 import 仓库 src，故规格/三层 cap 与 projector 投影到这里；\n"
+    + " * 引擎面与桥面共用同一份 projector 实现。\n"
+    + " */\n"
+    + handoffSource + "\n" + afterSource + "\n"
+    + `export const BRIDGE_SESSION_PROJECTION_DIGEST = ${JSON.stringify(digest)};\n`
+    + `export const BRIDGE_SESSION_PROJECTION_SPEC: unknown = ${specJson};\n`;
+}
+
+/**
+ * 批 2 投影规格自检：源零依赖（可逐字嵌入）+ 规则/排序/三层 cap 引用一致 + 行为断言
+ * （桥面 handoff 满载覆盖与 bridge 列 cap、after 桥/引擎两面的键序/有界/裁剪）。
+ * 源码文本扫描（checkHandoffProjection / EVIDENCE_PROJECTIONS.after）已删除；行为断言保留。
+ */
+function checkProjectionSpec(): string[] {
+  const problems: string[] = [];
+  for (const [label, file] of [["session-projection.ts", PROJECTION_SRC_PATH], ["session-projection-after.ts", PROJECTION_AFTER_SRC_PATH]] as const) {
+    problems.push(...zeroDepSourceProblems(fs.readFileSync(file, "utf8"), label));
+  }
+  const handoffSpec = SESSION_HANDOFF_PROJECTION_SPEC;
+  const afterSpec = SESSION_AFTER_PROJECTION_SPEC;
+  const ruleIds = new Set<string>(handoffSpec.rules.map((r) => r.id));
+  if (ruleIds.size !== handoffSpec.rules.length) problems.push("projection handoff: rule id 重复");
+  for (const [face, order] of [["engine", handoffSpec.engineOrder], ["bridge", handoffSpec.bridgeOrder]] as const) {
+    if (new Set(order).size !== order.length) problems.push(`projection handoff ${face}: order 有重复 id`);
+    for (const id of order) if (!ruleIds.has(id)) problems.push(`projection handoff ${face}: order 引用未定义 rule ${id}`);
+    for (const id of ruleIds) if (!order.includes(id)) problems.push(`projection handoff ${face}: rule ${id} 未进 order（该面永不投影）`);
+  }
+  const rows = new Set<string>(handoffSpec.rows.map((r) => r.field));
+  for (const rule of handoffSpec.rules) {
+    const refs = [rule.capRow, ...Object.values(rule.capRows ?? {})].filter((v): v is string => typeof v === "string");
+    for (const ref of refs) if (!rows.has(ref)) problems.push(`projection handoff: rule ${rule.id} 引用未知 cap 行 ${ref}`);
+  }
+  const abstain = capRow("abstain_reason");
+  // 单源：projection 导出 ABSTAIN_REASON_MAX_CHARS，session-contract 仅 re-export 为 PILOT_ABSTAIN_REASON_MAX_CHARS；
+  // 这里只断言行 cap / 闭集最长都等于该唯一值，不再维护第二处字面量对账。
+  if (abstain === undefined || abstain.producer !== PILOT_ABSTAIN_REASON_MAX_CHARS || abstain.engine !== PILOT_ABSTAIN_REASON_MAX_CHARS) {
+    problems.push("projection handoff: abstain_reason 三层 cap 必须等于 PILOT_ABSTAIN_REASON_MAX_CHARS");
+  }
+  const afterRuleIds = new Set(afterSpec.rules.map((r) => r.id));
+  if (afterRuleIds.size !== afterSpec.rules.length) problems.push("projection after: rule id 重复");
+  if (new Set(afterSpec.order).size !== afterSpec.order.length) problems.push("projection after: order 有重复 id");
+  for (const id of afterSpec.order) if (!afterRuleIds.has(id)) problems.push(`projection after: order 引用未定义 rule ${id}`);
+  for (const id of afterRuleIds) if (!afterSpec.order.includes(id)) problems.push(`projection after: rule ${id} 未进 order`);
+  if (!sameArray(afterSpec.caps.fields, afterSpec.order)) problems.push("projection after: caps.fields 必须等于 order");
+  if (JSON.stringify(afterSpec.caps) !== JSON.stringify(SESSION_EVIDENCE_CAP_TABLE.after)) {
+    problems.push("projection after: SESSION_EVIDENCE_CAP_TABLE.after 必须由 after spec 派生（内容漂移）");
+  }
+  // ---- 行为断言 1：桥面 handoff 满载视图 ↔ 表 exposed 键双向覆盖 + bridge 列 cap ----
+  const text = "x".repeat(1200);
+  const loaded = {
+    stop_code: "low_confidence", step_id: 7, goal_digest: text, why_stuck: { summary: text, evidence: {} },
+    what_would_unblock: [text, text, text, text], evidence_refs: { screenshot: text, dom: text, pool_snapshot: text, observe: text },
+    url: text, low_confidence_kind: "model-unsure", nav_error: text, off_envelope: text,
+    model_abstain: { pool_size: 3, asks: 2 }, top_k: [{ ref: "r".repeat(60), label: text, score: 0.123456 }],
+    observation: { pool_size: 3, forbidden: 1, empty_labels: 0 }, expect_url: text,
+    needs_value: { target: text, key: text, ref: text }, resume_hint: { hint: text, missed: true },
+    frames_excluded: Array.from({ length: 12 }, (_, i) => ({ origin: text, index: i })),
+    final_signal: text, signal_source: "predeclared", abstain_reason: "no-valid-target",
+    unblock_actions: Array.from({ length: 5 }, () => ({ cmd: text, args: { value: text } })),
+    policy_refused: { key: text, requested: text, effective: "denied" },
+    precondition_named: { name: text, evidence: text }, stop_reason: text, route_kind: text,
+    blocked_before_action: true, wall: { host: text, path: text }, from_url: text,
+    resume_actions: [{ args: { hint: text, skip: true } }, { args: { skip: true } }],
+    weak_picks: Array.from({ length: 8 }, (_, i) => ({ step: i + 1, target: text, conf: 0.1, picked_by: "model" })),
+    ledger: [{ desc: "t", tries: 1, last_outcome: "changed" }], forbidden: ["e1"], pool_window: { cap: 64, pool_size: 3, at_cap: false },
+  };
+  const bridgeView = projectHandoffShared(loaded, "bridge");
+  if (bridgeView === undefined) { problems.push("projection handoff: 桥面满载投影为空"); return problems; }
+  const exposed: string[] = [];
+  for (const row of handoffSpec.rows) if (typeof row.exposed === "string" && !exposed.includes(row.exposed)) exposed.push(row.exposed);
+  for (const key of Object.keys(bridgeView)) if (!exposed.includes(key)) problems.push(`projection handoff: 桥面发 '${key}'，cap 表 exposed 未登记`);
+  for (const key of exposed) if (!(key in bridgeView)) problems.push(`projection handoff: 表 exposed '${key}'，桥面满载视图不产它`);
+  const arr = (v: unknown): Array<Record<string, unknown>> => Array.isArray(v) ? v as Array<Record<string, unknown>> : [];
+  const strLen = (v: unknown): number => typeof v === "string" ? v.length : -1;
+  const maxStr = (v: unknown, key?: string): number => Math.max(0, ...arr(v).map((x) => strLen(key === undefined ? x : x[key])));
+  const measurements: Array<[string, number]> = [
+    ["goal_digest", strLen(bridgeView["goal_digest"])], ["why_stuck.summary", strLen(bridgeView["summary"])],
+    ["url", strLen(bridgeView["url"])], ["final_signal", strLen(bridgeView["final_signal"])],
+    ["what_would_unblock", arr(bridgeView["what_would_unblock"]).length],
+    ["what_would_unblock[]", maxStr(bridgeView["what_would_unblock"])],
+    ["evidence_refs[]", maxStr(Object.values(bridgeView["evidence_refs"] ?? {}))],
+    ["weak_picks", arr(bridgeView["weak_picks"]).length],
+    ["weak_picks[].target", maxStr(bridgeView["weak_picks"], "target")],
+    ["weak_picks[].picked_by", maxStr(bridgeView["weak_picks"], "picked_by")],
+    ["top_k", arr(bridgeView["top_k"]).length], ["top_k[].ref", maxStr(bridgeView["top_k"], "ref")],
+    ["top_k[].label", maxStr(bridgeView["top_k"], "label")],
+    ["unblock_actions", arr(bridgeView["unblock_actions"]).length],
+    ["unblock_actions[].cmd", maxStr(bridgeView["unblock_actions"], "cmd")],
+    ["unblock_actions[].args", Math.max(0, ...arr(bridgeView["unblock_actions"]).map((x) => strLen((x["args"] as Record<string, unknown> | undefined)?.["value"])))],
+    ["policy_refused.key", strLen((bridgeView["policy_refused"] as Record<string, unknown> | undefined)?.["key"])],
+    ["policy_refused.requested", strLen((bridgeView["policy_refused"] as Record<string, unknown> | undefined)?.["requested"])],
+    ["precondition_named.name", strLen((bridgeView["precondition_named"] as Record<string, unknown> | undefined)?.["name"])],
+    ["precondition_named.evidence", strLen((bridgeView["precondition_named"] as Record<string, unknown> | undefined)?.["evidence"])],
+    ["abstain_reason", strLen(bridgeView["abstain_reason"])],
+    ["frames_excluded", arr(bridgeView["frames_excluded"]).length],
+    ["frames_excluded[].origin", maxStr(bridgeView["frames_excluded"], "origin")],
+    ["wall[].host", strLen((bridgeView["wall"] as Record<string, unknown> | undefined)?.["host"])],
+    ["wall[].path", strLen((bridgeView["wall"] as Record<string, unknown> | undefined)?.["path"])],
+    ["from_url", strLen(bridgeView["from_url"])], ["stop_reason", strLen(bridgeView["stop_reason"])],
+    ["route_kind", strLen(bridgeView["route_kind"])], ["low_confidence_kind", strLen(bridgeView["low_confidence_kind"])],
+    ["nav_error", strLen(bridgeView["nav_error"])], ["off_envelope", strLen(bridgeView["off_envelope"])],
+    ["expect_url", strLen(bridgeView["expect_url"])], ["needs_value[]", maxStr([bridgeView["needs_value"]], "target")],
+    ["resume_hint[].hint", strLen((bridgeView["resume_hint"] as Record<string, unknown> | undefined)?.["hint"])],
+    ["resume_actions", arr(bridgeView["resume_actions"]).length],
+    ["resume_actions[].args.hint", Math.max(0, ...arr(bridgeView["resume_actions"]).map((x) => strLen((x["args"] as Record<string, unknown> | undefined)?.["hint"])))],
+  ];
+  for (const [field, actual] of measurements) {
+    const row = capRow(field);
+    if (row === undefined) { problems.push(`projection handoff: 行为断言引用未知 cap 行 ${field}`); continue; }
+    if (row.bridge !== null && actual > row.bridge) problems.push(`projection handoff bridge: ${field} 实测 ${actual} > bridge cap ${row.bridge}`);
+  }
+  // ---- 行为断言 2：after 两面（键序 = caps.fields、post 开关、行/格/整块/读值 cap） ----
+  const readLong = "y".repeat(2500);
+  const rawAfter = {
+    url: "http://fixture.local/page", counts: { elements: 1, admitted: 1, omitted: 0 }, truncated: false, title: text,
+    settled: { settled: true, waited_ms: 1.5, mutations: 2.6 }, region_text: text,
+    admitted: Array.from({ length: 8 }, (_, i) => ({ label: "L".repeat(80), hint: "H".repeat(300) + String(i) })),
+    read: { ok: true, what: "text", selector: "#state", value: readLong, matched_count: 1 },
+    extract: { ok: true, rows: Array.from({ length: 25 }, (_, i) => ({ title: "t" + String(i), note: "N".repeat(2500) })),
+      count: 25, capped: true, max_items: 25, blank_rows: 0, settled: true, scroll_settled: true, offset: 0, total: 50, has_more: true },
+  };
+  const bAfter = projectAfter(rawAfter, "bridge", { post: true });
+  const caps = afterSpec.caps;
+  if (bAfter === undefined || !sameArray(Object.keys(bAfter), caps.fields)) problems.push("projection after bridge: 键序必须等于 caps.fields");
+  if (bAfter !== undefined) {
+    if (strLen(bAfter["title"]) > caps.titleMaxChars) problems.push("projection after bridge: title 超界");
+    if (strLen(bAfter["region_text"]) > caps.regionTextMaxChars) problems.push("projection after bridge: region_text 超界");
+    if (arr(bAfter["admitted"]).length > caps.admittedMaxItems) problems.push("projection after bridge: admitted 超界");
+    const read = bAfter["read"] as Record<string, unknown> | undefined;
+    if (strLen(read?.["value"]) > caps.readValueMaxChars || read?.["value_truncated"] !== true) problems.push("projection after bridge: read.value 未按 readValueMaxChars 裁剪并标 value_truncated");
+    const ext = bAfter["extract"] as Record<string, unknown> | undefined;
+    const extRows = arr(ext?.["rows"]);
+    if (extRows.length > caps.extractMaxRows) problems.push("projection after bridge: extract.rows 超 extractMaxRows");
+    const jsonLen = JSON.stringify(extRows).length;
+    if (jsonLen > caps.extractMaxChars) problems.push(`projection after bridge: extract.rows JSON ${jsonLen} 超 extractMaxChars`);
+    if (ext?.["rows_truncated"] !== true && ext?.["cells_truncated"] !== true) problems.push("projection after bridge: 裁剪未如实标 rows_truncated/cells_truncated");
+  }
+  const bBase = projectAfter({ url: "http://fixture.local/page", counts: { elements: 1 }, truncated: false, title: text }, "bridge", { post: false });
+  if (bBase === undefined || !sameArray(Object.keys(bBase), ["url", "counts", "truncated", "title"]) || bBase["title"] !== text) {
+    problems.push("projection after bridge: post!==true 只回旧四键且 title 不裁剪");
+  }
+  const engRead = projectPostRead(rawAfter.read, "engine", { what: "text", selector: "#state" });
+  if (engRead === undefined || strLen(engRead["value"]) > caps.readValueMaxChars || engRead["value_truncated"] !== true) {
+    problems.push("projection after engine: read.value 裁剪/value_truncated 不符");
+  }
+  const engExt = projectPostExtractEngine(rawAfter.extract, 25);
+  const engRows = arr(engExt["rows"]);
+  if (engRows.length > caps.extractMaxRows || JSON.stringify(engRows).length > caps.extractMaxChars
+    || engExt["rows_truncated"] !== true || engExt["cells_truncated"] !== true) {
+    problems.push("projection after engine: extract 行/整块裁剪不符");
+  }
+  return problems;
+}
+
 async function main(argv: readonly string[]): Promise<number> {
   const write = argv.includes("--write");
   const check = argv.includes("--check");
@@ -1233,8 +1729,8 @@ async function main(argv: readonly string[]): Promise<number> {
   }
   const problems = [
     ...checkSets(), ...checkEngineContract(), ...checkOpMapping(), ...checkBounds(),
-    ...checkHandoffCaps(), ...(await checkLiftedFactsCaps()), ...checkHandoffProjection(), ...checkHandoffEngineCoverage(), ...checkEvidenceCaps(), ...checkEvidenceProjections(),
-    ...checkElementViewLimits(), ...checkElementViewFields(),
+    ...checkHandoffCaps(), ...(await checkLiftedFactsCaps()), ...checkHandoffEngineCoverage(), ...checkEvidenceCaps(), ...checkEvidenceProjections(), ...checkProjectionSpec(),
+    ...checkElementViewLimits(), ...checkElementViewFields(), ...checkSessionProtocol(), ...checkToolParameterSnapshot(),
   ];
   // 生成物快照先算齐（契约自检失败时也要能报错，故 render 只在通过后调用）。
   if (problems.length > 0) {
@@ -1245,6 +1741,8 @@ async function main(argv: readonly string[]): Promise<number> {
   const artifacts: ReadonlyArray<{ path: string; source: string }> = [
     { path: GENERATED_PATH, source: renderGenerated() },
     { path: ELEMENT_VIEW_GENERATED_PATH, source: renderElementViewConstants() },
+    { path: SESSION_PROTOCOL_GENERATED_PATH, source: renderSessionProtocolGenerated() },
+    { path: SESSION_PROJECTION_GENERATED_PATH, source: renderSessionProjectionGenerated() },
   ];
   if (write) {
     for (const artifact of artifacts) {

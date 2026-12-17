@@ -19,9 +19,12 @@
  * 纪律：本模块只放数据。判定/校验逻辑留在消费侧（引擎、桥、工具 schema 各自组装）。
  */
 import { SESSION_IDLE_TIMEOUT_MS } from "./tuning.ts";
+import { SESSION_AFTER_CAP_TABLE } from "./session-projection-after.ts";
 
-/** 最长弃权原因（`blocking-precondition` = 21；生成器与 `PILOT_ABSTAIN_REASONS` 交叉校验）。 */
-export const PILOT_ABSTAIN_REASON_MAX_CHARS = 21;
+export { SESSION_HANDOFF_CAP_TABLE } from "./session-projection.ts";
+
+/** 最长弃权原因（`blocking-precondition` = 21）；唯一出处 = projection 的 `ABSTAIN_REASON_MAX_CHARS`，这里只 re-export（生成器校验三层 cap 与闭集最长）。 */
+export { ABSTAIN_REASON_MAX_CHARS as PILOT_ABSTAIN_REASON_MAX_CHARS } from "./session-projection.ts";
 
 /* ------------------------------------------------------------ 请求 op（引擎协议 ↔ 桥工具面） */
 
@@ -85,16 +88,36 @@ export const SESSION_DRIVE_LIMITS = {
   confFloorMax: 1,
   /** `drive_command.note` 上界（引擎 `SESSION_DRIVE_NOTE_MAX_CHARS`）。 */
   noteMaxChars: 300,
+  /** `drive_command.answer.consult_id` / `answer.reason` 的上界（引擎 driveCommandProblem）。 */
+  consultIdMaxChars: 200,
+  answerReasonMaxChars: 300,
+  /** `drive_command.continue.extend_steps` 的整数界。 */
+  extendStepsMin: 1,
+  extendStepsMax: 200,
 } as const;
 
 /** tab op 的动作闭集；缺省 `list`。 */
 export const SESSION_TAB_ACTIONS = ["list", "switch"] as const;
+/** tab switch 的 match 键闭集（按顺序用于错误文案；未知键在两面按各自文案拒绝）。 */
+export const SESSION_TAB_MATCH_KEYS = ["index", "urlContains", "titleContains"] as const;
 /** open 的有头窗口尺寸闭集（仅 headful 会话可用）。 */
 export const SESSION_WINDOW_MODES = ["maximized", "fullscreen"] as const;
+/** open 的 declared-DOM 解析开关闭集。 */
+export const SESSION_TARGET_RESOLUTIONS = ["off", "declared"] as const;
+/** 引擎 open/goto 请求的 `timeoutMs` 静默钳制区间（非数值忽略）。 */
+export const SESSION_OPEN_LIMITS = {
+  timeoutMsMin: 1,
+  timeoutMsMax: 120_000,
+} as const;
 /** act 的歧义策略闭集；缺省 `fail`（零动作 + 结构化 target_ambiguous）。 */
 export const SESSION_AMBIGUITY_MODES = ["fail", "act"] as const;
 /** act `scroll` 的 `to` 闭集。 */
 export const SESSION_SCROLL_TARGETS = ["bottom", "top", "page"] as const;
+/** act 成功后的同标签页导航探测窗口（`navProbeMs`；旧面在动作后校验，1a 保留其位置）。 */
+export const SESSION_ACT_LIMITS = {
+  navProbeMsMin: 100,
+  navProbeMsMax: 3_000,
+} as const;
 /** read 的 `what` 闭集。 */
 export const SESSION_READ_WHATS = ["text", "value", "count", "attr"] as const;
 
@@ -104,7 +127,8 @@ export const SESSION_READ_WHATS = ["text", "value", "count", "attr"] as const;
  * 会话 idle TTL 的全部边界（双层 idle：桥管理器 TTL + 引擎子进程孤儿兜底）。
  *
  * - `defaultMs` 同时是引擎 `--idle-timeout-ms` 缺省值与桥管理器缺省（同值同义）；
- * - 桥显式 `idle_timeout_ms` 只接受 `0` 或 ≥ `minExplicitMs` 的整数（`0` = 不限）；
+ * - 桥显式 `idle_timeout_ms` 按会话启动选项规格接受 `[engineCliMinMs, engineCliMaxMs]`（`0` = 不限）；
+ *   管理器缺省的 `minExplicitMs` 只约束部署/管理器缺省值；
  * - 引擎 CLI 的接受区间是 `[engineCliMinMs, engineCliMaxMs]`；
  * - 显式 ttl > 0 时下发给子进程的孤儿兜底 = clamp(`orphanFactor`×ttl, `orphanDefaultMs`, `orphanCapMs`)；
  * - 部署配置键 `sessionIdleMs` 的接受区间是 `[configMinMs, configMaxMs]`。
@@ -142,8 +166,43 @@ export const SESSION_TIMEOUTS = {
   /** reaper 间隔下界（测试可调小，但不低于该值）。 */
   reaperFloorMs: 50,
   waitMinMs: 0,
-  waitMaxMs: 120_000,
+  /** `wait_for` 轮询窗口上界；必须小于 `SESSION_WATCHDOG.engineSilentMs`（留足看门狗余量）。 */
+  waitMaxMs: 540_000,
   waitDefaultMs: 15_000,
+} as const;
+
+/**
+ * `extract` 的分页/行数界（两面统一）：缺省 500、钳 1..500；offset 只接受 0..10000 的整数。
+ * 桥结构化 `rows` 不再按 20 行硬切；`EXTRACT_DISPLAY=20` 只约束模型可见文本的显示行数。
+ */
+export const SESSION_EXTRACT_LIMITS = {
+  engineDefaultMax: 500,
+  engineMax: 500,
+  bridgeDefaultMax: 500,
+  bridgeMax: 500,
+  offsetMax: 10_000,
+} as const;
+
+/** `waitFor` 的等待/轮询界：两面 `timeoutMs` 都读 `SESSION_TIMEOUTS`（上界 540s，低于 600s 看门狗）。 */
+export const SESSION_WAIT_FOR_LIMITS = {
+  engineTimeoutMsMin: SESSION_TIMEOUTS.waitMinMs,
+  engineTimeoutMsMax: SESSION_TIMEOUTS.waitMaxMs,
+  engineTimeoutMsDefault: SESSION_TIMEOUTS.waitDefaultMs,
+  enginePollMsMin: 1,
+  enginePollMsMax: 60_000,
+  enginePollMsDefault: 200,
+  bridgeTimeoutMsMin: SESSION_TIMEOUTS.waitMinMs,
+  bridgeTimeoutMsMax: SESSION_TIMEOUTS.waitMaxMs,
+  bridgeTimeoutMsDefault: SESSION_TIMEOUTS.waitDefaultMs,
+} as const;
+
+/** `snapshot` 的池抽取界与两面截图缺省（统一：`screenshot !== false` 即截图）。 */
+export const SESSION_SNAPSHOT_LIMITS = {
+  poolMaxMin: 1,
+  poolMaxMax: 200,
+  poolMaxDefault: 120,
+  engineScreenshotDefault: true,
+  bridgeScreenshotDefault: true,
 } as const;
 
 /**
@@ -159,104 +218,12 @@ export const SESSION_WATCHDOG = {
 /* ------------------------------------------------------ handoff 投影 cap（三层） */
 
 /**
- * 交接块（`PilotHandoff`）经 producer → 引擎 → 桥三层投影后的**字段 × 上限**表。
- *
- * 行 = 交接块字段路径（`[]` = 逐条上限，无 `[]` = 该字段自身；`exposed` = 桥面字段名，
- * `null` = 该字段在桥面整体丢弃）。三列 = 各层对**同一字段**的界：`producer` = pilot
- * 生成时的界，`engine` = 会话响应投影的界，`bridge` = 桥面再投影的界；`null` = 该层不设
- * 界（原样透传或值域天然有界）。字符类与条数类混在同一列，行注释标明单位——
- * 它们都是「同一字段在不同面的上限」，这才是本表要冻结的事实。
- *
- * 逐列出处：引擎列 = `src/app/session-driver-projection.ts` 的 `projectHandoff`/事件投影；桥列 =
- * `BRIDGE_HANDOFF_CAPS` 生成物（消费侧在桥 `session.ts` 的 `driveHandoff`；只有带
- * `bridgeKey` 的字符界行进生成物，**键数类**行没有字符界可生成——桥按固定键重建形状）；
- * `why_stuck.evidence` 只存在于引擎响应（桥面整体丢弃，故 `exposed:null`）——桥不是超集。
- * 证据块里的三项现场事实另有**顶层承载**行（`ledger`/`forbidden`/`pool_window`，与证据块同名键
- * 同源）：桥面原样透传、不裁剪（`bridge:null`，不进生成物）。
- *
- * 改一个值 = 改本表 + `tools/session-contract-gen.ts --write`；生成器会拿引擎投影的
- * 实测行为交叉校验引擎列（见 `tools/session-contract-gen.ts` 的 `checkHandoffCaps`）。
- *
- * `previous_handoff`（新段首包回显的旧段未决交接）**复用本表的 handoff caps**：它是同一个交接块
- * 形状的第二次投影（engine `projectHandoff` + 桥 `driveHandoff`），不新增字段/表行。
- *
- * `consult.kind` = `attest` + `RESCUE_KINDS`（v1 另有 `login_wall`；同一六字段形状，内部由
- * `RescueRequest` 投影；桥 `driveConsult` 只做 kind 白名单 + 有界裁剪），不新增表行。
+ * 交接块（`PilotHandoff`）经 producer → 引擎 → 桥三层投影后的**字段 × 上限**表已迁入
+ * `src/support/session-projection.ts`（ADR-0001 批 2：声明式投影规格 + 共用 projector）；
+ * 本模块 re-export `SESSION_HANDOFF_CAP_TABLE` 保持旧导入面。表语义（三层列、`exposed`、
+ * `bridgeKey`、`null` = 该层不设界）与迁移前逐行一致，生成器仍交叉校验三层 cap。
  */
-export const SESSION_HANDOFF_CAP_TABLE = [
-  // 停因闭集字段：值域有界（`PILOT_STOP_CODES` / 步号），三层都不裁剪。
-  { field: "step_id", exposed: "step_id", producer: null, engine: null, bridge: null, note: "步号（整数，值域有界）" },
-  { field: "stop_code", exposed: "stop_code", producer: null, engine: null, bridge: null, note: "停因闭集（`PILOT_STOP_CODES`，不裁剪）" },
-  // 路线事实（驾驶准入批次）：停因闭集之外的**派生**口径，值域都是闭集/布尔，只做有界化。
-  { field: "stop_reason", exposed: "stop_reason", bridgeKey: "stopReasonMaxChars", producer: null, engine: null, bridge: 32, note: "派生停因闭集（`PILOT_STOP_REASONS`；仅 off_task_page 出现）" },
-  { field: "route_kind", exposed: "route_kind", bridgeKey: "routeKindMaxChars", producer: null, engine: null, bridge: 32, note: "页面级路线类（闭集；本版只产 account-wall/on-route）" },
-  { field: "blocked_before_action", exposed: "blocked_before_action", producer: null, engine: null, bridge: null, note: "动作前否决（布尔；真才出现，键缺省不补）" },
-  { field: "wall", exposed: "wall", producer: 2, engine: 2, bridge: 2, note: "被否决/撞上的账号墙面键数（host/path 两键；无墙不出现）" },
-  { field: "wall[].host", exposed: "wall", bridgeKey: "wallHostMaxChars", producer: 120, engine: 120, bridge: 120, note: "墙面的 host（字符；同源墙为空串）" },
-  { field: "wall[].path", exposed: "wall", bridgeKey: "wallPathMaxChars", producer: 200, engine: 200, bridge: 200, note: "墙面的 path（字符；剥 query/fragment）" },
-  { field: "from_url", exposed: "from_url", bridgeKey: "fromUrlMaxChars", producer: 400, engine: 400, bridge: 400, note: "停下前一刻的任务页 URL（字符；动作前否决时可 redirect 回去）" },
-  // 低置信三义分类：值域是闭集（`LOW_CONFIDENCE_KINDS`），桥面只做有界化（闭集外的值原样透传）。
-  { field: "low_confidence_kind", exposed: "low_confidence_kind", bridgeKey: "lowConfidenceKindMaxChars", producer: null, engine: null, bridge: 32, note: "低置信三义分类（闭集；仅 low_confidence 停因出现）" },
-  // 停因专属事实：文本项 300 三层同界（producer 界 = `pilot-evidence` 的 HANDOFF_FACT_TEXT_MAX）；
-  // 整数项登记**键数**界（值域天然有界，无字符界；只登记这几个键 = 桥面不补键）。
-  { field: "nav_error", exposed: "nav_error", bridgeKey: "navErrorMaxChars", producer: 300, engine: 300, bridge: 300, note: "导航失败原文（字符；仅 unreachable/config_error 出现）" },
-  { field: "off_envelope", exposed: "off_envelope", bridgeKey: "offEnvelopeMaxChars", producer: 300, engine: 300, bridge: 300, note: "走出信封的落地 URL（字符；仅 host_not_allowed 出现）" },
-  { field: "model_abstain", exposed: "model_abstain", producer: 2, engine: 2, bridge: 2, note: "模型显式弃权的键数（pool_size/asks 两个整数；仅 low_confidence 且真弃权时出现）" },
-  { field: "top_k", exposed: "top_k", producer: 5, engine: 5, bridge: 5, note: "低置信 top-k 条数（≤5；仅 low_confidence 且有模型信号时出现）" },
-  { field: "top_k[].ref", exposed: "top_k", producer: 24, engine: 24, bridge: 24, note: "单条候选 ref（字符）" },
-  { field: "top_k[].label", exposed: "top_k", producer: 40, engine: 40, bridge: 40, note: "单条候选 label（字符）" },
-  { field: "observation", exposed: "observation", producer: 3, engine: 3, bridge: 3, note: "观测体检的键数（pool_size/forbidden/empty_labels 三个整数；仅 low_confidence 出现）" },
-  // 现场定位键（期望页 / 值需求 / 落空点名）：与停因专属事实同一顶层纪律——只在对应情形出现、
-  // 桥面不补键；文本项 300 三层同界（producer 界 = `topLocatorFacts`），对象登记**键数**界。
-  { field: "expect_url", exposed: "expect_url", bridgeKey: "expectUrlMaxChars", producer: 300, engine: 300, bridge: 300, note: "任务页期望 URL 子串（字符；声明时出现，任何停因）" },
-  { field: "needs_value", exposed: "needs_value", producer: 3, engine: 3, bridge: 3, note: "未决值需求的键数（target/key/ref 三键；仅 needs_value 停因出现）" },
-  { field: "needs_value[]", exposed: "needs_value", bridgeKey: "needsValueItemMaxChars", producer: 300, engine: 300, bridge: 300, note: "单条值需求文本（target/key/ref 各自；字符）" },
-  { field: "resume_hint", exposed: "resume_hint", producer: 2, engine: 2, bridge: 2, note: "落空点名事实的键数（hint/missed 两键；仅落空后第一次交接出现）" },
-  { field: "resume_hint[].hint", exposed: "resume_hint", bridgeKey: "resumeHintMaxChars", producer: 300, engine: 300, bridge: 300, note: "落空的 resume 点名原文（字符）" },
-  // 可直接执行的停驶恢复（只对 low_confidence(model-unsure) 给；≤3 条，hint 自证唯一）。
-  { field: "resume_actions", exposed: "resume_actions", producer: 3, engine: 3, bridge: 3, note: "照抄即执行的 resume 动作条数（hint 或 skip；其它停因不出现）" },
-  { field: "resume_actions[].args.hint", exposed: "resume_actions", bridgeKey: "resumeActionHintMaxChars", producer: null, engine: 300, bridge: 300, note: "单条恢复 hint（字符；自证唯一，池过期按 missedHint 落空）" },
-  // 被排除 frame：`started` 事件与交接块顶层**共用**一份有界投影（引擎 `projectFrameExclusions`）。
-  // 条数 producer ≤6（`frameExclusionsOf`；同一份数组也进 `why_stuck.evidence`，那处 ≤6 的旧承诺
-  // 不变）→ 引擎/桥投影界 8 条；单条 origin 未设生成侧界 → 120 → 120 字符。
-  { field: "frames_excluded", exposed: "frames_excluded", bridgeKey: "framesExcludedMaxItems", producer: 6, engine: 8, bridge: 8, note: "被 hosts 信封排除的子 frame 条数（`started` 事件与交接块顶层；无排除 = 键不出现）" },
-  { field: "frames_excluded[].origin", exposed: "frames_excluded", bridgeKey: "frameExcludedOriginMaxChars", producer: null, engine: 120, bridge: 120, note: "单条被排除 frame 的 origin（字符；`index` 是池内真实 frame 下标，排除不重编号）" },
-  // 字符界：goal_digest 200 → 200 → 300。
-  { field: "goal_digest", exposed: "goal_digest", bridgeKey: "goalDigestMaxChars", producer: 200, engine: 200, bridge: 300, note: "总目标摘要（字符）" },
-  { field: "why_stuck.summary", exposed: "summary", bridgeKey: "summaryMaxChars", producer: null, engine: 400, bridge: 300, note: "卡住原因摘要（字符；producer 由值域拼装）" },
-  // 交接证据块：900 是**整块 JSON** 的界（超限退化为键名清单 ≤8）。
-  { field: "why_stuck.evidence", exposed: null, producer: null, engine: 900, bridge: null, note: "现场证据块（整块 JSON 字符；桥面丢弃）" },
-  { field: "why_stuck.evidence.keys", exposed: null, producer: null, engine: 8, bridge: null, note: "证据超限时的键名清单条数（桥面丢弃）" },
-  // 现场事实三项（账本 / 禁选 / 池窗口）：与 `why_stuck.evidence` 的同名键同源——桥面丢弃证据块，
-  // 只有交接块顶层到得了 Agent。登记**条数/键数**界（producer = 引擎实测）；文本项在生成侧已有界
-  // （账本摘要是驾驶目标的有界投影、禁选 ref 是池键、池窗口值域有界），桥面原样透传、不裁剪。
-  { field: "ledger", exposed: "ledger", producer: 8, engine: 8, bridge: null, note: "已试目标账本条数（≤8；`PilotLedger.evidence` 自身有界；无账本不出现）" },
-  { field: "forbidden", exposed: "forbidden", producer: 40, engine: 40, bridge: null, note: "当轮禁选 ref 条数（≤40；空集如实给 `[]`）" },
-  { field: "pool_window", exposed: "pool_window", producer: 3, engine: 3, bridge: null, note: "池窗口事实的键数（cap/pool_size/at_cap；无池不出现）" },
-  // 解锁建议：条数 3（producer 闭集生成）→ 3 → 3；每条字符 null → 400 → 200。
-  { field: "what_would_unblock", exposed: "what_would_unblock", bridgeKey: "unblockMaxItems", producer: 3, engine: 3, bridge: 3, note: "解锁建议条数（3 = 闭集生成上限）" },
-  { field: "what_would_unblock[]", exposed: "what_would_unblock", bridgeKey: "unblockItemMaxChars", producer: null, engine: 400, bridge: 200, note: "单条解锁建议（字符）" },
-  // 现场证据引用：四件套各自独立；桥面原样透传（不裁剪）。
-  { field: "evidence_refs[]", exposed: "evidence_refs", producer: null, engine: 400, bridge: null, note: "单条落盘路径（字符；桥面不裁剪）" },
-  { field: "url", exposed: "url", bridgeKey: "urlMaxChars", producer: null, engine: 200, bridge: 300, note: "停驶页 URL（字符）" },
-  { field: "final_signal", exposed: "final_signal", bridgeKey: "finalSignalMaxChars", producer: 200, engine: 400, bridge: 200, note: "结束态声明摘要（字符；`null` 原样透传）" },
-  { field: "signal_source", exposed: "signal_source", bridgeKey: "signalSourceMaxChars", producer: null, engine: 20, bridge: 20, note: "完成信号来源（当前只有 `predeclared`；仅交接时已预声明 final_signal 出现）" },
-  { field: "abstain_reason", exposed: "abstain_reason", bridgeKey: "abstainReasonMaxChars", producer: PILOT_ABSTAIN_REASON_MAX_CHARS, engine: PILOT_ABSTAIN_REASON_MAX_CHARS, bridge: PILOT_ABSTAIN_REASON_MAX_CHARS, note: "弃权原因闭集（`PILOT_ABSTAIN_REASONS`；仅对应现场出现）" },
-  { field: "unblock_actions", exposed: "unblock_actions", bridgeKey: "unblockActionsMaxItems", producer: 3, engine: 3, bridge: 3, note: "结构化解锁动作条数（≤3；与 what_would_unblock 并存）" },
-  { field: "unblock_actions[].cmd", exposed: "unblock_actions", bridgeKey: "unblockActionCmdMaxChars", producer: 20, engine: 20, bridge: 20, note: "指令闭集（字符）" },
-  { field: "unblock_actions[].args", exposed: "unblock_actions", bridgeKey: "unblockActionArgsMaxChars", producer: 200, engine: 200, bridge: 200, note: "args 值占位（字符；不发明值）" },
-  { field: "unblock_actions[].args.keys", exposed: "unblock_actions", producer: 1, engine: 1, bridge: 1, note: "args 键数上界（`value` 为 1 键；`finish` 为 0 键）" },
-  { field: "policy_refused", exposed: "policy_refused", producer: 3, engine: 3, bridge: 3, note: "策略拒绝三键（key/requested/effective；仅拒绝事实出现）" },
-  { field: "policy_refused.key", exposed: "policy_refused", bridgeKey: "policyRefusedKeyMaxChars", producer: 40, engine: 40, bridge: 40, note: "命中的危险模式词面（字符）" },
-  { field: "policy_refused.requested", exposed: "policy_refused", bridgeKey: "policyRefusedRequestedMaxChars", producer: 200, engine: 200, bridge: 200, note: "请求原文（op target；字符）" },
-  { field: "policy_refused.effective", exposed: "policy_refused", bridgeKey: "policyRefusedEffectiveMaxChars", producer: 20, engine: 20, bridge: 20, note: "实际处置（闭集 `denied`）" },
-  { field: "precondition_named", exposed: "precondition_named", producer: 2, engine: 2, bridge: 2, note: "命名前置条件两键（name/evidence）" },
-  { field: "precondition_named.name", exposed: "precondition_named", bridgeKey: "preconditionNameMaxChars", producer: 20, engine: 20, bridge: 20, note: "闭集 `all-forbidden|modal-blocking`" },
-  { field: "precondition_named.evidence", exposed: "precondition_named", bridgeKey: "preconditionEvidenceMaxChars", producer: 200, engine: 200, bridge: 200, note: "有界现场证据（字符）" },
-  { field: "weak_picks", exposed: "weak_picks", bridgeKey: "weakPicksMax", producer: 6, engine: 6, bridge: 6, note: "低置信票条数" },
-  { field: "weak_picks[].target", exposed: "weak_picks", bridgeKey: "weakPickTargetMaxChars", producer: 40, engine: 120, bridge: 120, note: "票面目标文本（字符）" },
-  { field: "weak_picks[].picked_by", exposed: "weak_picks", bridgeKey: "weakPickPickedByMaxChars", producer: null, engine: null, bridge: 20, note: "票来源（闭集 `rule|model`，桥面只做有界化）" },
-] as const;
+
 
 /**
  * 会话响应**证据块**的白名单与 cap（桥面 `session.ts` 的十二个投影：滚动 / 范围 / 歧义
@@ -272,29 +239,7 @@ export const SESSION_HANDOFF_CAP_TABLE = [
  * 短标识，对齐引擎界属可见变化，需单独成批。
  */
 export const SESSION_EVIDENCE_CAP_TABLE = {
-  after: {
-    bridgeKey: "after",
-    fields: ["url", "counts", "truncated", "title", "settled", "region_text", "admitted", "read", "extract"],
-    titleMaxChars: 200,
-    regionTextMaxChars: 450,
-    admittedMaxItems: 5,
-    admittedLabelMaxChars: 40,
-    admittedHintMaxChars: 200,
-    /** `settled` 的形状（键数固定）：`{settled, waited_ms, mutations}`。 */
-    settledFields: ["settled", "waited_ms", "mutations"],
-    /** `post:{read}` 的读值界（与桥 `read` 的 READ_MAX_CHARS 同口径；超限 `value_truncated:true`）。 */
-    readValueMaxChars: 2000,
-    readSelectorMaxChars: 300,
-    readAttrMaxChars: 100,
-    /** `post:{extract}` 投影界：最多保留 20 行、每格 ≤2000 字符、整块 rows JSON ≤12000 字符。 */
-    extractMaxRows: 20,
-    extractCellMaxChars: 2000,
-    extractMaxChars: 12000,
-    /** `after.read` / `after.extract` 失败面的 `code` / `reason` 字符界（与桥 failure 的 1000 同口径）。 */
-    postCodeMaxChars: 64,
-    postReasonMaxChars: 1000,
-    note: "act 后的有界回读：url/counts/truncated 与既有形状逐字节一致；post:true 才追加 settled（仅 click/check，执行器稳定门实测）、region_text（主 frame，≤450）与 admitted（≤5 条 {label,hint}；hint 可照抄，ref 永不作动作地址），title 也只在 post:true 截断到 200——缺省 post 的形状与旧值不变；post:{read|extract} 才追加 after.read（读值 ≤2000、selector ≤300、attr ≤100；零命中 = ok:false, code:matched_zero）与 after.extract（≤20 行、每格 ≤2000、整块 ≤12000 字符；超限带 rows_truncated/cells_truncated），子块失败只体现在 after.read.ok:false / after.extract.ok:false，不翻转动作 ok",
-  },
+  after: SESSION_AFTER_CAP_TABLE,
   consult: {
     bridgeKey: "consult",
     fields: ["id", "kind", "question_digest", "answer_set", "deadline_ms", "evidence"],
@@ -472,7 +417,7 @@ export const SESSION_EVIDENCE_CAP_TABLE = {
  * （多出的两条永不会出现）；保留 6 是为了不改变既有输出形状，引擎侧上限才是真界。
  */
 export const SESSION_ELEMENT_VIEW_LIMITS = {
-  elementDefaultMax: { value: 60, note: "元素行数缺省（inspect/observe 两面一致；CLI inspect 缺省同为 60）" },
+  elementDefaultMax: { value: 60, note: "元素行数缺省（inspect 与桥 observe 缺省 60；引擎 observe 缺省 120 为显式面绑定，见 SESSION_FACE_DEFAULTS）" },
   elementMax: { value: 200, note: "元素行数硬上限（引擎 observe 硬上限同界）" },
   hintsPerElement: { value: 6, note: "每元素 hint_candidates 收集上限（兼容性 cap，引擎实际最多 4 条）" },
   hintMaxChars: { value: 200, note: "单条 hint 字符串上限（与引擎歧义证据 hint 界同口径）" },
@@ -487,6 +432,13 @@ export const SESSION_ELEMENT_VIEW_LIMITS = {
   structurePathMaxChars: { value: 160, note: "structure_path 上限（结构证据不是 hint，与 hint 的界分开）" },
   rowTextsMaxLines: { value: 6, note: "row_texts 行数上限（与引擎行上文的 ≤6 行同界）" },
   rowTextsLineMaxChars: { value: 40, note: "row_texts 单行上限（与引擎的 ≤40 字符行过滤同界）" },
+} as const;
+
+/** observe 请求的行数界（引擎缺省 120 / 桥缺省 60 是显式面绑定，登记在规格 `faceDefaults`；硬上限 200）。 */
+export const SESSION_OBSERVE_LIMITS = {
+  engineDefaultMax: 120,
+  bridgeDefaultMax: 60,
+  hardMax: 200,
 } as const;
 
 /* ------------------------------------------------------ ElementView 字段合同 */

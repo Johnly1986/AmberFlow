@@ -64,15 +64,15 @@
 └───────────────────────────────────────────────────────┼────────────────┘
                                                         ▼
 ┌──────────────────────────────────────────────────────────────────────────┐
-│ L2 副驾回路层：交接块 + 4 指令闭集                                        │
+│ L2 副驾回路层：交接块 + 6 指令闭集                                        │
 │   handoff { stop_code, step_id, goal_digest, why_stuck{summary,evidence}, │
 │             what_would_unblock[≤3], evidence_refs{四件套}, url,           │
 │             weak_picks?, final_signal }                                  │
 │                          │                                               │
-│        ┌─────────┬───────┴────┬──────────┬─────────┐                     │
-│        ▼         ▼            ▼          ▼         ▼                     │
-│     resume    redirect     finish      abort    （无人应答 → idle 超时）  │
-│   hint/value  goal/url   signal 验证    落轨迹                            │
+│        ┌─────────┬──────────┬────────┬─────────┬──────────┐             │
+│        ▼         ▼          ▼        ▼         ▼          ▼             │
+│     resume    continue   redirect  finish    abort      answer          │
+│   hint/value  +步数预算   goal/url  signal 验证  落轨迹   咨询应答          │
 │   /target/skip                                                        │
 │                          │                                               │
 │        回到 L1 下一轮（注意：resume 不重置预算，redirect 清步史不清预算）  │
@@ -145,10 +145,10 @@
 
 | 层 | 闭集 | 数量 | 真源 |
 |---|---|---|---|
-| 会话请求类型 | `open / goto / observe / act / read / extract / waitFor / signal / snapshot / mark / tab / drive / driveCommand / driveStatus / driveClose / close` | **16** | `session-runtime-contract.SESSION_REQUEST_TYPES` |
-| 桥面会话 op | 同上（`waitFor`→`wait_for`，另加 `list`，无 `mark`） | **16** | `BRIDGE_SESSION_OPS` |
+| 会话请求类型 | `open / goto / observe / explore / act / read / extract / waitFor / signal / snapshot / mark / tab / drive / driveCommand / driveStatus / driveClose / close` | **17** | `session-contract.SESSION_ENGINE_REQUEST_TYPES` |
+| 桥面会话 op | 同上（`waitFor`→`wait_for`，另有 `explore`/`list`，无 `mark`） | **17** | `session-contract.SESSION_BRIDGE_OPS` |
 | 会话 act op | `click / check / fill / select / hover / scroll / set_range` | **7** | `SESSION_ACT_OPS` |
-| 兜底指令 | `resume / redirect / finish / abort` | **4** | `PILOT_AGENT_COMMANDS` |
+| 兜底指令 | `resume / continue / redirect / finish / abort / answer` | **6** | `PILOT_AGENT_COMMANDS` |
 | 驾驶者档 | `model / agent` | **2** | `BRIDGE_DRIVE_DRIVERS` |
 | 应用命令 op | `click / check / fill / select / scroll / drag / hover / skip / upload / clickAt` | **10** | `COMMAND_OPS` |
 | 跳页动作 | `list / switch` | **2** | `BRIDGE_TAB_ACTIONS` |
@@ -159,7 +159,7 @@
 
 | 层 | 闭集 | 数量 | 真源 |
 |---|---|---|---|
-| 驾驶停因 | `final_signal_held / budget_exceeded / off_task_page / host_not_allowed / unreachable / config_error / low_confidence / target_ambiguous / needs_value / stuck_inert / no_model_runtime / browser_dead` | **12** | `PILOT_STOP_CODES` |
+| 驾驶停因 | `final_signal_held / budget_exceeded / off_task_page / host_not_allowed / unreachable / config_error / low_confidence / target_ambiguous / needs_value / stuck_inert / no_model_runtime / browser_dead / page_builtins_clobbered` | **13** | `PILOT_STOP_CODES` |
 | 完成信号算子 | `url_contains / css_exists / css_exists_text / css_visible_exists / css_text_equals / css_text_contains / css_value_equals / css_count_equals / css_count_min / all_of / any_of / not / manual` | **13** | `SIGNAL_OPS`（`grammar-prompt` 双向自证） |
 | 元素定位形状 | `#id / tag[attr~substr] / tag~token / tag[attr=value] / 角色词 / 裸词` | **6** | `HINT_SHAPES` |
 | read 面 | `text / value / count / attr` | **4** | `BRIDGE_READ_WHATS` |
@@ -170,7 +170,7 @@
 
 | 参数 | 取值 | 缺省 | 出处 |
 |---|---|---|---|
-| `max_steps` | 1–200 | **12** | `PILOT_DEFAULT_MAX_STEPS` / `BRIDGE_DRIVE_LIMITS` |
+| `max_steps` | 1–200 | **32** | `PILOT_DEFAULT_MAX_STEPS` / `BRIDGE_DRIVE_LIMITS` |
 | `conf_floor` | 0–1 | **0.5** | `DEFAULT_CONF_FLOOR` |
 | 候选窗口 | 64 / 128 / 256 | 64 | `POOL_CAP_ELEMENTS` / `WIDE_SCAN_POOL_ELEMENTS` / `_MAX` |
 | 决策服务选项上限 | 200（服务侧 255） | — | `MAX_CHOICES` |
@@ -179,8 +179,9 @@
 | 步史摘要 | ≤6 步 / 每步 ≤40 字 / URL ≤120 字 | — | `DECISION_HISTORY_STEPS` |
 | 交接摘要 | `summary` ≤400 字、`evidence` ≤2KB、`what_would_unblock` ≤3 条 | — | `PilotHandoff` |
 | 稳定门 | quiet 400ms / timeout 5000ms | 开 | `SETTLE_QUIET_MS` / `SETTLE_TIMEOUT_MS` |
-| 会话 idle TTL | 1000–86400000ms | 300000 | `BRIDGE_SESSION_IDLE` |
-| 桥单 op 读超时 | 1000ms 起 | **60000** | `BRIDGE_SESSION_TIMEOUTS.opDefaultMs` |
+| 会话 idle TTL | 0–86400000ms（0 = 不限；1..999 显式值合法；>24h/负数/非整数拒绝） | 300000（部署/管理器缺省） | `BRIDGE_SESSION_IDLE` |
+| `wait_for` poll window | 0–540000ms | **15000** | `BRIDGE_SESSION_TIMEOUTS` / `SESSION_WAIT_FOR_LIMITS` |
+| 引擎静默看门狗 | 600000ms 无任何协议行 → `engine_unresponsive`（读超时已移除） | **600000** | `SESSION_WATCHDOG` |
 | 并发会话 | 1–8 | 2 | `BRIDGE_SESSION_CONCURRENCY` |
 
 ### 2.4 用户提示词的形状
@@ -273,7 +274,7 @@
 
 1. **403 后一次性降级为规则兜底**——它让运行「看起来还在跑」，实际已退化成人肉操作，
    最终仍只做出 1/3 个筛选。改成硬停 + 修复指引。
-2. **作者侧只留三样**：目标、完成信号、停因 + 一句修复建议。16 个会话 op / 13 个停因 /
+2. **作者侧只留三样**：目标、完成信号、停因 + 一句修复建议。17 个会话 op / 13 个停因 /
    6 种定位形状 / 13 个算子收进高级面板；停因按**补救动作**归并（缺值 / 元素不明 /
    页面无反应 / 环境故障——`low_confidence` 与 `target_ambiguous` 对用户是同一个动作）。
 3. **完成信号收成 3 个预设**，其余进高级。
@@ -307,7 +308,7 @@
 | 1 | **降级作用域** | 架构瓶颈 | 失败域是「一次 ask」，后果域却是「整个 run」，且不可恢复。一次 403 让驾驶永久退化成要人点名。这是作用域设计错误，不是 bug |
 | 2 | **缺步级判定** | 架构瓶颈 | 四档阶梯只在「换大池」「换强问者」上加码，没有「重述问题」这条轴；裁决票只能裁 target，裁不了 step |
 | 3 | **观测层无法归因** | 架构瓶颈 | `low_confidence` 混装三种情况：模型不确定 / 页面确实没有 / 池根本没抽到；抽池与读面异常被静默吞掉，「没看到」与「不存在」无法区分。纯文本 criteria 也让模型无法表达「先展开再选」 |
-| 4 | **30s 空 catch** | 实现缺陷 | 460/490s 与 60s `bridge_timeout` 同源；因为吞掉错误，「点击成功」与「读文本失败」无法区分。**但修复顺序应排第一**——其余三项的度量都建在它上面 |
+| 4 | **30s 空 catch** | 实现缺陷 | 460/490s 与旧 60s 读超时（`bridge_timeout`，已移除；现为引擎静默看门狗 600s）同源；因为吞掉错误，「点击成功」与「读文本失败」无法区分。**但修复顺序应排第一**——其余三项的度量都建在它上面 |
 | 5 | 闸门/窗口参数、S5 缺省关闭 | 调参/保守默认 | 不是瓶颈 |
 | 6 | 产品事实（互斥弹层） | 不可改，应吸收 | 互斥弹层就是前置条件，时有时无就是 availability，都不该用置信度表达 |
 
@@ -463,7 +464,7 @@ verify-element-eval-timeout: 2 FAILED
 符号从 manifest 删除并在 PR 说明」——已删除该项并在 manifest `note` 里记录原因。
 
 **预期效果**：本任务 4 次接管的动作时间 371s → 约 22s（慢动作按 1.5s 计），降幅 94%；
-同时消除 30.6s × N 累积越过桥 60s 读超时（`bridge_timeout`）的那条路径。
+同时消除 30.6s × N 累积越过旧桥 60s 读超时（`bridge_timeout`，已移除）的那条路径。
 
 **真实站点现场复测**（同一 Maps 餐厅结果页，`All filters` / `Done` 交替各点三轮——
 正是历史上 15 次 30.6s 里的同一批目标；两轮独立测量取后一轮，前一轮 3.7s/2.7s/3.0s/2.1s 同量级）：
